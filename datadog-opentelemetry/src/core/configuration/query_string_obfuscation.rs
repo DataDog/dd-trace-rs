@@ -16,6 +16,13 @@ pub(crate) const DEFAULT_QUERY_STRING_PATTERN: &str = r#"(?i)(?:(?:"|%22)?)(?:(?
 const DEFAULT_QUERY_STRING_REPLACEMENT: &str = "${1}<redacted>";
 const QUERY_STRING_REPLACEMENT: &str = "<redacted>";
 
+/// The maximum size, in bytes, of a query string matched against the regex, as the default of
+/// `DD_HTTP_SERVER_TAG_QUERY_STRING_SIZE` in other SDKs. A longer query string is replaced with
+/// `<redacted>` as a whole: the `regex` crate finds each match in linear time, but finding all of
+/// them can take quadratic time, e.g. `.*password.*|token` on `token&token&…`, and the export
+/// worker must not stall on it.
+const QUERY_STRING_SIZE_LIMIT: usize = 5000;
+
 static DEFAULT_QUERY_STRING_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
     #[allow(clippy::unwrap_used)]
     regex::Regex::new(DEFAULT_QUERY_STRING_PATTERN).unwrap()
@@ -24,8 +31,7 @@ static DEFAULT_QUERY_STRING_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP
 ///
 /// Replaces the matches of a regex in the query string of the `http.url` and `url.query` tags
-/// with `<redacted>`. An empty value disables the obfuscation. The `regex` crate matches in linear
-/// time, so unlike other SDKs, there is no limit on the size of the query string.
+/// with `<redacted>`. An empty value disables the obfuscation.
 #[derive(Clone, Debug)]
 pub(crate) enum QueryStringObfuscation {
     Disabled,
@@ -59,10 +65,13 @@ impl QueryStringObfuscation {
     }
 
     /// Returns the query string `query`, without its `?`, obfuscated, borrowed if nothing was
-    /// redacted.
+    /// redacted. A query string longer than `QUERY_STRING_SIZE_LIMIT` is redacted as a whole.
     pub(crate) fn obfuscate_query<'a>(&self, query: &'a str) -> Cow<'a, str> {
         match self {
             Self::Disabled => Cow::Borrowed(query),
+            Self::Enabled { .. } if query.len() > QUERY_STRING_SIZE_LIMIT => {
+                Cow::Owned(QUERY_STRING_REPLACEMENT.to_owned())
+            }
             Self::Enabled { regex, replacement } => regex.replace_all(query, *replacement),
         }
     }
@@ -163,6 +172,32 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn test_query_string_obfuscation_size_limit() {
+        for obfuscation in [
+            QueryStringObfuscation::default(),
+            QueryStringObfuscation::parse(".*password.*|token").unwrap(),
+        ] {
+            let query = "a".repeat(QUERY_STRING_SIZE_LIMIT);
+            assert!(matches!(
+                obfuscation.obfuscate_query(&query),
+                Cow::Borrowed(_)
+            ));
+
+            let query = "token&".repeat(QUERY_STRING_SIZE_LIMIT);
+            assert_eq!(obfuscation.obfuscate_query(&query), "<redacted>");
+            assert_eq!(
+                obfuscation.obfuscate_url(&format!("/waf?{query}#section")),
+                "/waf?<redacted>#section"
+            );
+        }
+        let query = "a".repeat(QUERY_STRING_SIZE_LIMIT + 1);
+        assert_eq!(
+            QueryStringObfuscation::Disabled.obfuscate_query(&query),
+            query
+        );
     }
 
     #[test]
