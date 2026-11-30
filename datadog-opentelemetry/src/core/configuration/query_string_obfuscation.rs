@@ -4,10 +4,12 @@
 //! `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::sync::LazyLock;
 
 use crate::configuration::sources::ConfigParser;
+use crate::dd_error;
 
 /// The default of `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`: version G in the configuration
 /// registry, the same as dd-trace-go's `defaultQueryStringPattern`. Capture group 1 is the
@@ -31,13 +33,18 @@ static DEFAULT_QUERY_STRING_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP
 ///
 /// Replaces the matches of a regex in the query string of the `http.url` and `url.query` tags
-/// with `<redacted>`. An empty value disables the obfuscation.
+/// with `<redacted>`. An empty value disables the obfuscation. An invalid regex drops the query
+/// strings, as in the other SDKs: falling back to the default pattern would report the values
+/// that the configured one was meant to redact.
 #[derive(Clone, Debug)]
 pub(crate) enum QueryStringObfuscation {
     Disabled,
     Enabled {
         regex: regex::Regex,
         replacement: &'static str,
+    },
+    DropQueryString {
+        invalid_pattern: String,
     },
 }
 
@@ -58,6 +65,9 @@ impl QueryStringObfuscation {
         let Some((before_query, query)) = before_fragment.split_once('?') else {
             return Cow::Borrowed(url);
         };
+        if let Self::DropQueryString { .. } = self {
+            return Cow::Owned(format!("{before_query}{fragment}"));
+        }
         match self.obfuscate_query(query) {
             Cow::Borrowed(_) => Cow::Borrowed(url),
             Cow::Owned(query) => Cow::Owned(format!("{before_query}?{query}{fragment}")),
@@ -65,10 +75,13 @@ impl QueryStringObfuscation {
     }
 
     /// Returns the query string `query`, without its `?`, obfuscated, borrowed if nothing was
-    /// redacted. A query string longer than `QUERY_STRING_SIZE_LIMIT` is redacted as a whole.
+    /// redacted. A query string longer than `QUERY_STRING_SIZE_LIMIT` is redacted as a whole, and
+    /// an empty string means that the query string is dropped.
     pub(crate) fn obfuscate_query<'a>(&self, query: &'a str) -> Cow<'a, str> {
         match self {
             Self::Disabled => Cow::Borrowed(query),
+            Self::DropQueryString { .. } if query.is_empty() => Cow::Borrowed(query),
+            Self::DropQueryString { .. } => Cow::Owned(String::new()),
             Self::Enabled { .. } if query.len() > QUERY_STRING_SIZE_LIMIT => {
                 Cow::Owned(QUERY_STRING_REPLACEMENT.to_owned())
             }
@@ -79,16 +92,27 @@ impl QueryStringObfuscation {
 
 impl ConfigParser for QueryStringObfuscation {
     type Parsed = Self;
-    type ParseError = regex::Error;
+    type ParseError = Infallible;
 
     fn parse(s: &str) -> Result<Self, Self::ParseError> {
         if s.is_empty() {
             return Ok(Self::Disabled);
         }
-        Ok(Self::Enabled {
-            regex: regex::Regex::new(s)?,
-            replacement: QUERY_STRING_REPLACEMENT,
-        })
+        match regex::Regex::new(s) {
+            Ok(regex) => Ok(Self::Enabled {
+                regex,
+                replacement: QUERY_STRING_REPLACEMENT,
+            }),
+            Err(error) => {
+                dd_error!(
+                    "Invalid DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP '{s}', the query strings \
+                     won't be reported: {error}"
+                );
+                Ok(Self::DropQueryString {
+                    invalid_pattern: s.to_owned(),
+                })
+            }
+        }
     }
 }
 
@@ -97,6 +121,7 @@ impl Display for QueryStringObfuscation {
         match self {
             Self::Disabled => Ok(()),
             Self::Enabled { regex, .. } => f.write_str(regex.as_str()),
+            Self::DropQueryString { invalid_pattern } => f.write_str(invalid_pattern),
         }
     }
 }
@@ -223,6 +248,19 @@ mod tests {
             "/?application_key=value"
         );
 
-        assert!(QueryStringObfuscation::parse("(").is_err());
+        // An invalid regex drops the query strings, keeping the fragment
+        let obfuscation = QueryStringObfuscation::parse("(").unwrap();
+        assert_eq!(obfuscation.to_string(), "(");
+        assert_eq!(
+            obfuscation.obfuscate_url("/waf?key1=val1&ssn=123-45-6789#section"),
+            "/waf#section"
+        );
+        assert_eq!(obfuscation.obfuscate_query("key1=val1"), "");
+        for url in ["/waf", "/waf#section?ssn=123-45-6789"] {
+            assert!(
+                matches!(obfuscation.obfuscate_url(url), Cow::Borrowed(u) if u == url),
+                "{url}"
+            );
+        }
     }
 }

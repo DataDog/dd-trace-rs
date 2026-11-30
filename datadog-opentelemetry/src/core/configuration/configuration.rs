@@ -4063,13 +4063,11 @@ mod tests {
             config_with("").trace_obfuscation_query_string_regexp(),
             QueryStringObfuscation::Disabled
         ));
-        // An invalid value keeps the default
-        assert_eq!(
-            config_with("(")
-                .trace_obfuscation_query_string_regexp()
-                .to_string(),
-            DEFAULT_QUERY_STRING_PATTERN
-        );
+        // An invalid regex drops the query strings
+        assert!(matches!(
+            config_with("(").trace_obfuscation_query_string_regexp(),
+            QueryStringObfuscation::DropQueryString { .. }
+        ));
     }
 
     #[test]

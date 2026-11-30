@@ -167,7 +167,10 @@ fn obfuscate_tag(
         return;
     };
     dd_span.meta.remove_slow(&key);
-    dd_span.meta.insert(key, SpanStr::from_string(obfuscated));
+    // Empty when the query string is dropped
+    if !obfuscated.is_empty() {
+        dd_span.meta.insert(key, SpanStr::from_string(obfuscated));
+    }
 }
 
 /// Server and client spans with an HTTP status code are errors if, and only if, the code is
@@ -385,6 +388,30 @@ mod tests {
         assert_eq!(tags("http.url"), ["http://localhost:7777/?<redacted>"]);
         assert_eq!(tags("url.query"), ["<redacted>&key1=val1"]);
         assert_eq!(tags("url.path"), ["/token=value"]);
+    }
+
+    #[test]
+    fn test_drop_query_strings() {
+        let mut cached_config = CachedConfig::new(&Config::builder().build());
+        cached_config.query_string_obfuscation = QueryStringObfuscation::parse("(").unwrap();
+        let mut span = DdSpan::default();
+        span.meta.insert(
+            SpanStr::from_static_str("http.url"),
+            SpanStr::from_static_str("http://localhost:7777/waf?ssn=123-45-6789"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("url.query"),
+            SpanStr::from_static_str("ssn=123-45-6789"),
+        );
+        obfuscate_query_strings(&mut span, &cached_config);
+
+        assert_eq!(
+            span.meta
+                .get(&SpanStr::from_static_str("http.url"))
+                .map(SpanStr::as_str),
+            Some("http://localhost:7777/waf")
+        );
+        assert_eq!(span.meta.get(&SpanStr::from_static_str("url.query")), None);
     }
 
     fn span(kind: &'static str, status_code: Option<&'static str>, error: i32) -> DdSpan<'static> {
