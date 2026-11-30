@@ -45,14 +45,16 @@ impl Default for QueryStringObfuscation {
 }
 
 impl QueryStringObfuscation {
-    /// Returns `url` with its query string obfuscated, borrowed if nothing was redacted.
+    /// Returns `url` with its query string obfuscated, borrowed if nothing was redacted. The
+    /// fragment, from the first `#`, is not part of the query string and is kept as is.
     pub(crate) fn obfuscate_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
-        let Some((before_query, query)) = url.split_once('?') else {
+        let (before_fragment, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+        let Some((before_query, query)) = before_fragment.split_once('?') else {
             return Cow::Borrowed(url);
         };
         match self.obfuscate_query(query) {
             Cow::Borrowed(_) => Cow::Borrowed(url),
-            Cow::Owned(query) => Cow::Owned(format!("{before_query}?{query}")),
+            Cow::Owned(query) => Cow::Owned(format!("{before_query}?{query}{fragment}")),
         }
     }
 
@@ -129,6 +131,15 @@ mod tests {
                 "/?id=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
                 "/?id=<redacted>",
             ),
+            // The fragment is kept
+            (
+                "https://example.com/?token=secret#section",
+                "https://example.com/?<redacted>#section",
+            ),
+            (
+                "https://example.com/?a=1&token=secret#section?token=secret",
+                "https://example.com/?a=1&<redacted>#section?token=secret",
+            ),
         ] {
             assert_eq!(obfuscation.obfuscate_url(url), expected, "{url}");
         }
@@ -139,7 +150,14 @@ mod tests {
         );
 
         // Only the query string is obfuscated
-        for url in ["/waf?key1=val1&key2=val2", "/token=value", "/waf", "/waf?"] {
+        for url in [
+            "/waf?key1=val1&key2=val2",
+            "/token=value",
+            "/waf",
+            "/waf?",
+            // A `?` in the fragment doesn't start a query string
+            "/waf#section?token=secret",
+        ] {
             assert!(
                 matches!(obfuscation.obfuscate_url(url), Cow::Borrowed(u) if u == url),
                 "{url}"
