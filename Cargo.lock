@@ -667,6 +667,7 @@ dependencies = [
  "pretty_assertions",
  "proptest",
  "rand 0.8.7",
+ "regex",
  "rustc_version_runtime",
  "serde",
  "serde_json",

@@ -1,0 +1,175 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`
+
+use std::borrow::Cow;
+use std::fmt::Display;
+use std::sync::LazyLock;
+
+use crate::configuration::sources::ConfigParser;
+
+/// The default of `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`: version G in the configuration
+/// registry, the same as dd-trace-go's `defaultQueryStringPattern`. Capture group 1 is the
+/// delimiter before a JWT, which `DEFAULT_QUERY_STRING_REPLACEMENT` keeps.
+pub(crate) const DEFAULT_QUERY_STRING_PATTERN: &str = r#"(?i)(?:(?:"|%22)?)(?:(?:old[-_]?|new[-_]?)?p(?:ass)?w(?:or)?d(?:1|2)?|pass(?:[-_]?phrase)?|secret|(?:api[-_]?|private[-_]?|public[-_]?|access[-_]?|secret[-_]?|app(?:lication)?[-_]?)key(?:[-_]?id)?|token|consumer[-_]?(?:id|key|secret)|sign(?:ed|ature)?|auth(?:entication|orization)?)(?:(?:\s|%20)*(?:=|%3D)[^&]+|(?:"|%22)(?:\s|%20)*(?::|%3A)(?:\s|%20)*(?:"|%22)(?:%2[^2]|%[^2]|[^"%])+(?:"|%22))|(?:bearer(?:\s|%20)+[a-z0-9._\-]+|token(?::|%3A)[a-z0-9]{13}|gh[opsu]_[0-9a-zA-Z]{36}|(^|[^\w%-]|%[0-9a-f]{2})ey[I-L][\w-]+(?:=|%3D)*\.ey[I-L][\w-]+(?:=|%3D)*(?:\.(?:[\w.+/=-]|%3D|%2F|%2B)+)?|-{5}BEGIN(?:[a-z\s]|%20)+PRIVATE(?:\s|%20)KEY-{5}[^\-]+-{5}END(?:[a-z\s]|%20)+PRIVATE(?:\s|%20)KEY(?:-{5})?(?:\n|%0A)?|(?:ssh-(?:rsa|dss)|ecdsa-[a-z0-9]+-[a-z0-9]+)(?:\s|%20|%09)+(?:[a-z0-9/.+]|%2F|%5C|%2B){100,}(?:=|%3D)*(?:(?:\s|%20|%09)+[a-z0-9._-]+)?)"#;
+const DEFAULT_QUERY_STRING_REPLACEMENT: &str = "${1}<redacted>";
+const QUERY_STRING_REPLACEMENT: &str = "<redacted>";
+
+static DEFAULT_QUERY_STRING_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    #[allow(clippy::unwrap_used)]
+    regex::Regex::new(DEFAULT_QUERY_STRING_PATTERN).unwrap()
+});
+
+/// DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP
+///
+/// Replaces the matches of a regex in the query string of the `http.url` and `url.query` tags
+/// with `<redacted>`. An empty value disables the obfuscation. The `regex` crate matches in linear
+/// time, so unlike other SDKs, there is no limit on the size of the query string.
+#[derive(Clone, Debug)]
+pub(crate) enum QueryStringObfuscation {
+    Disabled,
+    Enabled {
+        regex: regex::Regex,
+        replacement: &'static str,
+    },
+}
+
+impl Default for QueryStringObfuscation {
+    fn default() -> Self {
+        Self::Enabled {
+            regex: DEFAULT_QUERY_STRING_REGEX.clone(),
+            replacement: DEFAULT_QUERY_STRING_REPLACEMENT,
+        }
+    }
+}
+
+impl QueryStringObfuscation {
+    /// Returns `url` with its query string obfuscated, borrowed if nothing was redacted.
+    pub(crate) fn obfuscate_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        let Some((before_query, query)) = url.split_once('?') else {
+            return Cow::Borrowed(url);
+        };
+        match self.obfuscate_query(query) {
+            Cow::Borrowed(_) => Cow::Borrowed(url),
+            Cow::Owned(query) => Cow::Owned(format!("{before_query}?{query}")),
+        }
+    }
+
+    /// Returns the query string `query`, without its `?`, obfuscated, borrowed if nothing was
+    /// redacted.
+    pub(crate) fn obfuscate_query<'a>(&self, query: &'a str) -> Cow<'a, str> {
+        match self {
+            Self::Disabled => Cow::Borrowed(query),
+            Self::Enabled { regex, replacement } => regex.replace_all(query, *replacement),
+        }
+    }
+}
+
+impl ConfigParser for QueryStringObfuscation {
+    type Parsed = Self;
+    type ParseError = regex::Error;
+
+    fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        if s.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        Ok(Self::Enabled {
+            regex: regex::Regex::new(s)?,
+            replacement: QUERY_STRING_REPLACEMENT,
+        })
+    }
+}
+
+impl Display for QueryStringObfuscation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Enabled { regex, .. } => f.write_str(regex.as_str()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_query_string_obfuscation_default() {
+        let obfuscation = QueryStringObfuscation::default();
+        // The expectations of system-tests' Test_StandardTagsUrl
+        for (url, expected) in [
+            (
+                "/waf?pass=03cb9f67-dbbc-4cb8-b966-329951e10934&key2=val2&key3=val3",
+                "/waf?<redacted>&key2=val2&key3=val3",
+            ),
+            (
+                "/waf?key1=val1&public_key=MDNjYjlmNjctZGJiYy00Y2I4LWI5NjYtMzI5OTUxZTEwOTM0&key3=val3",
+                "/waf?key1=val1&<redacted>&key3=val3",
+            ),
+            (
+                "/waf?key1=val1&key2=val2&token=03cb9f67dbbc4cb8b966329951e10934",
+                "/waf?key1=val1&key2=val2&<redacted>",
+            ),
+            (
+                "/waf?key1=val1&key2=val2&application_key=123",
+                "/waf?key1=val1&key2=val2&<redacted>",
+            ),
+            (
+                "/waf?json=%7B%20%22sign%22%3A%20%22%7B0x03cb9f67%2C0xdbbc%2C0x4cb8%2C%7B0xb9%2C0x66%2C0x32%2C0x99%2C0x51%2C0xe1%2C0x09%2C0x34%7D%7D%22%7D",
+                "/waf?json=%7B%20<redacted>%7D",
+            ),
+            (
+                "/waf?token=03cb9f67dbbc4cb8b9&key1=val1&key2=val2&pass=03cb9f67-dbbc-4cb8-b966-329951e10934&public_key=MDNjYjlmNjctZGJiYy00Y2I4LWI5NjYtMzI5OTUxZTEwOTM0&key3=val3&application-key=dogkey&json=%7B%20%22sign%22%3A%20%22%7D%7D%22%7D&ecdsa-1-1%20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=%09test&json=%7B%20%22app-key%22%3A%20%22test%22%7D",
+                "/waf?<redacted>&key1=val1&key2=val2&<redacted>&<redacted>&key3=val3&<redacted>&json=%7B%20<redacted>%7D&<redacted>&json=%7B%20<redacted>%7D",
+            ),
+            ("http://weblog:7777/?token=value", "http://weblog:7777/?<redacted>"),
+            // The delimiter before a JWT is kept
+            (
+                "/?id=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                "/?id=<redacted>",
+            ),
+        ] {
+            assert_eq!(obfuscation.obfuscate_url(url), expected, "{url}");
+        }
+
+        assert_eq!(
+            obfuscation.obfuscate_query("token=value&key1=val1"),
+            "<redacted>&key1=val1"
+        );
+
+        // Only the query string is obfuscated
+        for url in ["/waf?key1=val1&key2=val2", "/token=value", "/waf", "/waf?"] {
+            assert!(
+                matches!(obfuscation.obfuscate_url(url), Cow::Borrowed(u) if u == url),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_query_string_obfuscation_parse() {
+        let obfuscation = QueryStringObfuscation::parse(r"ssn=\d{3}-\d{2}-\d{4}").unwrap();
+        assert_eq!(obfuscation.to_string(), r"ssn=\d{3}-\d{2}-\d{4}");
+        assert_eq!(
+            obfuscation.obfuscate_url("http://weblog:7777/?ssn=123-45-6789&token=value"),
+            "http://weblog:7777/?<redacted>&token=value"
+        );
+
+        // The default pattern, when configured, also replaces the delimiter before a JWT
+        let obfuscation = QueryStringObfuscation::parse(DEFAULT_QUERY_STRING_PATTERN).unwrap();
+        assert_eq!(
+            obfuscation.obfuscate_url("/?id=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"),
+            "/?id<redacted>"
+        );
+
+        let obfuscation = QueryStringObfuscation::parse("").unwrap();
+        assert_eq!(obfuscation.to_string(), "");
+        assert_eq!(
+            obfuscation.obfuscate_url("/?application_key=value"),
+            "/?application_key=value"
+        );
+
+        assert!(QueryStringObfuscation::parse("(").is_err());
+    }
+}
