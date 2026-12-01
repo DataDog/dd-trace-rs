@@ -14,7 +14,7 @@ usage() {
     cat <<EOF
 Usage: $0
 
-Generate third-party license CSV files for the root and instrumentation Cargo workspaces.
+Generate third-party license CSV files for the root, instrumentation, and dd-dial9 Cargo workspaces.
 EOF
 }
 
@@ -38,6 +38,8 @@ run_native() {
     dd-rust-license-tool dump > "${GENERATED_DIR}/LICENSE-3rdparty.csv"
     echo "Generating instrumentation/LICENSE-3rdparty.csv..."
     dd-rust-license-tool --manifest-path instrumentation/Cargo.toml dump > "${GENERATED_DIR}/instrumentation/LICENSE-3rdparty.csv"
+    echo "Generating dd-dial9/LICENSE-3rdparty.csv..."
+    dd-rust-license-tool --manifest-path dd-dial9/Cargo.toml dump > "${GENERATED_DIR}/dd-dial9/LICENSE-3rdparty.csv"
 }
 
 run_docker() {
@@ -56,13 +58,15 @@ run_docker() {
     docker run --rm dd-trace-rs-dd-license-tool /licenses/LICENSE-3rdparty.csv > "${GENERATED_DIR}/LICENSE-3rdparty.csv"
     echo "Reading generated instrumentation/LICENSE-3rdparty.csv..."
     docker run --rm dd-trace-rs-dd-license-tool /licenses/instrumentation/LICENSE-3rdparty.csv > "${GENERATED_DIR}/instrumentation/LICENSE-3rdparty.csv"
+    echo "Reading generated dd-dial9/LICENSE-3rdparty.csv..."
+    docker run --rm dd-trace-rs-dd-license-tool /licenses/dd-dial9/LICENSE-3rdparty.csv > "${GENERATED_DIR}/dd-dial9/LICENSE-3rdparty.csv"
 }
 
 promote_if_changed() {
     local changed=0
     local file
 
-    for file in LICENSE-3rdparty.csv instrumentation/LICENSE-3rdparty.csv; do
+    for file in LICENSE-3rdparty.csv instrumentation/LICENSE-3rdparty.csv dd-dial9/LICENSE-3rdparty.csv; do
         if ! cmp -s "${file}" "${GENERATED_DIR}/${file}"; then
             echo ""
             echo "Differences for ${file}:"
@@ -84,7 +88,7 @@ promote_if_changed() {
 
 GENERATED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dd-trace-rs-license.XXXXXX")"
 trap 'rm -rf "${GENERATED_DIR}"' EXIT
-mkdir -p "${GENERATED_DIR}/instrumentation"
+mkdir -p "${GENERATED_DIR}/instrumentation" "${GENERATED_DIR}/dd-dial9"
 cd "${ROOT_DIR}"
 
 if cargo install --list 2>/dev/null | grep -qF "dd-rust-license-tool v${TOOL_VERSION}"; then

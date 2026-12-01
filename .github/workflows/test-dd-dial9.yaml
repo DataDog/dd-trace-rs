@@ -1,0 +1,38 @@
+name: Test (dd-dial9)
+permissions:
+  contents: read
+on:
+  push:
+    paths:
+      - "dd-dial9/**"
+      - ".github/workflows/test-dd-dial9.yaml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: dd-dial9
+
+jobs:
+  test:
+    name: "test #dd-dial9 ${{ matrix.rust_version }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust_version: ["1.89.0", "stable"]
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Cache
+        uses: ./.github/actions/cache
+        with:
+          rust_version: ${{ matrix.rust_version }}
+      - name: Install ${{ matrix.rust_version }} toolchain
+        run: rustup install ${{ matrix.rust_version }} && rustup default ${{ matrix.rust_version }}
+      - name: Run tests (default features)
+        run: cargo test --workspace --locked
+      - name: Run tests (stack-traces feature)
+        run: cargo test --workspace --features stack-traces --locked

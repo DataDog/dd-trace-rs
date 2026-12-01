@@ -1,0 +1,61 @@
+# Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+
+[package]
+name = "datadog-dial9"
+description = "Datadog profiling integration for dial9 (a flight recorder for the Tokio runtime)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+license = "Apache-2.0"
+repository = "https://github.com/DataDog/dd-trace-rs"
+authors = ["Datadog Inc. <info@datadoghq.com>"]
+publish = false
+
+[features]
+stack-traces = ["dial9/taskdump"]
+
+[dependencies]
+anyhow = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dial9 = { version = "0.5.0", default-features = false, features = [
+    "tokio",
+] }
+libdd-profiling = { git = "https://github.com/DataDog/libdatadog.git", tag = "v45.0.1", default-features = false }
+# Required for Endpoint usage
+libdd-common = { git = "https://github.com/DataDog/libdatadog.git", tag = "v45.0.1" }
+dial9-perf-self-profile = "0.5.0"
+blazesym = "0.2"
+tracing = "0.1"
+http = "1"
+hashbrown = "0.16"
+tokio-util = "0.7"
+tokio = { version = "1.52.0", default-features = false, features = [
+    "rt",
+    "time",
+    "sync",
+    "macros",
+] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
+# Decoding serialized profiles in converter tests (grouped-sample assertions).
+libdd-profiling-protobuf = { git = "https://github.com/DataDog/libdatadog.git", tag = "v45.0.1" }
+prost = "0.14"
+zstd = "0.13"
+tokio = { version = "1.52.0", features = [
+    "rt-multi-thread",
+    "time",
+    "sync",
+    "macros",
+    "net",
+    "io-util",
+] }
+
+[profile.release]
+debug = true
+strip = "none"

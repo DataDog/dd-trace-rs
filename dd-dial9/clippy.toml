@@ -1,0 +1,6 @@
+# Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+# Standalone Clippy configuration for dd-dial9 so it does not inherit the root
+# dd-trace-rs/clippy.toml (which bans std::env::var in favor of datadog-opentelemetry's
+# configuration layer).
