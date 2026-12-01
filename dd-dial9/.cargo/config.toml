@@ -1,8 +1,10 @@
 # Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 # SPDX-License-Identifier: Apache-2.0
 
-# dial9-tokio-telemetry relies on Tokio's unstable runtime hooks (`on_task_spawn` /
-# `on_task_terminate`), which are only available with the `tokio_unstable` cfg. This crate cannot
-# be built without it.
+# dial9 relies on `tokio_unstable` for poll hooks and the taskdump feature
+# (enabled by this crate's `stack-traces` feature). Without `--cfg
+# tokio_unstable`, this library doesn't compile with `stack-traces` enable, and
+# while it does compile without it, the experience is degraded (no poll event),
+# so we enable it unconditionally.
 [build]
 rustflags = ["--cfg", "tokio_unstable"]
