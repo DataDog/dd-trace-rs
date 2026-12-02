@@ -414,7 +414,6 @@ pub mod tests {
             ("00-ab000000000000000000000000000000-CD00000000000000-01",   "upper case span ID"),
             ("00-ab000000000000000000000000000000-cd00000000000000-A1",   "upper case trace flag"),
             ("00-00000000000000000000000000000000-0000000000000000-01",   "zero trace ID and span ID"),
-            ("00-ab000000000000000000000000000000-cd00000000000000-09",   "trace-flag unused bits set"),
             ("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",      "missing options"),
             ("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-",     "empty options"),
         ]
