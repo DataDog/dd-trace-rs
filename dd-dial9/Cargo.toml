@@ -5,7 +5,7 @@
 resolver = "2"
 
 [package]
-name = "datadog-dial9"
+name = "dd-dial9"
 description = "Datadog profiling integration for dial9 (a flight recorder for the Tokio runtime)."
 version = "0.1.0"
 edition = "2024"

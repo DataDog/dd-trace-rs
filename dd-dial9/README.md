@@ -1,9 +1,9 @@
-# datadog-dial9
+# dd-dial9
 
 > [!WARNING]
 > **Experimental / Work in Progress**
 >
-> `datadog-dial9` is an experimental Tokio profiler integration that is currently in the process of
+> `dd-dial9` is an experimental Tokio profiler integration that is currently in the process of
 > being merged into `dd-trace-rs`. It is **not** a supported Datadog product yet, its API and
 > behavior may change without notice, and the crate in this workspace is still being populated
 > incrementally.
@@ -11,12 +11,12 @@
 Datadog integration for [dial9](https://github.com/dial9-rs/dial9), a flight
 recorder for the Tokio async runtime.
 
-`datadog-dial9` makes it possible to instrument a Rust async program run by
+`dd-dial9` makes it possible to instrument a Rust async program run by
 Tokio and populate Datadog's profiling thread timeline view.
 
 ## Events
 
-`datadog-dial9` processes dial9 runtime events and convert them to the pprof
+`dd-dial9` processes dial9 runtime events and convert them to the pprof
 format expected by the Datadog backend for profiles. The core events that
 populate the timeline view are:
 
@@ -108,7 +108,7 @@ rustflags = ["--cfg", "tokio_unstable"]
 [dependencies]
 tokio = "1"
 dial9 = { version = "0.5", features = ["tokio", "analysis"] }
-datadog-dial9 = { git = "https://github.com/DataDog/dd-trace-rs" }
+dd-dial9 = { git = "https://github.com/DataDog/dd-trace-rs" }
 
 [profile.release]
 debug = true  # keep DWARF symbols so release builds symbolize
@@ -121,7 +121,7 @@ one builder. Build it, attach a Tokio runtime and point the `#[dial9::main]`
 macro to your configuration for a quick start setup:
 
 ```rust
-use datadog_dial9::Dial9Recorder;
+use dd_dial9::Dial9Recorder;
 
 fn telemetry_config() -> std::io::Result<dial9::AttachedRuntime> {
     Dial9Recorder::builder()
@@ -146,7 +146,7 @@ the standard Datadog environment variables: `DD_SERVICE`, `DD_ENV`,
 agentless:
 
 ```rust
-use datadog_dial9::Dial9Recorder;
+use dd_dial9::Dial9Recorder;
 
 fn telemetry_config() -> std::io::Result<dial9::AttachedRuntime> {
     Dial9Recorder::builder()
@@ -165,7 +165,7 @@ By default, profiles are uploaded to the local Datadog Agent standard endpoint
 endpoint at a Datadog site and API key instead:
 
 ```rust
-use datadog_dial9::{Dial9Recorder, Endpoint};
+use dd_dial9::{Dial9Recorder, Endpoint};
 
 let builder = Dial9Recorder::builder().endpoint(Endpoint::Agentless {
     site: "datadoghq.com".into(),
@@ -181,7 +181,7 @@ you can build and assemble the pieces manually, if you need to tune the writer
 archive), or control the attach options.
 
 ```rust
-use datadog_dial9::{Dial9Uploader, Endpoint};
+use dd_dial9::{Dial9Uploader, Endpoint};
 use dial9::{recorder_or_disabled, MemoryBuffer, RecorderPipelineExt, TokioAttachOptions};
 use std::time::Duration;
 

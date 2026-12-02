@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! # datadog-dial9
+//! # dd-dial9
 //!
 //! Datadog profiling integration for [dial9](https://github.com/dial9-rs/dial9), a flight recorder
 //! for the Tokio async runtime. dial9 records low-level runtime events (task polls, parks, wakes).
