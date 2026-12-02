@@ -6,5 +6,8 @@
 # tokio_unstable`, this library doesn't compile with `stack-traces` enable, and
 # while it does compile without it, the experience is degraded (no poll event),
 # so we enable it unconditionally.
+#
+# This only affects the examples, tests and benchmarks of this repo. Consumers of
+# this library must enable `tokio_unstable` explicitly on their side as well.
 [build]
 rustflags = ["--cfg", "tokio_unstable"]
