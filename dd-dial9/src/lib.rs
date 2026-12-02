@@ -17,3 +17,5 @@ mod bounded_channel;
 mod export;
 #[allow(dead_code)]
 mod stack_curation;
+#[allow(dead_code)]
+mod debug_archive;
