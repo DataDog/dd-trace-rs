@@ -5,7 +5,10 @@
 
 use opentelemetry::trace::{TraceContextExt, TraceState};
 use opentelemetry_sdk::{trace::ShouldSample, Resource};
-use std::sync::{Arc, RwLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, RwLock},
+};
 
 use libdd_sampling::OtelConsistentSampling;
 
@@ -14,7 +17,10 @@ use crate::{
         configuration::Config, constants::SAMPLING_DECISION_MAKER_TAG_KEY,
         sampling::SamplingDecision,
     },
-    propagation::tracecontext::{ot_extract_rv, ot_sanitize, ot_set_rv_th},
+    propagation::{
+        context::PropagationTags,
+        tracecontext::{ot_extract_rv, ot_sanitize, ot_set_rv_th},
+    },
     sampling::{DatadogSampler, OtelSamplingData, SamplingRule, SamplingRulesCallback},
     span_processor::{RegisterTracePropagationResult, TracePropagationData},
     text_map_propagator::{self, DatadogExtractData},
@@ -142,14 +148,14 @@ impl ShouldSample for Sampler {
                 .and_then(|c| c.get::<DatadogExtractData>())
                 .and_then(|data| data.ot.clone());
             // If the parent was deferred, we try to merge propagation tags with what we extracted
-            let (mut tags, origin) = if is_parent_deferred {
+            let (tags, origin) = if is_parent_deferred {
                 if let Some(DatadogExtractData {
                     internal_tags,
                     origin,
                     ..
                 }) = parent_context.and_then(|c| c.get())
                 {
-                    (Some(internal_tags.clone()), origin.clone())
+                    (Some((**internal_tags).clone()), origin.clone())
                 } else {
                     (None, None)
                 }
@@ -158,8 +164,9 @@ impl ShouldSample for Sampler {
             };
             let mechanism = trace_root_info.mechanism();
             let consistent_sampling = trace_root_info.otel_consistent_sampling(&trace_id_u128);
-            tags.get_or_insert_default().insert(
-                SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
+            let mut tags = tags.unwrap_or_else(|| PropagationTags::with_capacity(1));
+            tags.insert(
+                Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
                 mechanism.to_cow().into_owned(),
             );
 
@@ -171,7 +178,7 @@ impl ShouldSample for Sampler {
                     mechanism: Some(mechanism),
                 },
                 origin,
-                tags,
+                tags: Some(Arc::new(tags)),
                 ot: resolve_outbound_ot(ot_decision, inbound_ot),
                 inherited_ot: matches!(ot_decision, OtDecision::Inherited),
             })
@@ -193,7 +200,7 @@ impl ShouldSample for Sampler {
                 Some(TracePropagationData {
                     origin: origin.clone(),
                     sampling_decision,
-                    tags: Some(internal_tags.clone()),
+                    tags: (!internal_tags.is_empty()).then(|| Arc::clone(internal_tags)),
                     ot: resolve_outbound_ot(OtDecision::Inherited, ot.clone()),
                     inherited_ot: ot.is_some(),
                 })

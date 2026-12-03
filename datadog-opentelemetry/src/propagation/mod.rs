@@ -3,12 +3,15 @@
 
 //! Distributed trace propagation logic
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use crate::{
     configuration::TracePropagationBehaviorExtract,
     dd_debug, dd_error,
-    propagation::context::{InjectSpanContext, SpanContext, SpanLink},
+    propagation::context::{
+        ExtractedSpanContext, InjectOverrides, InjectSpanContext, InternalInjectSpanContext,
+        SpanContext, SpanLink,
+    },
 };
 use carrier::{Extractor, Injector};
 use config::{get_extractors, get_injectors};
@@ -66,12 +69,33 @@ pub(crate) trait Propagator<C: PropagationConfig + ?Sized> {
     /// Extracts a trace context without logging on failure — see
     /// [`DatadogCompositePropagator::extract_available_contexts`], which decides whether
     /// a failure matters once all extractors have run.
+    #[cfg(test)]
     fn try_extract(
         &self,
         carrier: &dyn Extractor,
         config: &C,
     ) -> Option<Result<SpanContext, Error>>;
+    fn try_extract_internal(
+        &self,
+        carrier: &dyn Extractor,
+        config: &C,
+    ) -> Option<Result<ExtractedSpanContext, Error>>;
+    #[cfg(test)]
     fn inject(&self, context: &mut InjectSpanContext, carrier: &mut dyn Injector, config: &C);
+    fn inject_public_with_overrides(
+        &self,
+        context: &mut InjectSpanContext,
+        carrier: &mut dyn Injector,
+        config: &C,
+        overrides: &mut InjectOverrides,
+    );
+    fn inject_internal(
+        &self,
+        context: &InternalInjectSpanContext,
+        carrier: &mut dyn Injector,
+        config: &C,
+        overrides: &mut InjectOverrides,
+    );
     fn keys(&self) -> &[String];
 }
 
@@ -101,6 +125,25 @@ pub enum ExtractResult {
     Restart(SpanLink),
     /// Extracted context is being explicitly ignored
     Ignore,
+}
+
+/// Internal extraction result carrying [`ExtractedSpanContext`] without `HashMap` conversion.
+pub(crate) enum InternalExtractResult {
+    Continue(ExtractedSpanContext),
+    Passthrough,
+    Restart(SpanLink),
+    Ignore,
+}
+
+impl InternalExtractResult {
+    fn into_public(self) -> ExtractResult {
+        match self {
+            Self::Continue(ctx) => ExtractResult::Continue(ctx.into_span_context()),
+            Self::Passthrough => ExtractResult::Passthrough,
+            Self::Restart(link) => ExtractResult::Restart(link),
+            Self::Ignore => ExtractResult::Ignore,
+        }
+    }
 }
 
 impl<C: PropagationConfig> DatadogCompositePropagator<C> {
@@ -148,7 +191,7 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
     fn extracted_contexts(
         &self,
         carrier: &dyn Extractor,
-    ) -> Option<Vec<(SpanContext, TracePropagationStyle)>> {
+    ) -> Option<Vec<(ExtractedSpanContext, TracePropagationStyle)>> {
         let contexts = self.extract_available_contexts(carrier);
         (!contexts.is_empty()).then_some(contexts)
     }
@@ -156,30 +199,53 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
     /// Extracts trace context from the carrier using the configured extraction styles.
     /// Returns an [`ExtractResult`] indicating how the caller should treat the carrier.
     pub fn extract(&self, carrier: &dyn Extractor) -> ExtractResult {
+        self.extract_internal(carrier).into_public()
+    }
+
+    /// Internal extraction returning compact [`ExtractedSpanContext`] without `HashMap` churn.
+    pub(crate) fn extract_internal(&self, carrier: &dyn Extractor) -> InternalExtractResult {
         match self.config.trace_propagation_behavior_extract() {
-            TracePropagationBehaviorExtract::Ignore => ExtractResult::Ignore,
+            TracePropagationBehaviorExtract::Ignore => InternalExtractResult::Ignore,
             TracePropagationBehaviorExtract::Continue => match self.extracted_contexts(carrier) {
                 Some(contexts) => {
-                    ExtractResult::Continue(Self::resolve_contexts(contexts, carrier))
+                    InternalExtractResult::Continue(Self::resolve_contexts(contexts, carrier))
                 }
-                None => ExtractResult::Passthrough,
+                None => InternalExtractResult::Passthrough,
             },
             TracePropagationBehaviorExtract::Restart => match self.extracted_contexts(carrier) {
                 Some(contexts) => {
                     let style = contexts[0].1;
                     let span_context = Self::resolve_contexts(contexts, carrier);
-                    ExtractResult::Restart(SpanLink::restart(&span_context, style))
+                    InternalExtractResult::Restart(SpanLink::restart(&span_context, style))
                 }
-                None => ExtractResult::Passthrough,
+                None => InternalExtractResult::Passthrough,
             },
         }
     }
 
     /// Injects trace context into the carrier using the configured injection styles.
     pub fn inject(&self, context: &mut InjectSpanContext, carrier: &mut dyn Injector) {
-        self.injectors
-            .iter()
-            .for_each(|propagator| propagator.inject(context, carrier, self.config.as_ref()));
+        let mut overrides = InjectOverrides::default();
+        self.injectors.iter().for_each(|propagator| {
+            propagator.inject_public_with_overrides(
+                context,
+                carrier,
+                self.config.as_ref(),
+                &mut overrides,
+            )
+        });
+    }
+
+    /// Internal non-mutating injection avoiding `HashMap` cloning and mutations.
+    pub(crate) fn inject_internal(
+        &self,
+        context: &InternalInjectSpanContext,
+        carrier: &mut dyn Injector,
+    ) {
+        let mut overrides = InjectOverrides::default();
+        self.injectors.iter().for_each(|propagator| {
+            propagator.inject_internal(context, carrier, self.config.as_ref(), &mut overrides)
+        });
     }
 
     /// Returns the header keys used by the configured injectors.
@@ -190,12 +256,12 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
     fn extract_available_contexts(
         &self,
         carrier: &dyn Extractor,
-    ) -> Vec<(SpanContext, TracePropagationStyle)> {
-        let mut contexts = vec![];
-        let mut failures = vec![];
+    ) -> Vec<(ExtractedSpanContext, TracePropagationStyle)> {
+        let mut contexts = Vec::with_capacity(self.extractors.len());
+        let mut failures = Vec::new();
 
         for propagator in self.extractors.iter() {
-            match propagator.try_extract(carrier, self.config.as_ref()) {
+            match propagator.try_extract_internal(carrier, self.config.as_ref()) {
                 Some(Ok(context)) => {
                     dd_debug!("Propagator ({propagator}): extracted {context:#?}");
                     contexts.push((context, *propagator));
@@ -227,44 +293,49 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
     /// A zero-trace context (B3's sampling-only `b3: 1`) doesn't count as recovery — it's
     /// valid on its own, but shouldn't hide a real failure from another format.
     fn lost_real_trace(
-        contexts: &[(SpanContext, TracePropagationStyle)],
+        contexts: &[(ExtractedSpanContext, TracePropagationStyle)],
         failures: &[TracePropagationStyle],
     ) -> bool {
         !failures.is_empty() && !contexts.iter().any(|(context, _)| context.trace_id != 0)
     }
 
     fn resolve_contexts(
-        contexts: Vec<(SpanContext, TracePropagationStyle)>,
+        contexts: Vec<(ExtractedSpanContext, TracePropagationStyle)>,
         _carrier: &dyn Extractor,
-    ) -> SpanContext {
+    ) -> ExtractedSpanContext {
         dd_debug!(
             "DatadogCompositePropagator: resolving contexts: received {}",
             contexts.len()
         );
 
-        let mut primary_context = contexts[0].0.clone();
+        let dd_span_id = contexts
+            .iter()
+            .find(|(_, style)| *style == TracePropagationStyle::Datadog)
+            .map(|(context, _)| context.span_id);
+
+        let mut iter = contexts.into_iter();
+        let Some((mut primary_context, _)) = iter.next() else {
+            return ExtractedSpanContext::default();
+        };
         let mut links = Vec::<SpanLink>::new();
 
-        for context_and_style in contexts.iter().skip(1) {
-            let style = context_and_style.1;
-            let context = &context_and_style.0;
-
+        for (mut context, style) in iter {
             if context.span_id != 0
                 && context.trace_id != 0
                 && context.trace_id != primary_context.trace_id
             {
-                links.push(SpanLink::terminated_context(context, style));
+                links.push(SpanLink::terminated_context(&context, style));
                 dd_debug!(
                     "DatadogCompositePropagator: terminated context (trace_id: {:#?}, span_id: {:#?})",
                     context.trace_id,
                     context.span_id
                 );
             } else if style == TracePropagationStyle::TraceContext {
-                if let Some(tracestate) = context.tags.get(TRACESTATE_KEY) {
+                if let Some(tracestate) = context.tags.remove(TRACESTATE_KEY) {
                     primary_context
                         .tags
-                        .insert(TRACESTATE_KEY.to_string(), tracestate.clone());
-                    primary_context.tracestate = context.tracestate.clone();
+                        .insert(Cow::Borrowed(TRACESTATE_KEY), tracestate);
+                    primary_context.tracestate = context.tracestate.take();
                     dd_debug!(
                         "DatadogCompositePropagator: setting tracestate from tracecontext context in the datadog context"
                     );
@@ -273,26 +344,21 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
                 if primary_context.trace_id == context.trace_id
                     && primary_context.span_id != context.span_id
                 {
-                    let dd_context = contexts
-                        .iter()
-                        .find(|(_, style)| *style == TracePropagationStyle::Datadog)
-                        .map(|(context, _)| context);
-
-                    if let Some(parent_id) = context.tags.get(DATADOG_LAST_PARENT_ID_KEY) {
+                    if let Some(parent_id) = context.tags.remove(DATADOG_LAST_PARENT_ID_KEY) {
                         primary_context
                             .tags
-                            .insert(DATADOG_LAST_PARENT_ID_KEY.to_string(), parent_id.clone());
-                    } else if let Some(sc) = dd_context {
+                            .insert(Cow::Borrowed(DATADOG_LAST_PARENT_ID_KEY), parent_id);
+                    } else if let Some(dd_span_id) = dd_span_id {
                         primary_context.tags.insert(
-                            DATADOG_LAST_PARENT_ID_KEY.to_string(),
-                            format!("{:016x}", sc.span_id),
+                            Cow::Borrowed(DATADOG_LAST_PARENT_ID_KEY),
+                            format!("{dd_span_id:016x}"),
                         );
                     }
 
                     dd_debug!(
                         "DatadogCompositePropagator: spanId differences between extrated contexts. (resolved spanId: {}, {DATADOG_LAST_PARENT_ID_KEY}: {} ",
-                            context.span_id,
-                            primary_context.tags.get(DATADOG_LAST_PARENT_ID_KEY).unwrap_or(&"".to_string())
+                        context.span_id,
+                        primary_context.tags.get(DATADOG_LAST_PARENT_ID_KEY).unwrap_or("")
                     );
 
                     primary_context.span_id = context.span_id;
@@ -589,7 +655,10 @@ pub(crate) mod tests {
                         assert_eq!(context_ts.sampling, expected_ts.sampling);
                         assert_eq!(context_ts.origin, expected_ts.origin);
                         assert_eq!(context_ts.lower_order_trace_id, expected_ts.lower_order_trace_id);
-                        assert_eq_unordered!(context_ts.propagation_tags, expected_ts.propagation_tags);
+                        match (context_ts.propagation_tags, expected_ts.propagation_tags) {
+                            (Some(actual), Some(expected)) => assert_eq_unordered!(actual, expected),
+                            (actual, expected) => assert_eq!(actual, expected),
+                        }
                     } else {
                         assert_eq!(context.tracestate, expected.tracestate);
                     }
@@ -1180,7 +1249,7 @@ pub(crate) mod tests {
                     sampling: Some(Sampling { priority: Some(priority::USER_KEEP), mechanism: Some(mechanism::MANUAL) }),
                     origin: Some("rum".to_string()),
                     lower_order_trace_id: None,
-                    propagation_tags: Some(HashMap::from([("t.usr.id".to_string(), "baz64".to_string()), ("t.dm".to_string(), "-4".to_string())])),
+                    propagation_tags: Some(vec![("t.usr.id".to_string(), "baz64".to_string()), ("t.dm".to_string(), "-4".to_string())]),
                     additional_values: Some(vec![("congo".to_string(), "t61rcWkgMz".to_string())]),
                     ot_member: None
                 }),
@@ -1404,9 +1473,9 @@ pub(crate) mod tests {
     #[test]
     fn test_lost_real_trace_false_when_a_real_trace_recovers_despite_a_failure() {
         let contexts = vec![(
-            SpanContext {
+            ExtractedSpanContext {
                 trace_id: 13_088_165_645_273_925_489,
-                ..SpanContext::default()
+                ..ExtractedSpanContext::default()
             },
             TracePropagationStyle::Datadog,
         )];
@@ -1420,7 +1489,7 @@ pub(crate) mod tests {
     #[test]
     fn test_lost_real_trace_true_when_only_a_zero_trace_stub_recovers() {
         let contexts = vec![(
-            SpanContext::default(),
+            ExtractedSpanContext::default(),
             TracePropagationStyle::B3SingleHeader,
         )];
         let failures = vec![TracePropagationStyle::Datadog];
@@ -1433,7 +1502,7 @@ pub(crate) mod tests {
     #[test]
     fn test_lost_real_trace_false_when_zero_trace_stub_is_the_only_input() {
         let contexts = vec![(
-            SpanContext::default(),
+            ExtractedSpanContext::default(),
             TracePropagationStyle::B3SingleHeader,
         )];
 
