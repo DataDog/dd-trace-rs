@@ -116,6 +116,7 @@ pub struct DatadogCompositePropagator<C: PropagationConfig> {
 }
 
 /// ExtractResult stores the action associated with that given result
+#[allow(dead_code)]
 pub enum ExtractResult {
     /// Continue current trace, enriching context
     Continue(SpanContext),
@@ -198,6 +199,7 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
 
     /// Extracts trace context from the carrier using the configured extraction styles.
     /// Returns an [`ExtractResult`] indicating how the caller should treat the carrier.
+    #[allow(dead_code)]
     pub fn extract(&self, carrier: &dyn Extractor) -> ExtractResult {
         self.extract_internal(carrier).into_public()
     }
@@ -224,6 +226,7 @@ impl<C: PropagationConfig> DatadogCompositePropagator<C> {
     }
 
     /// Injects trace context into the carrier using the configured injection styles.
+    #[allow(dead_code)]
     pub fn inject(&self, context: &mut InjectSpanContext, carrier: &mut dyn Injector) {
         let mut overrides = InjectOverrides::default();
         self.injectors.iter().for_each(|propagator| {

@@ -59,6 +59,7 @@ static B3_HEADER_KEYS: LazyLock<[String; 4]> = LazyLock::new(|| {
 /// Aligning with java is tracked in APMSP-3579 alongside the cross-language
 /// system-tests; it is blocked on APMSP-3578 (resolve_contexts zero-trace
 /// primary fix) because the change widens that bug's surface area.
+#[allow(dead_code)]
 pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
     extract_internal(carrier).map(ExtractedSpanContext::into_span_context)
 }
@@ -90,6 +91,7 @@ pub(crate) fn extract_internal(carrier: &dyn Extractor) -> Option<ExtractedSpanC
 }
 
 /// Inject trace context into a carrier using B3 multi-headers.
+#[allow(dead_code)]
 pub fn inject(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     let internal = InternalInjectSpanContext::from_public(context);
     inject_internal(&internal, carrier);

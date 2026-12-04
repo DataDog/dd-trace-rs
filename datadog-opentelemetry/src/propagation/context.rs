@@ -394,6 +394,7 @@ impl SpanLink {
 ///
 /// This is a borrowed view of span context optimized for the injection process,
 /// avoiding unnecessary clones during propagation.
+#[allow(dead_code)]
 pub struct InjectSpanContext<'a> {
     /// The 128-bit trace identifier.
     pub trace_id: u128,

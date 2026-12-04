@@ -49,6 +49,7 @@ static DATADOG_HEADER_KEYS: LazyLock<[String; 5]> = LazyLock::new(|| {
 });
 
 /// Inject trace context into a carrier using Datadog headers.
+#[allow(dead_code)]
 pub fn inject(
     context: &mut InjectSpanContext,
     carrier: &mut dyn Injector,

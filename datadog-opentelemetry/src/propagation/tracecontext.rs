@@ -378,6 +378,7 @@ fn replace_chars<MatchFn: Fn(u8) -> bool>(
 }
 
 /// Inject trace context into a carrier using W3C Trace Context format.
+#[allow(dead_code)]
 pub fn inject(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     let internal = InternalInjectSpanContext::from_public(context);
     inject_internal(&internal, carrier, InjectOverrides::default());
