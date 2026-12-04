@@ -23,7 +23,10 @@ use crate::core::sampling::{priority, SamplingPriority};
 use crate::dd_warn;
 use crate::propagation::{
     carrier::{Extractor, Injector},
-    context::{InjectSpanContext, Sampling, SpanContext},
+    context::{
+        ExtractedSpanContext, InjectSpanContext, InternalInjectSpanContext, PropagationTags,
+        Sampling, SpanContext,
+    },
 };
 
 /// B3 single-header name.
@@ -45,7 +48,12 @@ static B3_SINGLE_HEADER_KEYS: LazyLock<[String; 1]> = LazyLock::new(|| [B3_SINGL
 /// The sampling-only forms `b3: 0`, `b3: 1`, and `b3: d` are preserved as a
 /// context with `trace_id = 0`, `span_id = 0`, and the parsed priority, so
 /// the upstream sampling decision survives even when no trace ids were sent.
+#[allow(dead_code)]
 pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
+    extract_internal(carrier).map(ExtractedSpanContext::into_span_context)
+}
+
+pub(crate) fn extract_internal(carrier: &dyn Extractor) -> Option<ExtractedSpanContext> {
     let header = carrier.get(B3_SINGLE_KEY)?;
     if header.is_empty() {
         return None;
@@ -81,7 +89,7 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
             _ => return None,
         };
 
-    Some(SpanContext {
+    Some(ExtractedSpanContext {
         trace_id,
         span_id,
         sampling: Sampling {
@@ -89,7 +97,7 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
             mechanism: None,
         },
         origin: None,
-        tags: std::collections::HashMap::new(),
+        tags: PropagationTags::new(),
         links: Vec::new(),
         is_remote: true,
         tracestate: None,
@@ -97,7 +105,13 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
 }
 
 /// Inject trace context into a carrier as a `b3` single header.
+#[allow(dead_code)]
 pub fn inject(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+    let internal = InternalInjectSpanContext::from_public(context);
+    inject_internal(&internal, carrier);
+}
+
+pub(crate) fn inject_internal(context: &InternalInjectSpanContext, carrier: &mut dyn Injector) {
     let trace_id = format_b3_trace_id(context.trace_id);
     let mut header = format!("{trace_id}-{:016x}", context.span_id);
     if let Some(priority) = context.sampling.priority {

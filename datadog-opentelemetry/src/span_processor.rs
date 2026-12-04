@@ -5,7 +5,7 @@
 
 use hashbrown::{hash_map, HashMap as BHashMap};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
     fmt::Debug,
     str::FromStr,
     sync::{Arc, Mutex, RwLock},
@@ -22,7 +22,10 @@ use crate::{
         telemetry::{init_telemetry, wait_telemetry_stopped, TelemetryUser},
     },
     create_dd_resource, dd_debug, dd_error,
-    propagation::tracecontext::{ot_extract_rv, ot_set_rv_th},
+    propagation::{
+        context::PropagationTags,
+        tracecontext::{ot_extract_rv, ot_set_rv_th},
+    },
     resolve_service_name,
     span_exporter::{DatadogExporter, DatadogExporterError, DatadogExporterInitError},
     spans_metrics::TelemetryMetricsCollector,
@@ -51,7 +54,7 @@ struct Trace {
 pub(crate) struct TracePropagationData {
     pub sampling_decision: SamplingDecision,
     pub origin: Option<String>,
-    pub tags: Option<HashMap<String, String>>,
+    pub tags: Option<Arc<PropagationTags>>,
     pub ot: Option<String>,
     /// If the `ot` field was were inherited from the upstream context
     pub inherited_ot: bool,
@@ -438,8 +441,14 @@ impl TraceRegistry {
             return;
         };
         if let Some(mechanism) = decision.mechanism {
-            trace.propagation_data.tags.get_or_insert_default().insert(
-                SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
+            let tags = Arc::make_mut(
+                trace
+                    .propagation_data
+                    .tags
+                    .get_or_insert_with(|| Arc::new(PropagationTags::new())),
+            );
+            tags.insert(
+                Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
                 mechanism.to_cow().into_owned(),
             );
         }
@@ -598,7 +607,7 @@ impl DatadogSpanProcessor {
         for span in trace.finished_spans.iter_mut() {
             if span.span_context.span_id().to_bytes() == trace.local_root_span_id {
                 if let Some(ref tags) = propagation_data.tags {
-                    tags.iter().for_each(|(key, value)| {
+                    tags.iter_entries().for_each(|(key, value)| {
                         span.attributes
                             .push(KeyValue::new(key.clone(), value.clone()))
                     });
@@ -840,7 +849,6 @@ fn exporter_error_to_otel(e: &DatadogExporterError, operation: &str) -> OTelSdkE
 mod tests {
     use std::{
         borrow::Cow,
-        collections::HashMap,
         hint::black_box,
         sync::{Arc, RwLock},
         thread,
@@ -861,6 +869,7 @@ mod tests {
         Resource,
     };
 
+    use crate::propagation::context::PropagationTags;
     use crate::span_processor::{
         DatadogSpanProcessor, TracePropagationData, TraceRegistry, EMPTY_PROPAGATION_DATA,
     };
@@ -1047,10 +1056,14 @@ mod tests {
                                                     mechanism: Some(mechanism::DEFAULT),
                                                 },
                                                 origin: Some("rum".to_string()),
-                                                tags: Some(HashMap::from_iter([(
-                                                    "dd.p.tid".to_string(),
-                                                    "foobar".to_string(),
-                                                )])),
+                                                tags: Some(Arc::new({
+                                                    let mut tags = PropagationTags::new();
+                                                    tags.insert(
+                                                        Cow::Borrowed("dd.p.tid"),
+                                                        "foobar".to_string(),
+                                                    );
+                                                    tags
+                                                })),
                                                 ot: None,
                                                 inherited_ot: false,
                                             },
@@ -1161,10 +1174,14 @@ mod tests {
                     mechanism: Some(mechanism::DEFAULT),
                 },
                 origin: None,
-                tags: Some(HashMap::from([(
-                    SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
-                    mechanism::DEFAULT.to_cow().into_owned(),
-                )])),
+                tags: Some(Arc::new({
+                    let mut tags = PropagationTags::new();
+                    tags.insert(
+                        Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
+                        mechanism::DEFAULT.to_cow().into_owned(),
+                    );
+                    tags
+                })),
                 ot: Some("rv:65cd67504a538e;th:e6666666666666".to_string()),
                 inherited_ot: false,
             },
@@ -1190,7 +1207,7 @@ mod tests {
                 .tags
                 .as_ref()
                 .and_then(|tags| tags.get(SAMPLING_DECISION_MAKER_TAG_KEY)),
-            Some(&"-4".to_string()),
+            Some("-4"),
             "the decision-maker tag must be updated with the manual mechanism"
         );
         assert_eq!(
@@ -1211,10 +1228,14 @@ mod tests {
                     mechanism: Some(mechanism::DEFAULT),
                 },
                 origin: None,
-                tags: Some(HashMap::from([(
-                    SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
-                    mechanism::DEFAULT.to_cow().into_owned(),
-                )])),
+                tags: Some(Arc::new({
+                    let mut tags = PropagationTags::new();
+                    tags.insert(
+                        Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
+                        mechanism::DEFAULT.to_cow().into_owned(),
+                    );
+                    tags
+                })),
                 ot: Some("rv:65cd67504a538e;th:e6666666666666".to_string()),
                 // The rv comes from the upstream `ot` member, not from a local probability
                 // decision: it must be forwarded by the manual decision.
