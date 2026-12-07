@@ -14,9 +14,6 @@ use libdd_profiling::exporter::config;
 pub const DEFAULT_AGENT_URL: &str = "http://127.0.0.1:8126";
 
 /// The upload target for sealed-segment profiles.
-///
-/// The [`Debug`] implementation redacts the agentless `api_key`, so logging an endpoint (or a
-/// [`Dial9UploaderBuilder`](crate::Dial9UploaderBuilder) holding one) never leaks the credential.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// A Datadog Agent running at this base URL (without the `/profiling/v1/input`), e.g.
