@@ -117,9 +117,8 @@ impl DebugArchive {
         if !recently_warned {
             self.last_warn = Some(Instant::now());
             warn!(
-                "dial9-profiler: debug archive write failed ({}/{} failures so far, \
+                "dial9-profiler: debug archive write failed ({} failures so far, \
                  further failures silenced for {:?}): {error}: {}",
-                self.failed_writes,
                 self.failed_writes,
                 WARN_INTERVAL,
                 path.display()
