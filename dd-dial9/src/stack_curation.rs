@@ -209,6 +209,8 @@ pub(crate) fn strip_boring_generics(symbol: &str) -> String {
                     out.push('<');
                     out.push_str(&filtered);
                     out.push('>');
+                } else if out.ends_with("::") {
+                    out.truncate(out.len() - 2);
                 }
 
                 i = close + 1;
@@ -567,6 +569,35 @@ mod tests {
         assert_eq!(last_segment("foo::bar::<T>"), "bar::<T>");
         assert_eq!(shorten_path("a::b::c::<T>"), "a::b::c::<T>");
         assert_eq!(shorten_path("a::b::c::d::<T>"), "b::c::d::<T>");
+    }
+
+    #[test]
+    fn turbofish_separator_is_removed_when_all_args_are_boring() {
+        assert_eq!(
+            strip_boring_generics("my_app::worker::run::<T>"),
+            "my_app::worker::run"
+        );
+        assert_eq!(
+            strip_boring_generics("app::worker::run::<Fut>::{{closure}}"),
+            "app::worker::run::{{closure}}"
+        );
+        assert_eq!(
+            strip_boring_generics("my_app::worker::run::<T, Fut>"),
+            "my_app::worker::run"
+        );
+        assert_eq!(strip_boring_generics("::<T>"), "");
+        assert_eq!(
+            curate_symbol("my_app::worker::run::<T>"),
+            "my_app::worker::run"
+        );
+        assert_eq!(
+            curate_symbol("app::worker::run::<Fut>::{{closure}}"),
+            "app::worker::run::{{closure}}"
+        );
+        assert_eq!(
+            curate_symbol("a::b::c::d::<T>::{{closure}}"),
+            "b::c::d::{{closure}}"
+        );
     }
 
     #[test]
