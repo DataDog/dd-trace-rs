@@ -19,9 +19,12 @@
 //! One caveat: messages still queued when the receiver is dropped never release their reservation.
 //! But any every later send fails `Disconnected` anyway.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use tokio::sync::mpsc;
@@ -82,10 +85,27 @@ struct Budget {
 
 /// The producing end of a byte-budgeted channel. Cloning shares the underlying tokio sender and
 /// the budget.
-#[derive(Debug, Clone)]
 pub(crate) struct Sender<T> {
     tx: mpsc::UnboundedSender<T>,
     budget: Arc<Budget>,
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Sender {
+            tx: self.tx.clone(),
+            budget: self.budget.clone(),
+        }
+    }
+}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender")
+            .field("tx", &self.tx)
+            .field("budget", &self.budget)
+            .finish()
+    }
 }
 
 /// The consuming end of a byte-budgeted channel.
