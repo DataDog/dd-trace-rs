@@ -152,10 +152,11 @@ fn short_type_name(ty: &str) -> String {
         return format!("({elements})");
     }
 
-    if let Some(inner) = last.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return match split_array_type(inner) {
-            Some((elem, len)) => format!("[{}; {len}]", short_type_name(elem)),
-            None => format!("[{}]", short_type_name(inner.trim())),
+    if let Some(ArrayType { element, length }) = parse_array(last) {
+        let short_elem = short_type_name(element);
+        return match length {
+            Some(len) => format!("[{short_elem}; {len}]"),
+            None => format!("[{short_elem}]"),
         };
     }
 
@@ -166,11 +167,28 @@ fn short_type_name(ty: &str) -> String {
     }
 }
 
-/// Splits an array body `T; N` at the top-level `;` separator, if present.
-fn split_array_type(inner: &str) -> Option<(&str, &str)> {
-    let (semi, ..) = scan_nesting(inner.as_bytes())
-        .find(|&(_, b, nesting)| b == b';' && nesting.is_top_level())?;
-    Some((inner[..semi].trim(), inner[semi + 1..].trim()))
+/// A parsed slice or array type: `[T]` (`length: None`) or `[T; N]` (`length: Some(N)`).
+struct ArrayType<'a> {
+    element: &'a str,
+    length: Option<&'a str>,
+}
+
+/// Parses a slice (`[T]`) or fixed-size array (`[T; N]`) type into its element type and optional
+/// length.
+fn parse_array(ty: &str) -> Option<ArrayType<'_>> {
+    let inner = ty.strip_prefix('[')?.strip_suffix(']')?;
+    match scan_nesting(inner.as_bytes())
+        .find(|&(_, b, nesting)| b == b';' && nesting.is_top_level())
+    {
+        Some((semi, ..)) => Some(ArrayType {
+            element: inner[..semi].trim(),
+            length: Some(inner[semi + 1..].trim()),
+        }),
+        None => Some(ArrayType {
+            element: inner.trim(),
+            length: None,
+        }),
+    }
 }
 
 /// Splits on commas that sit outside any `<...>`, `(...)`, or `[...]` group.
