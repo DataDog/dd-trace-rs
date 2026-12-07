@@ -62,7 +62,9 @@ impl DebugArchive {
             // The attempt counter breaks ties if two directories are generated within the same
             // nanosecond (only possible if `new` is called in a tight loop).
             let dir = base.join(format!("dial9-trace-{pid}-{nanos}-{attempt}"));
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&dir) {
                 Ok(()) => {
                     return Ok(Self {
                         dir,
