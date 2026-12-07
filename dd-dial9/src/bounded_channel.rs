@@ -135,6 +135,15 @@ impl<T: ByteLen> Sender<T> {
             let next = match current.checked_add(len) {
                 Some(next) if next <= self.budget.limit => next,
                 _ => {
+                    // If the receiver has been dropped, we favour `Disconnected` as an error,
+                    // letting the caller distinguish between a dropped receiver and backpressure.
+                    if self.tx.is_closed() {
+                        return Err(TrySendError {
+                            reason: SendErrorReason::Disconnected,
+                            message: msg,
+                        });
+                    }
+
                     return Err(TrySendError {
                         reason: SendErrorReason::Full,
                         message: msg,
