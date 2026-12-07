@@ -14,8 +14,8 @@
 //! Nothing ever reads the archive back, it's a pure debugging feature. Every run gets its own
 //! directory, and failures never break the pipeline.
 //!
-//! Currently enabled for by default for debug builds (but this is handled at usage site, the
-//! decision is not mode within this module).
+//! [DebugArchive] implements [SegmentProcessor]. To enable it, explicitly add it to a dial9
+//! processing pipeline.
 
 use std::io;
 use std::path::{Path, PathBuf};
