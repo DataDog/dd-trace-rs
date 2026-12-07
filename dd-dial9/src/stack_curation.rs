@@ -21,18 +21,19 @@ fn is_boring_generic_param(param: &str) -> bool {
         || matches!(param, "Fut" | "Req" | "Res" | "Bs" | "InnerFuture")
 }
 
-/// Bracket nesting at some point of a symbol: open `<...>` generic groups and
-/// `(...)` tuple/argument groups.
+/// Bracket nesting at some point of a symbol: open `<...>` generic groups,
+/// `(...)` tuple/argument groups, and `[...]` slice/array groups.
 #[derive(Debug, Clone, Copy, Default)]
 struct Nesting {
     angle: u32,
     paren: u32,
+    bracket: u32,
 }
 
 impl Nesting {
-    /// Whether this point sits outside every `<...>` and `(...)` group.
+    /// Whether this point sits outside every `<...>`, `(...)`, and `[...]` group.
     fn is_top_level(self) -> bool {
-        self.angle == 0 && self.paren == 0
+        self.angle == 0 && self.paren == 0 && self.bracket == 0
     }
 }
 
@@ -51,6 +52,8 @@ fn scan_nesting(bytes: &[u8]) -> impl Iterator<Item = (usize, u8, Nesting)> + '_
             b'>' => nesting.angle = nesting.angle.saturating_sub(1),
             b'(' => nesting.paren += 1,
             b')' => nesting.paren = nesting.paren.saturating_sub(1),
+            b'[' => nesting.bracket += 1,
+            b']' => nesting.bracket = nesting.bracket.saturating_sub(1),
             _ => {}
         }
         (i, b, nesting)
@@ -66,8 +69,8 @@ fn find_matching_angle(bytes: &[u8], open: usize) -> Option<usize> {
         .map(|(i, ..)| open + i)
 }
 
-/// Splits a symbol path on `::` boundaries that sit outside any `<...>` group or `(...)`
-/// tuple/argument group. The result is the component of the top-level type path.
+/// Splits a symbol path on `::` boundaries that sit outside any `<...>`, `(...)`, or `[...]`
+/// group. The result is the component of the top-level type path.
 ///
 /// A `::` followed directly by `<` is a turbofish (`capture::<T>`), not a path separator, so it
 /// does not split.
@@ -112,8 +115,10 @@ fn last_segment(symbol: &str) -> &str {
 /// The display form of an impl/trait type in the `<T as Trait>::method` curation.
 ///
 /// Strip boring generics, take the last segment, and cut any surviving generic arguments
-/// (`Vec<u8,alloc::alloc::Global>` becomes `Vec`). Tuple impl types are shortened element-wise:
-/// `(alloc::string::String, alloc::string::String)` becomes `(String, String)`.
+/// (`Vec<u8,alloc::alloc::Global>` becomes `Vec`). Compound impl types are shortened inside their
+/// delimiters: tuples element-wise (`(alloc::string::String, alloc::string::String)` becomes
+/// `(String, String)`), and slices/arrays by element type (`[alloc::string::String; 4]` becomes
+/// `[String; 4]`).
 ///
 /// # Example
 ///
@@ -122,14 +127,21 @@ fn last_segment(symbol: &str) -> &str {
 /// dial9_tokio_telemetry::traced::TracedFuture     => TracedFuture
 /// core::future::future::Future                    => Future
 /// (alloc::string::String, alloc::string::String)  => (String, String)
+/// [alloc::string::String]                         => [String]
+/// [alloc::string::String; 4]                      => [String; 4]
 /// ```
 fn short_type_name(ty: &str) -> String {
     let stripped = strip_boring_generics(ty);
     let last = last_segment(&stripped);
 
-    if last.starts_with('(') && last.ends_with(')') {
-        let inner = &last[1..last.len() - 1];
+    if let Some(rest) = last.strip_prefix("&mut ") {
+        return format!("&mut {}", short_type_name(rest));
+    }
+    if let Some(rest) = last.strip_prefix('&') {
+        return format!("&{}", short_type_name(rest));
+    }
 
+    if let Some(inner) = last.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         let elements = split_top_level_commas(inner)
             .into_iter()
             .map(str::trim)
@@ -140,6 +152,13 @@ fn short_type_name(ty: &str) -> String {
         return format!("({elements})");
     }
 
+    if let Some(inner) = last.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match split_array_type(inner) {
+            Some((elem, len)) => format!("[{}; {len}]", short_type_name(elem)),
+            None => format!("[{}]", short_type_name(inner.trim())),
+        };
+    }
+
     // Cut surviving generic arguments. A segment that starts with `<` is kept as-is.
     match last.find('<') {
         Some(i) if i > 0 => last[..i].to_string(),
@@ -147,7 +166,14 @@ fn short_type_name(ty: &str) -> String {
     }
 }
 
-/// Splits on commas that sit outside any `<...>` or `(...)` group.
+/// Splits an array body `T; N` at the top-level `;` separator, if present.
+fn split_array_type(inner: &str) -> Option<(&str, &str)> {
+    let (semi, ..) = scan_nesting(inner.as_bytes())
+        .find(|&(_, b, nesting)| b == b';' && nesting.is_top_level())?;
+    Some((inner[..semi].trim(), inner[semi + 1..].trim()))
+}
+
+/// Splits on commas that sit outside any `<...>`, `(...)`, or `[...]` group.
 fn split_top_level_commas(inner: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut part_start = 0usize;
@@ -618,6 +644,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn slice_and_array_impl_types_preserve_boundaries() {
+        let cases = [
+            (
+                "<[alloc::string::String] as core::fmt::Debug>::fmt",
+                "[String]::fmt",
+            ),
+            (
+                "<[alloc::string::String; 4] as core::fmt::Debug>::fmt",
+                "[String; 4]::fmt",
+            ),
+            (
+                "<[alloc::vec::Vec<u8, alloc::alloc::Global>] as core::fmt::Debug>::fmt",
+                "[Vec]::fmt",
+            ),
+            (
+                "<[[alloc::string::String; 4]; 2] as core::fmt::Debug>::fmt",
+                "[[String; 4]; 2]::fmt",
+            ),
+            (
+                "<[(alloc::string::String, alloc::vec::Vec<u8>); 4] as core::fmt::Debug>::fmt",
+                "[(String, Vec); 4]::fmt",
+            ),
+            (
+                "<&[alloc::string::String] as core::fmt::Debug>::fmt",
+                "&[String]::fmt",
+            ),
+            (
+                "<&mut [alloc::vec::Vec<u8>] as core::fmt::Debug>::fmt",
+                "&mut [Vec]::fmt",
+            ),
+            ("<[u8; 32] as core::fmt::Debug>::fmt", "[u8; 32]::fmt"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(curate_symbol(raw), expected, "input: {raw}");
+        }
+    }
+
     /// Malformed symbols (a stray leading `>`, unbalanced groups) must curate
     /// to *something* rather than panic: a panic here unwinds the uploader
     /// thread and silently ends profiling for the rest of the run.
@@ -635,6 +699,11 @@ mod tests {
             "<a as",
             "::",
             ":::",
+            "[a",
+            "]a::b",
+            "[]",
+            "[;]",
+            "&",
         ];
         for raw in corpus {
             let _ = curate_symbol(raw);
