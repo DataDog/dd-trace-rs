@@ -52,6 +52,7 @@ impl ByteLen for Vec<u8> {
 }
 
 /// Why a send was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendErrorReason {
     /// The message would take the queued bytes over the budget.
     Full,
@@ -73,11 +74,7 @@ pub(crate) struct TrySendError<T> {
 
 impl<T> std::fmt::Debug for TrySendError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.reason {
-            SendErrorReason::Full => "Full",
-            SendErrorReason::TooLarge => "TooLarge",
-            SendErrorReason::Disconnected => "Disconnected",
-        })
+        fmt::Debug::fmt(&self.reason, f)
     }
 }
 
@@ -254,7 +251,7 @@ mod tests {
         let (tx, _rx) = channel::<Vec<u8>>(8);
         match tx.try_send(payload(9)) {
             Err(e) => {
-                assert!(matches!(e.reason, SendErrorReason::TooLarge));
+                assert_eq!(e.reason, SendErrorReason::TooLarge);
                 assert_eq!(e.message.len(), 9);
             }
             _ => panic!("a message over the whole budget must be refused TooLarge"),
@@ -269,22 +266,16 @@ mod tests {
         assert!(tx.try_send(payload(4)).is_ok());
         assert!(tx.try_send(payload(6)).is_ok());
         assert_eq!(tx.in_flight_bytes(), 10);
-        assert!(matches!(
-            tx.try_send(payload(1)),
-            Err(TrySendError {
-                reason: SendErrorReason::Full,
-                ..
-            })
-        ));
+        assert_eq!(
+            tx.try_send(payload(1)).unwrap_err().reason,
+            SendErrorReason::Full
+        );
         // The refused message left no phantom reservation behind.
         assert_eq!(tx.in_flight_bytes(), 10);
-        assert!(matches!(
-            tx.try_send(payload(1)),
-            Err(TrySendError {
-                reason: SendErrorReason::Full,
-                ..
-            })
-        ));
+        assert_eq!(
+            tx.try_send(payload(1)).unwrap_err().reason,
+            SendErrorReason::Full
+        );
 
         let dequeued = rx.try_recv().unwrap();
         assert_eq!(dequeued.len(), 4);
@@ -299,13 +290,10 @@ mod tests {
         let (tx, _rx) = channel::<Vec<u8>>(8);
         let tx2 = tx.clone();
         assert!(tx.try_send(payload(5)).is_ok());
-        assert!(matches!(
-            tx2.try_send(payload(4)),
-            Err(TrySendError {
-                reason: SendErrorReason::Full,
-                ..
-            })
-        ));
+        assert_eq!(
+            tx2.try_send(payload(4)).unwrap_err().reason,
+            SendErrorReason::Full
+        );
         assert!(tx2.try_send(payload(3)).is_ok());
         assert_eq!(tx.in_flight_bytes(), 8);
     }
@@ -318,19 +306,16 @@ mod tests {
         drop(rx);
         match tx.try_send(payload(4)) {
             Err(e) => {
-                assert!(matches!(e.reason, SendErrorReason::Disconnected));
+                assert_eq!(e.reason, SendErrorReason::Disconnected);
                 assert_eq!(e.message.len(), 4);
             }
             _ => panic!("must report Disconnected"),
         }
         assert_eq!(tx.in_flight_bytes(), 0);
-        assert!(matches!(
-            tx.try_send(payload(4)),
-            Err(TrySendError {
-                reason: SendErrorReason::Disconnected,
-                ..
-            })
-        ));
+        assert_eq!(
+            tx.try_send(payload(4)).unwrap_err().reason,
+            SendErrorReason::Disconnected
+        );
     }
 
     /// The core invariant under concurrency: many senders racing the CAS reservation can never
