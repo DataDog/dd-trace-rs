@@ -10,3 +10,6 @@
 //! Datadog app.
 
 #![cfg(target_os = "linux")]
+
+#[allow(dead_code)]
+mod bounded_channel;
