@@ -32,7 +32,14 @@ use tokio::sync::mpsc::error::{SendError, TryRecvError};
 
 /// A message whose queued memory this channel can measure. Implemented for `Vec<u8>` (the payload
 /// type this module exists for) and, in `crate::sink`, for the queued-segment envelope that wraps
-/// one.
+/// one. The channel is built on the assumption that [ByteLen::byte_len] is cheap like [Vec::len].
+///
+/// A type `T` that implements [ByteLen] must guarantee that other threads _cannot_ impact the byte
+/// length of an owned copy of `T`, for example through atomics. That is, if I own `t: T`,
+/// `t.byte_len()` must always return the same value as long as I don't mutate `t` myself. This is
+/// need to guarantee that the byte lengths measured when enqueuing and dequeuing a message agree.
+/// For example, `T = Arc<AtomicPtr<Vec<u8>>>` with the obvious implementation for [ByteLen] would
+/// violate this condition.
 pub(crate) trait ByteLen {
     /// The number of bytes this message contributes to the channel's budget.
     fn byte_len(&self) -> usize;
