@@ -17,9 +17,11 @@
 //! [DebugArchive] implements [SegmentProcessor]. To enable it, explicitly add it to a dial9
 //! processing pipeline.
 
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use dial9::core::pipeline::{Payload, ProcessError, SegmentData, SegmentProcessor};
 use tracing::warn;
@@ -62,7 +64,7 @@ impl DebugArchive {
             // The attempt counter breaks ties if two directories are generated within the same
             // nanosecond (only possible if `new` is called in a tight loop).
             let dir = base.join(format!("dial9-trace-{pid}-{nanos}-{attempt}"));
-            let mut builder = std::fs::DirBuilder::new();
+            let mut builder = fs::DirBuilder::new();
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             match builder.create(&dir) {
                 Ok(()) => {
@@ -95,25 +97,42 @@ impl DebugArchive {
         self.failed_writes
     }
 
-    /// Archives one segment's payload, best-effort. A failure is counted and warned about
-    /// (rate-limited) but never propagated: the archive must not be able to break recording.
+    /// Convenience wrapper around [Self::archive_impl] that takes a `&self` for tests.
+    #[cfg(test)]
     fn archive(&mut self, index: u32, payload: &Payload) {
-        let path = self.dir.join(format!("trace.{index}.bin"));
-        let mut file = match std::fs::File::create(&path) {
-            Ok(file) => file,
-            Err(e) => return self.record_failure(&path, e),
-        };
-        for chunk in payload.chunks() {
-            if let Err(e) = std::io::Write::write_all(&mut file, chunk) {
-                return self.record_failure(&path, e);
-            }
+        if let Err(e) = Self::archive_impl(self.dir.clone(), index, payload) {
+            self.record_failure(index, e);
         }
     }
 
+    fn archive_name(index: u32) -> String {
+        format!("trace.{index}.bin")
+    }
+
+    /// Archives one segment's payload, best-effort. A failure is counted and warned about
+    /// (rate-limited) but never propagated: the archive must not be able to break recording.
+    ///
+    /// This function doesn't borrow from `&self` to avoid issues when calling this method in
+    /// [tokio::task::spawn_blocking]. We can copy the necessary data out of [DebugArchive] as
+    /// needed.
+    fn archive_impl(dir: PathBuf, index: u32, payload: &Payload) -> Result<(), io::Error> {
+        let mut path = dir;
+        path.push(Self::archive_name(index));
+        let mut file = fs::File::create(&path)?;
+
+        for chunk in payload.chunks() {
+            std::io::Write::write_all(&mut file, chunk)?;
+        }
+
+        Ok(())
+    }
+
     /// Counts a failed write and emits a rate-limited `warn!`.
-    fn record_failure(&mut self, path: &Path, error: io::Error) {
+    fn record_failure(&mut self, index: u32, error: io::Error) {
         self.failed_writes += 1;
         let recently_warned = self.last_warn.is_some_and(|t| t.elapsed() < WARN_INTERVAL);
+        let path = self.dir.join(Self::archive_name(index));
+
         if !recently_warned {
             self.last_warn = Some(Instant::now());
             warn!(
@@ -139,9 +158,18 @@ impl SegmentProcessor for DebugArchive {
         Box<dyn std::future::Future<Output = Result<SegmentData, ProcessError>> + Send + '_>,
     > {
         let index = data.segment().index();
-        self.archive(index, data.payload());
-        // Always pass the segment on unchanged: the archive is a pure side channel.
-        Box::pin(async move { Ok(data) })
+        let payload = data.payload().clone();
+        let path = self.dir.clone();
+
+        Box::pin(async move {
+            if let Ok(Err(e)) =
+                tokio::task::spawn_blocking(move || Self::archive_impl(path, index, &payload)).await
+            {
+                self.record_failure(index, e);
+            }
+            // Always pass the segment on unchanged: the archive is a pure side channel.
+            Ok(data)
+        })
     }
 }
 
@@ -176,13 +204,13 @@ mod tests {
         let payload = Payload::from_vec(vec![1, 2, 3, 4, 5]);
         archive.archive(7, &payload);
         let written =
-            std::fs::read(archive.dir().join("trace.7.bin")).expect("archived file must exist");
+            fs::read(archive.dir().join("trace.7.bin")).expect("archived file must exist");
         assert_eq!(written, vec![1, 2, 3, 4, 5]);
 
         archive.archive(8, &Payload::from_vec(vec![9]));
         assert!(archive.dir().join("trace.8.bin").is_file());
         assert_eq!(
-            std::fs::read(archive.dir().join("trace.7.bin")).unwrap(),
+            fs::read(archive.dir().join("trace.7.bin")).unwrap(),
             vec![1, 2, 3, 4, 5],
             "a later segment must not overwrite an earlier one"
         );
@@ -194,7 +222,7 @@ mod tests {
     #[test]
     fn write_failures_are_counted_not_propagated() {
         let mut archive = DebugArchive::new().expect("temp dir creation must succeed");
-        std::fs::remove_dir(archive.dir()).expect("removing the archive dir must succeed");
+        fs::remove_dir(archive.dir()).expect("removing the archive dir must succeed");
 
         archive.archive(7, &Payload::from_vec(vec![1, 2, 3]));
         assert_eq!(archive.failed_writes(), 1);
