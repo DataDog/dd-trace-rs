@@ -332,10 +332,10 @@ pub use core::log;
 
 /// The `opentelemetry` crate this crate is built against.
 ///
-/// Use this re-export instead of a direct `opentelemetry` dependency. A
-/// different `opentelemetry` version is a different crate to the compiler, so
-/// its traits do not apply to the types this crate returns, and its global
-/// tracer does not see the provider this crate installs.
+/// Use this re-export, or depend on an `opentelemetry` version that is semver
+/// compatible with it. To the compiler, an incompatible version is a different
+/// crate: its traits do not apply to the types this crate returns, and its
+/// global tracer does not see the provider this crate installs.
 ///
 /// ```rust,no_run
 /// use datadog_opentelemetry::opentelemetry::trace::TracerProvider;

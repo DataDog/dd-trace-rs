@@ -27,9 +27,10 @@
 //!
 //! # Usage
 //!
-//! Import `lambda_runtime` and `datadog_opentelemetry` from this crate instead of
-//! depending on them directly. Two versions of one crate are two different crates to
-//! the compiler, so a handler built on another version does not fit [`TracedService`].
+//! Import `lambda_runtime` and `datadog_opentelemetry` from this crate, or depend on
+//! versions that are semver compatible with them. To the compiler, incompatible versions
+//! of one crate are different crates, so a handler built on one does not fit
+//! [`TracedService`].
 //!
 //! ```rust,no_run
 //! use datadog_aws_lambda::lambda_runtime::{self, service_fn, Error, LambdaEvent};
