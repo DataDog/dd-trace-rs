@@ -232,7 +232,7 @@ pub(crate) trait Decode {
     fn opt_u64_at(&self, idx: Option<usize>, name: &str) -> anyhow::Result<Option<u64>>;
 
     /// Reads a callchain field at pre-resolved index `idx`: borrows directly from the stack pool
-    /// when pooled, or collects inline delta-encoded frames.
+    /// when pooled, or collects inline frames.
     fn callchain_at(&self, idx: usize, name: &str) -> anyhow::Result<Cow<'_, [u64]>>;
 
     /// Reads an optional non-empty string field (inline or pooled) at pre-resolved index `idx`.
