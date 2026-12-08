@@ -4,11 +4,11 @@ include:
     file: '.gitlab/ci-rust-axum-realworld-parallel.yml'
   # Manual, allowed-to-fail Speedlab macrobenchmarks measuring this pipeline's build.
   - project: 'DataDog/apm-reliability/speedlab'
-    ref: 'fayssal/sdk-ci-dd-trace-rs'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
     file: '.gitlab/ci-sdk-rust-axum-realworld.yml'
     inputs:
       stage: rust-axum-realworld-parallel
-      speedlab_ref: 'fayssal/sdk-ci-dd-trace-rs'
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
 
 stages:
   - shared-pipeline-build
