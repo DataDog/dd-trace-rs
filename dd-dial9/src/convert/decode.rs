@@ -327,8 +327,10 @@ mod tests {
     use super::*;
     use dial9::__trace_format::encoder::Encoder;
     use dial9::__trace_format::schema::FieldDef;
-    use dial9::__trace_format::types::{FieldType, FieldValue};
-    use dial9::format::decoder::Decoder;
+    use dial9::__trace_format::types::{
+        FieldType, FieldValue, InternedStackFrames, InternedString, StackFrames,
+    };
+    use dial9::format::decoder::{Decoder, TryForEachError};
 
     #[test]
     fn event_layouts_handles_mid_segment_reset_with_reassigned_type_id() {
@@ -411,6 +413,379 @@ mod tests {
         assert!(
             msg.contains("PollStartEvent event is missing its `task_id` field"),
             "unexpected error: {msg}"
+        );
+    }
+
+    /// Encodes events against a single schema, decodes the segment, and hands each raw
+    /// event (with a fresh layout cache) to `f`.
+    fn with_decoded_events(
+        event_name: &str,
+        fields: &[(&str, FieldType)],
+        events: &[&[FieldValue]],
+        f: &mut dyn FnMut(&mut EventLayouts, &RawEvent<'_, '_>),
+    ) {
+        let mut enc = Encoder::new();
+        let schema = enc
+            .register_schema(
+                event_name,
+                fields
+                    .iter()
+                    .map(|(name, ty)| FieldDef::new(*name, *ty))
+                    .collect(),
+            )
+            .unwrap();
+
+        for values in events {
+            enc.write_event(&schema, 1_000, values).unwrap();
+        }
+
+        let bytes = enc.finish();
+        let mut decoder = Decoder::new(&bytes).unwrap();
+        let mut layouts = EventLayouts::default();
+
+        decoder
+            .try_for_each_event(|raw| -> Result<(), TryForEachError<()>> {
+                f(&mut layouts, &raw);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn opt_u64_at_reads_present_null_and_absent_optional_varints() {
+        // A present optional varint reads through as `Some`.
+        with_decoded_events(
+            "WorkerUnparkEvent",
+            &[
+                ("worker_id", FieldType::Varint),
+                ("sched_wait_ns", FieldType::OptionalVarint),
+            ],
+            &[&[FieldValue::Varint(2), FieldValue::Varint(500)]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_unpark(raw).unwrap();
+                assert_eq!(
+                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
+                        .unwrap(),
+                    Some(500)
+                );
+            },
+        );
+
+        // An explicitly null optional (`FieldValue::None` on the wire) reads as `None`.
+        with_decoded_events(
+            "WorkerUnparkEvent",
+            &[
+                ("worker_id", FieldType::Varint),
+                ("sched_wait_ns", FieldType::OptionalVarint),
+            ],
+            &[&[FieldValue::Varint(2), FieldValue::None]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_unpark(raw).unwrap();
+                assert_eq!(
+                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
+                        .unwrap(),
+                    None
+                );
+            },
+        );
+
+        // A schema that never carried the field at all resolves to no index, which the
+        // reader reports as `None` without touching the field list.
+        with_decoded_events(
+            "WorkerUnparkEvent",
+            &[("worker_id", FieldType::Varint)],
+            &[&[FieldValue::Varint(2)]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_unpark(raw).unwrap();
+                assert!(layout.sched_wait_ns.is_none());
+                assert_eq!(
+                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
+                        .unwrap(),
+                    None
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn opt_str_at_reads_inline_empty_and_null_strings() {
+        with_decoded_events(
+            "PollStartEvent",
+            &[
+                ("worker_id", FieldType::Varint),
+                ("task_id", FieldType::Varint),
+                ("spawn_loc", FieldType::OptionalString),
+            ],
+            &[
+                // A plain inline string reads through...
+                &[
+                    FieldValue::Varint(1),
+                    FieldValue::Varint(7),
+                    FieldValue::String("src/main.rs:10".into()),
+                ],
+                // ...an empty one is reported as `None` (no spawn location)...
+                &[
+                    FieldValue::Varint(1),
+                    FieldValue::Varint(8),
+                    FieldValue::String(String::new()),
+                ],
+                // ...and so is an explicitly null one.
+                &[
+                    FieldValue::Varint(1),
+                    FieldValue::Varint(9),
+                    FieldValue::None,
+                ],
+            ],
+            &mut |layouts, raw| {
+                let layout = layouts.poll_start(raw).unwrap();
+                let task_id = raw.u64_at(layout.task_id, "task_id").unwrap();
+                let loc = raw.opt_str_at(layout.spawn_loc, "spawn_loc").unwrap();
+                match task_id {
+                    7 => assert_eq!(loc, Some("src/main.rs:10")),
+                    8 => assert_eq!(loc, None, "empty strings read as absent"),
+                    9 => assert_eq!(loc, None, "null strings read as absent"),
+                    other => panic!("unexpected task id {other}"),
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn opt_str_at_resolves_pooled_strings_and_reports_pool_misses() {
+        let mut enc = Encoder::new();
+        let schema = enc
+            .register_schema(
+                "PollStartEvent",
+                vec![
+                    FieldDef::new("worker_id", FieldType::Varint),
+                    FieldDef::new("task_id", FieldType::Varint),
+                    FieldDef::new("spawn_loc", FieldType::OptionalPooledString),
+                ],
+            )
+            .unwrap();
+
+        let loc = enc.intern_string_infallible("src/api/handler.rs:42");
+        enc.write_event(
+            &schema,
+            1_000,
+            &[
+                FieldValue::Varint(1),
+                FieldValue::Varint(7),
+                FieldValue::PooledString(loc),
+            ],
+        )
+        .unwrap();
+
+        // A pooled id with no entry in this segment's string pool is a decode error,
+        // not a silent `None`.
+        enc.write_event(
+            &schema,
+            2_000,
+            &[
+                FieldValue::Varint(1),
+                FieldValue::Varint(8),
+                FieldValue::PooledString(InternedString::from_raw(999)),
+            ],
+        )
+        .unwrap();
+
+        let bytes = enc.finish();
+        let mut decoder = Decoder::new(&bytes).unwrap();
+        let mut layouts = EventLayouts::default();
+        let mut seen: Vec<(u64, Option<String>)> = Vec::new();
+
+        let result = decoder.try_for_each_event(|raw| -> anyhow::Result<()> {
+            let layout = layouts.poll_start(&raw)?;
+            seen.push((
+                raw.u64_at(layout.task_id, "task_id")?,
+                raw.opt_str_at(layout.spawn_loc, "spawn_loc")?
+                    .map(str::to_owned),
+            ));
+            Ok(())
+        });
+
+        // Iteration stops at the pool miss, but the interned string before it decoded fine.
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(err.contains("not found in the string pool"), "{err}");
+        assert_eq!(seen, vec![(7, Some("src/api/handler.rs:42".to_owned()))]);
+    }
+
+    #[test]
+    fn callchain_at_borrows_pooled_and_collects_inline_frames() {
+        // Inline frames (declared `FieldType::StackFrames`) are collected into an owned
+        // `Cow`, preserving their order.
+        with_decoded_events(
+            "TaskDumpEvent",
+            &[
+                ("task_id", FieldType::Varint),
+                ("callchain", FieldType::StackFrames),
+            ],
+            &[&[
+                FieldValue::Varint(7),
+                FieldValue::StackFrames(StackFrames::from(vec![0xabc, 0xdef])),
+            ]],
+            &mut |layouts, raw| {
+                let layout = layouts.task_dump(raw).unwrap();
+                match raw.callchain_at(layout.callchain, "callchain").unwrap() {
+                    Cow::Owned(frames) => assert_eq!(frames, vec![0xabc, 0xdef]),
+                    other => panic!("expected owned inline frames, got {other:?}"),
+                }
+            },
+        );
+
+        // Pooled frames (declared `FieldType::PooledStackFrames`) borrow from the
+        // segment's stack pool; an id with no pool entry is a decode error.
+        let mut enc = Encoder::new();
+        let schema = enc
+            .register_schema(
+                "TaskDumpEvent",
+                vec![
+                    FieldDef::new("task_id", FieldType::Varint),
+                    FieldDef::new("callchain", FieldType::PooledStackFrames),
+                ],
+            )
+            .unwrap();
+        let frames = enc.intern_stack_frames_infallible(&[0x123, 0x456]);
+
+        enc.write_event(
+            &schema,
+            1_000,
+            &[FieldValue::Varint(7), FieldValue::PooledStackFrames(frames)],
+        )
+        .unwrap();
+
+        enc.write_event(
+            &schema,
+            2_000,
+            &[
+                FieldValue::Varint(8),
+                FieldValue::PooledStackFrames(InternedStackFrames::from_raw(999)),
+            ],
+        )
+        .unwrap();
+
+        let bytes = enc.finish();
+        let mut decoder = Decoder::new(&bytes).unwrap();
+        let mut layouts = EventLayouts::default();
+        let mut seen = Vec::new();
+
+        let result = decoder.try_for_each_event(|raw| -> anyhow::Result<()> {
+            let layout = layouts.task_dump(&raw)?;
+            seen.push((
+                raw.u64_at(layout.task_id, "task_id")?,
+                raw.callchain_at(layout.callchain, "callchain")?
+                    .into_owned(),
+            ));
+            Ok(())
+        });
+
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(err.contains("not found in the stack pool"), "{err}");
+        assert_eq!(seen, vec![(7, vec![0x123, 0x456])]);
+    }
+
+    #[test]
+    fn readers_reject_unexpected_value_types() {
+        // A string where the optional-varint reader expects a varint is an error, not a
+        // silent zero or `None`.
+        with_decoded_events(
+            "WorkerUnparkEvent",
+            &[
+                ("worker_id", FieldType::Varint),
+                ("sched_wait_ns", FieldType::OptionalString),
+            ],
+            &[&[FieldValue::Varint(2), FieldValue::String("oops".into())]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_unpark(raw).unwrap();
+                let err = raw
+                    .opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
+                    .unwrap_err();
+                let msg = format!("{err:?}");
+                assert!(msg.contains("unexpected value"), "{msg}");
+            },
+        );
+
+        // Same for a required varint reader pointed at a string field.
+        with_decoded_events(
+            "WorkerParkEvent",
+            &[("worker_id", FieldType::String)],
+            &[&[FieldValue::String("oops".into())]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_park(raw).unwrap();
+                let err = raw.u64_at(layout.worker_id, "worker_id").unwrap_err();
+                let msg = format!("{err:?}");
+                assert!(msg.contains("unexpected value"), "{msg}");
+            },
+        );
+
+        // And for the optional-string reader pointed at a varint field.
+        with_decoded_events(
+            "PollStartEvent",
+            &[
+                ("worker_id", FieldType::Varint),
+                ("task_id", FieldType::Varint),
+                ("spawn_loc", FieldType::Varint),
+            ],
+            &[&[
+                FieldValue::Varint(1),
+                FieldValue::Varint(7),
+                FieldValue::Varint(5),
+            ]],
+            &mut |layouts, raw| {
+                let layout = layouts.poll_start(raw).unwrap();
+                let err = raw.opt_str_at(layout.spawn_loc, "spawn_loc").unwrap_err();
+                let msg = format!("{err:?}");
+                assert!(msg.contains("unexpected value"), "{msg}");
+            },
+        );
+    }
+
+    #[test]
+    fn layout_cache_serves_repeat_resolutions_from_the_slot() {
+        // Two events of the same type in one segment: the first resolution is cold, the
+        // second must come from the cache slot and yield identical indices.
+        let mut enc = Encoder::new();
+        let schema = enc
+            .register_schema(
+                "WorkerUnparkEvent",
+                vec![
+                    FieldDef::new("worker_id", FieldType::Varint),
+                    FieldDef::new("sched_wait_ns", FieldType::OptionalVarint),
+                ],
+            )
+            .unwrap();
+
+        enc.write_event(
+            &schema,
+            1_000,
+            &[FieldValue::Varint(2), FieldValue::Varint(500)],
+        )
+        .unwrap();
+
+        enc.write_event(&schema, 2_000, &[FieldValue::Varint(3), FieldValue::None])
+            .unwrap();
+
+        let bytes = enc.finish();
+        let mut decoder = Decoder::new(&bytes).unwrap();
+        let mut layouts = EventLayouts::default();
+        let mut seen = Vec::new();
+
+        decoder
+            .try_for_each_event(|raw| -> anyhow::Result<()> {
+                let layout = layouts.worker_unpark(&raw)?;
+                seen.push((
+                    layout.worker_id,
+                    layout.sched_wait_ns,
+                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")?,
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            seen,
+            vec![(0, Some(1), Some(500)), (0, Some(1), None)],
+            "both events must resolve to identical cached indices"
         );
     }
 }
