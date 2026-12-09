@@ -17,21 +17,6 @@ use opentelemetry_sdk::Resource;
 ))]
 use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
-pub(crate) const DEFAULT_OTLP_GRPC_PORT: u16 = 4317;
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
-pub(crate) const DEFAULT_OTLP_HTTP_PORT: u16 = 4318;
-
 /// Builds the OpenTelemetry Resource by merging Datadog config with provided resource.
 ///
 /// Priority order (highest to lowest):
@@ -126,96 +111,70 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
     matches!(protocol, OtlpProtocol::HttpJson)
 }
 
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
-    config
-        .otlp_metrics_protocol()
-        .or_else(|| config.otlp_protocol())
-        .unwrap_or(OtlpProtocol::Grpc)
+/// Headers in the form expected by the HTTP exporters.
+#[cfg(any(feature = "metrics-http", feature = "logs-http"))]
+pub(crate) fn http_headers(
+    headers: &[(String, String)],
+) -> std::collections::HashMap<String, String> {
+    headers.iter().cloned().collect()
 }
 
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_metrics_endpoint(
-    config: &Config,
-    protocol: &OtlpProtocol,
-) -> Result<String, String> {
-    let endpoint = config.otlp_metrics_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+/// Headers as gRPC metadata. Entries that are not valid metadata are skipped with a warning.
+#[cfg(any(feature = "metrics-grpc", feature = "logs-grpc"))]
+pub(crate) fn grpc_metadata(
+    headers: &[(String, String)],
+) -> opentelemetry_otlp::tonic_types::metadata::MetadataMap {
+    use hyper::http::{HeaderMap, HeaderName, HeaderValue};
+
+    let mut map = HeaderMap::new();
+    for (key, value) in headers {
+        match (
+            HeaderName::try_from(key.as_str()),
+            HeaderValue::try_from(value.as_str()),
+        ) {
+            (Ok(key), Ok(value)) => {
+                map.append(key, value);
+            }
+            _ => crate::dd_warn!("Ignoring invalid OTLP header '{}'", key),
+        }
     }
-
-    let endpoint = config.otlp_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
-    }
-
-    let agent_url = config.trace_agent_url();
-    let host = agent_url
-        .parse::<hyper::http::Uri>()
-        .ok()
-        .and_then(|url| url.host().map(|h| h.to_string()))
-        .unwrap_or_else(|| "localhost".to_string());
-
-    let port = match protocol {
-        OtlpProtocol::Grpc => DEFAULT_OTLP_GRPC_PORT,
-        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
-    };
-
-    Ok(format!("http://{host}:{port}"))
+    opentelemetry_otlp::tonic_types::metadata::MetadataMap::from_headers(map)
 }
 
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_metrics_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_metrics_timeout();
-    if timeout != 0 {
-        return timeout;
+/// A one-shot HTTP server recording the first lines of the first request it receives.
+#[cfg(all(test, any(feature = "metrics-http", feature = "logs-http")))]
+pub(crate) mod test_server {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::Duration;
+
+    /// Starts the server and returns its address and a receiver of the lowercased request lines.
+    pub(crate) fn spawn() -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&received).to_lowercase());
+        });
+        (addr, rx)
     }
-    config.otlp_timeout()
-}
 
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_protocol(config: &Config) -> OtlpProtocol {
-    config
-        .otlp_logs_protocol()
-        .or_else(|| config.otlp_protocol())
-        .unwrap_or(OtlpProtocol::Grpc)
-}
-
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_endpoint(
-    config: &Config,
-    protocol: &OtlpProtocol,
-) -> Result<String, String> {
-    let endpoint = config.otlp_logs_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+    /// Waits for the request recorded by the server.
+    pub(crate) fn request(rx: &Receiver<String>) -> String {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("no request reached the OTLP endpoint")
     }
-
-    let endpoint = config.otlp_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
-    }
-
-    let agent_url = config.trace_agent_url();
-    let host = agent_url
-        .parse::<hyper::http::Uri>()
-        .ok()
-        .and_then(|url| url.host().map(|h| h.to_string()))
-        .unwrap_or_else(|| "localhost".to_string());
-
-    let port = match protocol {
-        OtlpProtocol::Grpc => DEFAULT_OTLP_GRPC_PORT,
-        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
-    };
-
-    Ok(format!("http://{host}:{port}"))
-}
-
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_logs_timeout();
-    if timeout != 0 {
-        return timeout;
-    }
-    config.otlp_timeout()
 }

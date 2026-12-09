@@ -487,6 +487,39 @@
         "propertyKeys": ["otlp_timeout"]
       }
     ],
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": null,
+        "propertyKeys": ["otlp_traces_endpoint"]
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS": [
+      {
+        "version": "A",
+        "type": "map",
+        "default": null,
+        "propertyKeys": ["otlp_traces_headers"],
+        "sensitive": true
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": null,
+        "propertyKeys": ["otlp_traces_protocol"]
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT": [
+      {
+        "version": "A",
+        "type": "int",
+        "default": null,
+        "propertyKeys": ["otlp_traces_timeout"]
+      }
+    ],
     "OTEL_LOGS_EXPORTER": [
       {
         "version": "B",
@@ -541,6 +574,14 @@
         "type": "string",
         "default": null,
         "propertyKeys": []
+      }
+    ],
+    "OTEL_TRACES_EXPORTER": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": null,
+        "propertyKeys": ["otel_traces_exporter"]
       }
     ],
     "_DD_TRACE_STATS_COMPUTATION_EXPERIMENTAL_CLIENT_OBFUSCATION_ENABLED": [

@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-use std::time::Duration;
-
+#[cfg(feature = "logs-http")]
+use opentelemetry_otlp::WithHttpConfig;
+#[cfg(feature = "logs-grpc")]
+use opentelemetry_otlp::WithTonicConfig;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use opentelemetry_otlp::{LogExporter, WithExportConfig};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
@@ -13,13 +14,16 @@ use opentelemetry_sdk::Resource;
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::configuration::OtlpProtocol;
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+use crate::core::configuration::otlp::{OtlpSignalConfig, Signal};
 use crate::core::configuration::Config;
 use crate::dd_warn;
+#[cfg(feature = "logs-grpc")]
+use crate::otlp_utils::grpc_metadata;
+#[cfg(feature = "logs-http")]
+use crate::otlp_utils::http_headers;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-use crate::otlp_utils::{
-    build_otel_resource, get_otlp_logs_endpoint, get_otlp_logs_protocol, get_otlp_logs_timeout,
-    is_unsupported_protocol,
-};
+use crate::otlp_utils::{build_otel_resource, is_unsupported_protocol};
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::telemetry_logs_exporter::TelemetryTrackingLogExporter;
 
@@ -36,12 +40,16 @@ pub fn create_logger_provider(
         return SdkLoggerProvider::builder().build();
     }
 
-    if config.otel_logs_exporter() == "none" {
-        dd_warn!("OTEL_LOGS_EXPORTER is set to 'none'. Logs will not be exported.");
+    let otlp = config.otlp_signal_config(Signal::Logs);
+    if !otlp.enabled {
+        dd_warn!(
+            "OTEL_LOGS_EXPORTER is set to '{}', which does not include 'otlp'. Logs will not be exported.",
+            config.otel_logs_exporter()
+        );
         return SdkLoggerProvider::builder().build();
     }
 
-    let protocol = get_otlp_logs_protocol(&config);
+    let protocol = otlp.protocol;
 
     if is_unsupported_protocol(protocol) {
         dd_warn!("UNSUPPORTED PROTOCOL: HTTP/JSON protocol is not natively supported by opentelemetry-otlp. Logs will not be exported. Use 'grpc' or 'http/protobuf' instead.");
@@ -60,27 +68,7 @@ pub fn create_logger_provider(
         return SdkLoggerProvider::builder().build();
     }
 
-    let mut endpoint = match get_otlp_logs_endpoint(&config, &protocol) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            dd_warn!(
-                "Failed to get OTLP logs endpoint: {}. Logs will not be exported.",
-                err
-            );
-            return SdkLoggerProvider::builder().build();
-        }
-    };
-
-    if matches!(protocol, OtlpProtocol::HttpProtobuf) && !endpoint.ends_with("/v1/logs") {
-        endpoint = endpoint.trim_end_matches('/').to_string();
-        if !endpoint.is_empty() {
-            endpoint.push_str("/v1/logs");
-        }
-    }
-
-    let timeout = Duration::from_millis(get_otlp_logs_timeout(&config) as u64);
-
-    let exporter = match build_logs_exporter(protocol, endpoint.clone(), timeout) {
+    let exporter = match build_logs_exporter(&otlp) {
         Ok(exporter) => exporter,
         Err(err) => {
             dd_warn!(
@@ -104,17 +92,14 @@ pub fn create_logger_provider(
 }
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-fn build_logs_exporter(
-    protocol: OtlpProtocol,
-    endpoint: String,
-    timeout: Duration,
-) -> Result<LogExporter, String> {
-    match protocol {
+fn build_logs_exporter(otlp: &OtlpSignalConfig) -> Result<LogExporter, String> {
+    match otlp.protocol {
         #[cfg(feature = "logs-grpc")]
         OtlpProtocol::Grpc => opentelemetry_otlp::LogExporter::builder()
             .with_tonic()
-            .with_endpoint(endpoint)
-            .with_timeout(timeout)
+            .with_endpoint(otlp.endpoint.as_str())
+            .with_timeout(otlp.timeout)
+            .with_metadata(grpc_metadata(&otlp.headers))
             .build()
             .map_err(|e| format!("Failed to build OTLP gRPC exporter: {e}")),
         #[cfg(not(feature = "logs-grpc"))]
@@ -122,8 +107,9 @@ fn build_logs_exporter(
         #[cfg(feature = "logs-http")]
         OtlpProtocol::HttpProtobuf => opentelemetry_otlp::LogExporter::builder()
             .with_http()
-            .with_endpoint(endpoint)
-            .with_timeout(timeout)
+            .with_endpoint(otlp.endpoint.as_str())
+            .with_timeout(otlp.timeout)
+            .with_headers(http_headers(&otlp.headers))
             .build()
             .map_err(|e| format!("Failed to build OTLP HTTP/protobuf exporter: {e}")),
         #[cfg(not(feature = "logs-http"))]
@@ -131,5 +117,35 @@ fn build_logs_exporter(
             Err("HTTP/protobuf protocol requires 'logs-http' feature".to_string())
         }
         OtlpProtocol::HttpJson => Err("HTTP/JSON protocol not supported".to_string()),
+    }
+}
+
+#[cfg(all(test, feature = "logs-http"))]
+mod tests {
+    use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+
+    use super::*;
+    use crate::otlp_utils::test_server;
+
+    #[test]
+    fn http_export_uses_signal_endpoint_as_is_and_sends_headers() {
+        let (addr, rx) = test_server::spawn();
+        let endpoint = format!("http://{addr}/custom/path");
+        let config = Config::from_env_vars(&[
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", &endpoint),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-api-key=a%20b"),
+        ]);
+
+        let provider = create_logger_provider(Arc::new(config), None);
+        let logger = provider.logger("test");
+        let mut record = logger.create_log_record();
+        record.set_body("hello".into());
+        logger.emit(record);
+        let _ = provider.force_flush();
+
+        let request = test_server::request(&rx);
+        assert!(request.starts_with("post /custom/path "), "{request}");
+        assert!(request.contains("x-api-key: a b"), "{request}");
     }
 }
