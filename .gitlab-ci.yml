@@ -1,7 +1,5 @@
 include:
   - local: ".gitlab/one-pipeline.locked.yml"
-  - project: 'DataDog/apm-reliability/apm-sdks-benchmarks'
-    file: '.gitlab/ci-rust-axum-realworld-parallel.yml'
   # Speedlab macrobenchmarks measuring this pipeline's build; allowed to fail, started per
   # the workflow:rules below.
   # See .gitlab/BENCHMARKS.md.
@@ -17,7 +15,6 @@ stages:
   - shared-pipeline-test
   - shared-pipeline-publish
   - rust-axum-realworld-parallel
-  - rust-axum-realworld-parallel-slo
 
 variables:
   REPO_LANG: rust
