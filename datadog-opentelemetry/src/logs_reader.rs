@@ -43,7 +43,7 @@ pub fn create_logger_provider(
     let otlp = config.otlp_signal_config(Signal::Logs);
     if !otlp.enabled {
         dd_warn!(
-            "OTEL_LOGS_EXPORTER is set to '{}', which does not include 'otlp'. Logs will not be exported.",
+            "OTEL_LOGS_EXPORTER is set to '{}', which includes 'none'. Logs will not be exported.",
             config.otel_logs_exporter()
         );
         return SdkLoggerProvider::builder().build();

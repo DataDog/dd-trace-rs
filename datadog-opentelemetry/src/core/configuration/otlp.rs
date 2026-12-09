@@ -106,7 +106,7 @@ pub(crate) fn resolve_otlp_signal_config(
         .unwrap_or(DEFAULT_OTLP_TIMEOUT_MS);
 
     OtlpSignalConfig {
-        enabled: raw.dd_enabled && exporters_contain_otlp(raw.exporters),
+        enabled: raw.dd_enabled && otlp_selected(signal, raw.exporters),
         endpoint: resolve_endpoint(signal, protocol, raw),
         protocol,
         headers: parse_headers(headers),
@@ -148,11 +148,21 @@ fn default_base_endpoint(protocol: OtlpProtocol, agent_url: &str) -> String {
     format!("http://{host}:{port}")
 }
 
-/// Whether the comma separated exporter list contains `otlp`; other entries are ignored.
-fn exporters_contain_otlp(exporters: &str) -> bool {
-    exporters
-        .split(',')
-        .any(|exporter| exporter.trim().eq_ignore_ascii_case("otlp"))
+/// Whether OTLP is selected by the comma separated exporter list.
+///
+/// `none` disables the signal, `otlp` enables it, other entries are ignored. A list with neither
+/// (empty or only unsupported entries) is treated as unset: traces default to off, metrics and
+/// logs to on.
+fn otlp_selected(signal: Signal, exporters: &str) -> bool {
+    let has = |name: &str| {
+        exporters
+            .split(',')
+            .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
+    };
+    if has("none") {
+        return false;
+    }
+    has("otlp") || signal != Signal::Traces
 }
 
 /// Parses `k1=v1,k2=v2`, percent-decoding values. Malformed entries are skipped.
@@ -353,6 +363,12 @@ mod tests {
         ] {
             let cfg = resolve(Signal::Traces, &[("OTEL_TRACES_EXPORTER", value)]);
             assert_eq!(cfg.enabled, expected, "{value:?}");
+        }
+        // Non-regression: empty and invalid lists are treated as unset (default on for metrics and
+        // logs, off for traces).
+        for value in ["", "invalid", "console,jaeger"] {
+            assert!(resolve(Signal::Metrics, &[("OTEL_METRICS_EXPORTER", value)]).enabled);
+            assert!(resolve(Signal::Logs, &[("OTEL_LOGS_EXPORTER", value)]).enabled);
         }
         assert!(!resolve(Signal::Metrics, &[("OTEL_METRICS_EXPORTER", "none")]).enabled);
         assert!(!resolve(Signal::Logs, &[("DD_LOGS_OTEL_ENABLED", "false")]).enabled);

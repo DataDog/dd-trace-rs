@@ -56,7 +56,7 @@ pub fn create_meter_provider(
     let otlp = config.otlp_signal_config(Signal::Metrics);
     if !otlp.enabled {
         dd_warn!(
-            "OTEL_METRICS_EXPORTER is set to '{}', which does not include 'otlp'. Metrics will not be exported.",
+            "OTEL_METRICS_EXPORTER is set to '{}', which includes 'none'. Metrics will not be exported.",
             config.otel_metrics_exporter()
         );
         return SdkMeterProvider::builder().build();
