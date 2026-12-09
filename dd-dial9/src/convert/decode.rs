@@ -4,9 +4,9 @@
 //! Field decoding for raw dial9 trace events.
 //!
 //! The dial9 pipeline hands us events encoded in the dial9 binary format. We used to deserialize
-//! them into nice typed structure through `serde`. However, this proved expansive.
+//! them into nice typed structure through `serde`. However, this proved expensive.
 //!
-//! This module provides helper to read specific fields of a binary encoded event directly and thus
+//! This module provides helpers to read specific fields of a binary encoded event directly and thus
 //! cheaply. The precise layout of dial9 events isn't known statically, but we can get a dynamic
 //! representation (that typically tells us: if you're looking for field "task_id", read at offset
 //! XXX). Each recognized event type has a fixed wire schema for the lifetime of a process.
@@ -334,7 +334,8 @@ mod tests {
 
     #[test]
     fn event_layouts_handles_mid_segment_reset_with_reassigned_type_id() {
-        // Batch 1: type_id 0 is PollEndEvent (worker_id at index 0).
+        // Batch 1: type_id STATIC_WIRE_ID_LIMIT (some dial9 constant) is PollEndEvent (worker_id at
+        // index 0).
         let mut enc1 = Encoder::new();
         let s1 = enc1
             .register_schema(
@@ -345,8 +346,8 @@ mod tests {
         enc1.write_event(&s1, 1_000, &[FieldValue::Varint(3)])
             .unwrap();
 
-        // Batch 2 (concatenated with reset header): type_id 0 is now WorkerParkEvent with
-        // worker_id at index 1 (different event type, same WireTypeId).
+        // Batch 2 (concatenated with reset header): type_id WIRE_STATIC_WIRE_LIMIT is now
+        // WorkerParkEvent with worker_id at index 1 (different event type, same WireTypeId).
         let mut enc2 = Encoder::new();
         let s2 = enc2
             .register_schema(
