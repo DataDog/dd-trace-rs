@@ -147,8 +147,9 @@ check_already_published() {
     echo "--- Checking if $crate_name v$version is already published ---" >&2
     
     local response
-    response=$(curl -s "https://crates.io/api/v1/crates/$crate_name")
-    
+    # crates.io rejects requests without a User-Agent (403), see https://crates.io/data-access
+    response=$(curl -sS -A "https://github.com/DataDog/dd-trace-rs" "https://crates.io/api/v1/crates/$crate_name")
+
     if echo "$response" | jq -e '.errors' > /dev/null 2>&1; then
         # Crate doesn't exist yet on crates.io
         echo -e "${GREEN}✓ Crate $crate_name not found on crates.io - ready for first publication${NC}" >&2
