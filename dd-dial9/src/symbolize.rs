@@ -30,6 +30,11 @@ pub(crate) fn symbolized_chain<'s>(
 ) -> SymbolizedChain<'s> {
     match symbolizer {
         Some(symbolizer) => {
+            // Bound cache memory by clearing once full before resolving the new callchain, so an
+            // eviction can never drop earlier frames of this same callchain before we borrow them.
+            if symbolizer.cache.len() >= MAX_CACHE_ENTRIES {
+                symbolizer.cache.clear();
+            }
             // Resolve (and cache) every address first, so the chain can then borrow the cached
             // frames immutably.
             for &address in callchain {
@@ -128,6 +133,15 @@ fn is_kernel_address(address: u64) -> bool {
 /// Rate limiting period for maps re-reads in [`resolve_address`](Symbolizer::resolve_address), so a
 /// stream of unknown addresses (e.g. JIT code) cannot thrash `/proc/self/maps`.
 const MAPS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum number of distinct return addresses kept in [`Symbolizer::cache`] before clearing it.
+///
+/// Each `ResolvedFrame` is 64 B inline plus its curated symbol name (~20–50 B) and DWARF source
+/// path (~60–120 B), roughly ~200 B total. With ~1.5–2.5 inline frames per PC and ~30 B of hash
+/// table overhead, each entry is ~330–530 B, so 10,000 entries bounds cache memory to ~4 MB on
+/// average (~10 MB worst case under heavy inlining) while covering the full working set of most
+/// Rust services.
+const MAX_CACHE_ENTRIES: usize = 10_000;
 
 impl Symbolizer {
     pub(crate) fn new() -> Self {
@@ -539,6 +553,31 @@ mod tests {
             "no refresh for a kernel address"
         );
         assert!(state.maps.is_empty());
+    }
+
+    #[test]
+    fn cache_is_cleared_before_resolving_when_cap_is_reached() {
+        let mut symbolizer = Symbolizer::with_maps(vec![MapsEntry {
+            start: 0x0,
+            end: 0x100,
+            file_offset: 0,
+            path: "/nonexistent".into(),
+        }]);
+        for addr in 0..MAX_CACHE_ENTRIES as u64 {
+            symbolizer.cache.insert(
+                addr + 0x1000,
+                Box::from([ResolvedFrame::address_only(addr)]),
+            );
+        }
+        assert_eq!(symbolizer.cache.len(), MAX_CACHE_ENTRIES);
+
+        let chain = symbolized_chain(Some(&mut symbolizer), &[0x10, 0x20]);
+        assert_eq!(chain.locations().len(), 2);
+        assert_eq!(
+            symbolizer.cache.len(),
+            2,
+            "stale entries were cleared and only the new callchain remains cached"
+        );
     }
 
     #[test]
