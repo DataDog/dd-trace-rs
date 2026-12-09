@@ -1,0 +1,456 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! In-process symbolization of raw callchain addresses.
+//!
+//! [`Symbolizer`] resolves instruction pointers to function names. Resolved names are curated
+//! through [`crate::stack_curation`]. It reads `/proc/self/maps` and cache resolutions at the
+//! address level.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dial9_perf_self_profile::{MapsEntry, SymbolInfo, read_proc_maps, resolve_symbols_with_maps};
+use hashbrown::HashMap;
+use libdd_profiling::api;
+
+use crate::stack_curation;
+
+/// Resolves a raw callchain to symbolized frames.
+///
+/// With a `symbolizer`, each address is resolved into the symbolizer's cache (see
+/// [`Symbolizer::cache_address`]) and the chain holds only references to the cached.
+///
+/// Without a symbolizer, the chain holds address-only frames instead.
+pub(crate) fn symbolized_chain<'s>(
+    symbolizer: Option<&'s mut Symbolizer>,
+    callchain: &[u64],
+) -> SymbolizedChain<'s> {
+    match symbolizer {
+        Some(symbolizer) => {
+            // Resolve (and cache) every address first, so the chain can then borrow the cached
+            // frames immutably.
+            for &address in callchain {
+                symbolizer.cache_address(address);
+            }
+            SymbolizedChain::Symbolized(
+                callchain
+                    .iter()
+                    .map(|&address| {
+                        let frames = symbolizer
+                            .cache
+                            .get(&address)
+                            .expect("cache_address populated the entry");
+                        &frames[..]
+                    })
+                    .collect(),
+            )
+        }
+        None => SymbolizedChain::AddressOnly(
+            callchain
+                .iter()
+                .map(|&address| ResolvedFrame::address_only(address))
+                .collect(),
+        ),
+    }
+}
+
+/// The frames of one stack trace, borrowed, in leaf to root order.
+pub(crate) enum SymbolizedChain<'s> {
+    /// Cached, symbolized frame slices.
+    Symbolized(Vec<&'s [ResolvedFrame]>),
+    /// Address-only frames.
+    AddressOnly(Vec<ResolvedFrame>),
+}
+
+impl SymbolizedChain<'_> {
+    /// The pprof locations for the chain in leaf to root root.
+    pub(crate) fn locations(&self) -> Vec<api::Location<'_>> {
+        match self {
+            Self::Symbolized(slices) => slices
+                .iter()
+                // blazesym resolves in the opposite order
+                .flat_map(|frames| frames.iter().rev())
+                .map(ResolvedFrame::to_location)
+                .collect(),
+            Self::AddressOnly(frames) => frames.iter().map(ResolvedFrame::to_location).collect(),
+        }
+    }
+}
+
+/// Symbolization shared state and entry point. blazesym front-end, the process's executable memory
+/// maps, and the resolved-frame cache.
+pub(crate) struct Symbolizer {
+    blazesym: blazesym::symbolize::Symbolizer,
+    maps: Vec<MapsEntry>,
+    /// When the maps were last re-read by [`resolve_address`](Self::resolve_address)'s
+    /// refresh-on-miss, if ever.
+    last_maps_refresh: Option<Instant>,
+    /// Resolved-frame cache keyed by address, filled by [`cache_address`](Self::cache_address).
+    /// Each entry holds every frame the address expands to, that is the function it belongs to
+    /// plus anything inlined into it, ordered from outermost to innermost as blazesym returns
+    /// them (see [`ResolvedFrame::resolve_all`]).
+    cache: HashMap<u64, Arc<[ResolvedFrame]>>,
+}
+
+/// Highest user-space address on this architecture, mirroring dial9-perf-self-profile's private
+/// `USER_ADDR_LIMIT`. Addresses at or above it are kernel-space: they never appear in
+/// `/proc/self/maps`, so a resolution miss on one must never trigger a maps refresh.
+#[cfg(target_arch = "x86_64")]
+const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
+#[cfg(target_arch = "aarch64")]
+const USER_ADDR_LIMIT: u64 = 0x8000_0000_0000_0000;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("USER_ADDR_LIMIT not defined for this architecture");
+
+/// Whether `address` is a kernel-space address (see [`USER_ADDR_LIMIT`]).
+fn is_kernel_address(address: u64) -> bool {
+    address >= USER_ADDR_LIMIT
+}
+
+/// Rate limiting period for maps re-reads in [`resolve_address`](Symbolizer::resolve_address), so a
+/// stream of unknown addresses (e.g. JIT code) cannot thrash `/proc/self/maps`.
+const MAPS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+impl Symbolizer {
+    pub(crate) fn new() -> Self {
+        Self::with_maps(read_proc_maps())
+    }
+
+    /// A symbolizer starting from the given maps, with an empty cache and no refresh yet.
+    fn with_maps(maps: Vec<MapsEntry>) -> Self {
+        Self {
+            blazesym: blazesym::symbolize::Symbolizer::new(),
+            maps,
+            last_maps_refresh: None,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Resolves `address` into the cache if it is not cached yet. Callchains share frames
+    /// heavily, so each distinct address is resolved (a blazesym walk per frame) exactly once,
+    /// and every later sample reusing it pays only a map lookup.
+    fn cache_address(&mut self, address: u64) {
+        if !self.cache.contains_key(&address) {
+            let resolved = self.resolve_address(address);
+            self.cache.insert(address, resolved);
+        }
+    }
+
+    /// Resolves one address from the main binary purely for its side effects: the maps read and the
+    /// main-binary DWARF parse happen here, on the uploader thread, before the workload ramps.
+    /// [Self::cache] remains empty.
+    ///
+    /// When the `stack-traces` feature is disabled, this is a no-op.
+    pub(crate) fn warm_up(&mut self) {
+        #[cfg(feature = "stack-traces")]
+        let _ = self.resolve_address(Self::warm_up as *const () as usize as u64);
+    }
+
+    /// Resolves one address to its frames, refreshing the maps first if needed.
+    fn resolve_address(&mut self, address: u64) -> Arc<[ResolvedFrame]> {
+        if !Self::maps_contain(&self.maps, address)
+            && !is_kernel_address(address)
+            && self
+                .last_maps_refresh
+                .is_none_or(|t| t.elapsed() >= MAPS_REFRESH_INTERVAL)
+        {
+            self.maps = read_proc_maps();
+            self.last_maps_refresh = Some(Instant::now());
+        }
+
+        ResolvedFrame::resolve_all(address, self)
+    }
+
+    /// Whether `address` falls inside any mapping. It's a cheap linear scan done before delegating
+    /// to [`resolve_symbols_with_maps`], so the refresh decision costs nothing when the address
+    /// is already covered.
+    fn maps_contain(maps: &[MapsEntry], address: u64) -> bool {
+        maps.iter()
+            .any(|entry| entry.start <= address && address < entry.end)
+    }
+}
+
+/// An owned, symbolized (or address-only) stack frame, ready to be turned into an
+/// [`api::Location`].
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFrame {
+    /// The instruction pointer this frame was resolved from.
+    pub(crate) address: u64,
+    /// Curated display name ([`stack_curation::curate_symbol`] applied to the raw resolver
+    /// symbol).
+    pub(crate) name: Option<String>,
+    /// Source file from debug info, if available.
+    file: Option<String>,
+    /// Source line, or 0 when unknown.
+    line: i64,
+}
+
+impl ResolvedFrame {
+    /// An unsymbolized frame carrying only its raw address.
+    pub(crate) fn address_only(address: u64) -> Self {
+        Self {
+            address,
+            name: None,
+            file: None,
+            line: 0,
+        }
+    }
+
+    /// Resolves `address` via dial9's blazesym symbolizer against the live process's memory maps.
+    ///
+    /// A sampled address expands to every frame it covers, that is including functions inlined into
+    /// the enclosing one (in the outermost to innermost order).
+    ///
+    /// An unresolvable address yields a single [`address_only`](Self::address_only) frame.
+    fn resolve_all(address: u64, state: &Symbolizer) -> Arc<[ResolvedFrame]> {
+        let infos: Vec<SymbolInfo> =
+            resolve_symbols_with_maps(address, &state.blazesym, &state.maps);
+        if infos.is_empty() {
+            return Arc::from(vec![ResolvedFrame::address_only(address)]);
+        }
+
+        Arc::from(
+            infos
+                .into_iter()
+                .map(|info| ResolvedFrame::from_symbol_info(address, info))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Builds a frame from a resolved [`SymbolInfo`], falling back to
+    /// [`address_only`](Self::address_only) when the resolver found no name. The name is curated.
+    fn from_symbol_info(address: u64, info: SymbolInfo) -> Self {
+        match info.name {
+            Some(raw_name) => {
+                let (file, line) = match info.code_info {
+                    Some(ci) => (Some(ci.file), i64::from(ci.line.unwrap_or(0))),
+                    None => (None, 0),
+                };
+                Self {
+                    address,
+                    name: Some(stack_curation::curate_symbol(&raw_name)),
+                    file,
+                    line,
+                }
+            }
+            None => Self::address_only(address),
+        }
+    }
+
+    /// Builds the pprof location for this frame.
+    pub(crate) fn to_location(&self) -> api::Location<'_> {
+        match &self.name {
+            Some(name) => api::Location {
+                function: api::Function {
+                    name,
+                    filename: self.file.as_deref().unwrap_or(""),
+                    ..Default::default()
+                },
+                address: self.address,
+                line: self.line,
+                ..Default::default()
+            },
+            None => api::Location {
+                address: self.address,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a named resolved frame, for stack-ordering tests.
+    fn named_frame(name: &str) -> ResolvedFrame {
+        ResolvedFrame {
+            address: 0,
+            name: Some(stack_curation::curate_symbol(name)),
+            file: None,
+            line: 0,
+        }
+    }
+
+    #[test]
+    fn unsymbolized_frame_carries_only_its_address() {
+        let frame = ResolvedFrame::address_only(0xdead_beef);
+        assert!(frame.name.is_none());
+        let loc = frame.to_location();
+        assert_eq!(loc.address, 0xdead_beef);
+        assert_eq!(loc.function.name, "");
+    }
+
+    #[test]
+    fn resolves_a_real_function_to_a_symbol() {
+        use std::hint::black_box;
+
+        // The address of a real function in the test binary must resolve to a named frame when
+        // symbolizing against the live process. `black_box` keeps the function from being elided.
+        fn marker_symbol() -> u64 {
+            black_box(0x1234_5678)
+        }
+        let address = black_box(marker_symbol as *const () as usize as u64);
+
+        let frames = ResolvedFrame::resolve_all(address, &Symbolizer::new());
+        let name = frames[0]
+            .name
+            .as_deref()
+            .expect("a real function address should symbolize to a name");
+        assert!(
+            name.contains("marker_symbol"),
+            "resolved name {name:?} should mention the function"
+        );
+        for frame in &frames[..] {
+            assert_eq!(frame.address, address);
+        }
+    }
+
+    #[test]
+    fn an_address_expands_to_one_frame_per_inlined_function() {
+        // resolve_symbols_with_maps returns outermost→innermost for addresses covering inlined
+        // calls; the profiler must present them innermost-first. Stub frames are seeded into the
+        // symbol cache so the ordering contract is tested through the real `symbolized_chain`
+        // path without a symbol table (a cache hit never reaches the resolver).
+        let mut symbolizer = Symbolizer::with_maps(Vec::new());
+        let address = 0x42;
+        symbolizer.cache.insert(
+            address,
+            std::sync::Arc::from(vec![
+                named_frame("outer_function"),
+                named_frame("inlined_helper"),
+                named_frame("inlined_leaf"),
+            ]),
+        );
+        let chain = symbolized_chain(Some(&mut symbolizer), &[address]);
+        let locations = chain.locations();
+        let names: Vec<&str> = locations.iter().map(|l| l.function.name).collect();
+        assert_eq!(names, ["inlined_leaf", "inlined_helper", "outer_function"]);
+    }
+
+    #[test]
+    fn resolved_frames_carry_the_curated_name_into_the_pprof_location() {
+        // A raw monomorphized symbol goes in; the short curated form is what
+        // lands in the pprof Function.
+        let raw = "<alloc::vec::Vec<u8, alloc::alloc::Global> as core::fmt::Debug>::fmt";
+        let frame = ResolvedFrame::from_symbol_info(
+            0x10,
+            SymbolInfo {
+                name: Some(raw.to_string()),
+                base_addr: 0x10,
+                code_info: None,
+                offset: 0,
+            },
+        );
+        assert_eq!(frame.name.as_deref(), Some("Vec::fmt"));
+        let location = frame.to_location();
+        assert_eq!(location.function.name, "Vec::fmt");
+
+        // Address-only frames stay address-only.
+        let anonymous = ResolvedFrame::address_only(0x20);
+        let location = anonymous.to_location();
+        assert_eq!(location.function.name, "");
+    }
+
+    #[test]
+    fn warm_up_leaves_the_cache_empty() {
+        // The warm-up resolve is for side effects only (maps read + main-binary DWARF parse
+        // before the workload ramps); the cache must stay empty so the first real sample
+        // populates it from the same fresh maps.
+        let mut symbolizer = Symbolizer::new();
+        symbolizer.warm_up();
+        assert!(symbolizer.cache.is_empty());
+    }
+
+    #[test]
+    fn resolved_chains_are_cached_per_address() {
+        let mut symbolizer = Symbolizer::new();
+        // An address that lies in no executable mapping resolves to an address-only frame, but is
+        // still cached so it is only looked up once.
+        let chain = symbolized_chain(Some(&mut symbolizer), &[0x10, 0x10, 0x20]);
+        assert_eq!(chain.locations().len(), 3);
+        assert_eq!(
+            symbolizer.cache.len(),
+            2,
+            "distinct addresses are cached once each"
+        );
+    }
+
+    /// A known-real address for refresh tests: this very function sits in the binary's `r-xp`
+    /// mapping, so it resolves to a named frame once the maps are (re)read.
+    fn refresh_test_anchor() -> u64 {
+        refresh_test_anchor as *const () as usize as u64
+    }
+
+    #[test]
+    fn a_miss_outside_the_maps_triggers_one_refresh() {
+        // With deliberately stale (empty) maps, the first resolve of a real address finds no
+        // containing mapping, re-reads the maps, and resolves against them.
+        let mut state = Symbolizer::with_maps(Vec::new());
+        let frames = state.resolve_address(refresh_test_anchor());
+        assert!(
+            state.last_maps_refresh.is_some(),
+            "the miss triggered a refresh"
+        );
+        assert!(!state.maps.is_empty(), "the maps were re-read");
+        assert!(
+            frames[0].name.is_some(),
+            "the refreshed maps resolved the address"
+        );
+    }
+
+    #[test]
+    fn refreshes_are_rate_limited_to_one_per_interval() {
+        let mut state = Symbolizer::with_maps(Vec::new());
+
+        // Inside the rate window a miss does NOT re-read: the resolve runs against the stale
+        // (empty) maps and stays unresolved.
+        state.last_maps_refresh = Some(std::time::Instant::now());
+        let frames = state.resolve_address(refresh_test_anchor());
+        assert!(
+            state.maps.is_empty(),
+            "the rate limiter blocked the refresh"
+        );
+        assert!(frames.iter().all(|f| f.name.is_none()));
+
+        // After the window elapses the refresh happens again.
+        state.last_maps_refresh = Some(
+            std::time::Instant::now() - MAPS_REFRESH_INTERVAL - std::time::Duration::from_millis(1),
+        );
+        let frames = state.resolve_address(refresh_test_anchor());
+        assert!(
+            !state.maps.is_empty(),
+            "a stale-enough miss refreshes again"
+        );
+        assert!(frames[0].name.is_some());
+    }
+
+    #[test]
+    fn kernel_address_misses_never_trigger_a_refresh() {
+        // Kernel addresses are absent from /proc/self/maps by definition; a miss on one must not
+        // conclude the maps are stale (they are resolved through kallsyms instead).
+        let mut state = Symbolizer::with_maps(Vec::new());
+        assert!(is_kernel_address(USER_ADDR_LIMIT + 0x1000));
+        let _ = state.resolve_address(USER_ADDR_LIMIT + 0x1000);
+        assert!(
+            state.last_maps_refresh.is_none(),
+            "no refresh for a kernel address"
+        );
+        assert!(state.maps.is_empty());
+    }
+
+    #[test]
+    fn maps_containment_is_a_span_check() {
+        let maps = vec![MapsEntry {
+            start: 0x1000,
+            end: 0x2000,
+            file_offset: 0,
+            path: "/usr/lib/lib_test.so".into(),
+        }];
+        assert!(Symbolizer::maps_contain(&maps, 0x1000));
+        assert!(Symbolizer::maps_contain(&maps, 0x1fff));
+        assert!(!Symbolizer::maps_contain(&maps, 0x2000), "end is exclusive");
+        assert!(!Symbolizer::maps_contain(&maps, 0xfff));
+    }
+}
