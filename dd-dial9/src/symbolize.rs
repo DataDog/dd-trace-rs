@@ -4,11 +4,10 @@
 //! In-process symbolization of raw callchain addresses.
 //!
 //! [`Symbolizer`] resolves instruction pointers to function names. Resolved names are curated
-//! through [`crate::stack_curation`]. It reads `/proc/self/maps` and cache resolutions at the
+//! through [`crate::stack_curation`]. It reads `/proc/self/maps` and caches resolutions at the
 //! address level.
 
 use std::slice;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dial9_perf_self_profile::{MapsEntry, SymbolInfo, read_proc_maps, resolve_symbols_with_maps};
@@ -22,7 +21,7 @@ use crate::stack_curation;
 /// The address is captured by `_Unwind_GetIP` in dial9 task dumps which points to the instruction
 /// *after* the call (return address). We actually symbolize `address - 1` but the raw return
 /// address is used otherwise as a cache key, [`api::Location::address`] and overall as the official
-/// identifier of the funcition.
+/// identifier of the function.
 ///
 /// Without a symbolizer, the chain holds address-only frames instead.
 pub(crate) fn symbolized_chain<'s>(
@@ -81,7 +80,7 @@ pub(crate) enum SymbolizedChain<'s> {
 }
 
 impl SymbolizedChain<'_> {
-    /// The pprof locations for the chain in leaf to root root.
+    /// The pprof locations for the chain in leaf to root order.
     pub(crate) fn locations(&self) -> Vec<api::Location<'_>> {
         match self {
             Self::Symbolized(entries) => entries
@@ -108,7 +107,7 @@ pub(crate) struct Symbolizer {
     /// address expands to, that is the function it belongs to plus anything inlined into it,
     /// ordered from outermost to innermost as blazesym returns them (see
     /// [`ResolvedFrame::resolve_all`]).
-    cache: HashMap<u64, Arc<[ResolvedFrame]>>,
+    cache: HashMap<u64, Box<[ResolvedFrame]>>,
 }
 
 /// Highest user-space address on this architecture, mirroring dial9-perf-self-profile's private
@@ -159,9 +158,9 @@ impl Symbolizer {
         }
     }
 
-    /// Resolves one address from the main binary purely for its side effects: the maps read and the
-    /// main-binary DWARF parse happen here, on the uploader thread, before the workload ramps.
-    /// [Self::cache] remains empty.
+    /// Resolves one address from the main binary purely for its side effects: the main-binary
+    /// DWARF parse happens here, on the uploader thread, before the workload ramps (the initial
+    /// `/proc/self/maps` read already happened in [`Self::new`]). The cache remains empty.
     ///
     /// When the `stack-traces` feature is disabled, this is a no-op.
     pub(crate) fn warm_up(&mut self) {
@@ -179,7 +178,7 @@ impl Symbolizer {
     /// Returns `None` when the address is not covered by the current maps and a refresh is
     /// skipped due to rate limiting, signaling that the caller should emit an address-only frame
     /// without caching the miss.
-    fn resolve_address(&mut self, return_address: u64) -> Option<Arc<[ResolvedFrame]>> {
+    fn resolve_address(&mut self, return_address: u64) -> Option<Box<[ResolvedFrame]>> {
         let lookup_address = return_address.saturating_sub(1);
         if !Self::maps_contain(&self.maps, lookup_address) && !is_kernel_address(lookup_address) {
             if self
@@ -210,10 +209,10 @@ impl Symbolizer {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFrame {
     /// The instruction pointer this frame was resolved from.
-    pub(crate) address: u64,
+    address: u64,
     /// Curated display name ([`stack_curation::curate_symbol`] applied to the raw resolver
     /// symbol).
-    pub(crate) name: Option<String>,
+    name: Option<String>,
     /// Source file from debug info, if available.
     file: Option<String>,
     /// Source line, or 0 when unknown.
@@ -239,20 +238,18 @@ impl ResolvedFrame {
     /// the enclosing one (in the outermost to innermost order).
     ///
     /// An unresolvable address yields a single [`address_only`](Self::address_only) frame.
-    fn resolve_all(return_address: u64, state: &Symbolizer) -> Arc<[ResolvedFrame]> {
+    fn resolve_all(return_address: u64, state: &Symbolizer) -> Box<[ResolvedFrame]> {
         let lookup_address = return_address.saturating_sub(1);
         let infos: Vec<SymbolInfo> =
             resolve_symbols_with_maps(lookup_address, &state.blazesym, &state.maps);
         if infos.is_empty() {
-            return Arc::from(vec![ResolvedFrame::address_only(return_address)]);
+            return Box::from([ResolvedFrame::address_only(return_address)]);
         }
 
-        Arc::from(
-            infos
-                .into_iter()
-                .map(|info| ResolvedFrame::from_symbol_info(return_address, info))
-                .collect::<Vec<_>>(),
-        )
+        infos
+            .into_iter()
+            .map(|info| ResolvedFrame::from_symbol_info(return_address, info))
+            .collect()
     }
 
     /// Builds a frame from a resolved [`SymbolInfo`], falling back to
@@ -383,7 +380,7 @@ mod tests {
         let address = 0x42;
         symbolizer.cache.insert(
             address,
-            std::sync::Arc::from(vec![
+            Box::from([
                 named_frame("outer_function"),
                 named_frame("inlined_helper"),
                 named_frame("inlined_leaf"),
