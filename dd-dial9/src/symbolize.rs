@@ -7,6 +7,7 @@
 //! through [`crate::stack_curation`]. It reads `/proc/self/maps` and cache resolutions at the
 //! address level.
 
+use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,12 +39,9 @@ pub(crate) fn symbolized_chain<'s>(
             SymbolizedChain::Symbolized(
                 callchain
                     .iter()
-                    .map(|&address| {
-                        let frames = symbolizer
-                            .cache
-                            .get(&address)
-                            .expect("cache_address populated the entry");
-                        &frames[..]
+                    .map(|&address| match symbolizer.cache.get(&address) {
+                        Some(frames) => ChainEntry::Cached(&frames[..]),
+                        None => ChainEntry::Uncached(ResolvedFrame::address_only(address)),
                     })
                     .collect(),
             )
@@ -57,10 +55,27 @@ pub(crate) fn symbolized_chain<'s>(
     }
 }
 
-/// The frames of one stack trace, borrowed, in leaf to root order.
+/// One callchain entry in a [`SymbolizedChain::Symbolized`]: either a slice borrowed from the
+/// symbolizer's cache, or a single uncached address-only fallback frame.
+pub(crate) enum ChainEntry<'s> {
+    Cached(&'s [ResolvedFrame]),
+    Uncached(ResolvedFrame),
+}
+
+impl ChainEntry<'_> {
+    fn as_slice(&self) -> &[ResolvedFrame] {
+        match self {
+            Self::Cached(frames) => frames,
+            Self::Uncached(frame) => slice::from_ref(frame),
+        }
+    }
+}
+
+/// The frames of one stack trace, in leaf to root order.
 pub(crate) enum SymbolizedChain<'s> {
-    /// Cached, symbolized frame slices.
-    Symbolized(Vec<&'s [ResolvedFrame]>),
+    /// Cached, symbolized frame slices (or an uncached address-only fallback when a maps refresh
+    /// was rate-limited).
+    Symbolized(Vec<ChainEntry<'s>>),
     /// Address-only frames.
     AddressOnly(Vec<ResolvedFrame>),
 }
@@ -69,10 +84,10 @@ impl SymbolizedChain<'_> {
     /// The pprof locations for the chain in leaf to root root.
     pub(crate) fn locations(&self) -> Vec<api::Location<'_>> {
         match self {
-            Self::Symbolized(slices) => slices
+            Self::Symbolized(entries) => entries
                 .iter()
                 // blazesym resolves in the opposite order
-                .flat_map(|frames| frames.iter().rev())
+                .flat_map(|entry| entry.as_slice().iter().rev())
                 .map(ResolvedFrame::to_location)
                 .collect(),
             Self::AddressOnly(frames) => frames.iter().map(ResolvedFrame::to_location).collect(),
@@ -133,9 +148,13 @@ impl Symbolizer {
     /// Resolves a return address into the cache if it is not cached yet. Callchains share frames
     /// heavily, so each distinct address is resolved (a blazesym walk per frame) exactly once,
     /// and every later sample reusing it pays only a map lookup.
+    ///
+    /// A miss whose maps refresh was rate-limited is intentionally left uncached so a later
+    /// sample can retry once the refresh interval elapses.
     fn cache_return_address(&mut self, return_address: u64) {
-        if !self.cache.contains_key(&return_address) {
-            let resolved = self.resolve_address(return_address);
+        if !self.cache.contains_key(&return_address)
+            && let Some(resolved) = self.resolve_address(return_address)
+        {
             self.cache.insert(return_address, resolved);
         }
     }
@@ -156,19 +175,25 @@ impl Symbolizer {
     /// Return addresses point to the instruction after the `call`. We actually symbolize the
     /// address just before (`return_address.saturating_sub(1)`), while keeping the raw
     /// `return_address` on every resulting [`ResolvedFrame`].
-    fn resolve_address(&mut self, return_address: u64) -> Arc<[ResolvedFrame]> {
+    ///
+    /// Returns `None` when the address is not covered by the current maps and a refresh is
+    /// skipped due to rate limiting, signaling that the caller should emit an address-only frame
+    /// without caching the miss.
+    fn resolve_address(&mut self, return_address: u64) -> Option<Arc<[ResolvedFrame]>> {
         let lookup_address = return_address.saturating_sub(1);
-        if !Self::maps_contain(&self.maps, lookup_address)
-            && !is_kernel_address(lookup_address)
-            && self
+        if !Self::maps_contain(&self.maps, lookup_address) && !is_kernel_address(lookup_address) {
+            if self
                 .last_maps_refresh
                 .is_none_or(|t| t.elapsed() >= MAPS_REFRESH_INTERVAL)
-        {
-            self.maps = read_proc_maps();
-            self.last_maps_refresh = Some(Instant::now());
+            {
+                self.maps = read_proc_maps();
+                self.last_maps_refresh = Some(Instant::now());
+            } else {
+                return None;
+            }
         }
 
-        ResolvedFrame::resolve_all(return_address, self)
+        Some(ResolvedFrame::resolve_all(return_address, self))
     }
 
     /// Whether `address` falls inside any mapping. It's a cheap linear scan done before delegating
@@ -406,9 +431,14 @@ mod tests {
 
     #[test]
     fn resolved_chains_are_cached_per_address() {
-        let mut symbolizer = Symbolizer::new();
-        // An address that lies in no executable mapping resolves to an address-only frame, but is
-        // still cached so it is only looked up once.
+        let mut symbolizer = Symbolizer::with_maps(vec![MapsEntry {
+            start: 0x0,
+            end: 0x100,
+            file_offset: 0,
+            path: "/nonexistent".into(),
+        }]);
+        // Mapped addresses that fail to symbolize still cache their address-only result so they
+        // are only looked up once.
         let chain = symbolized_chain(Some(&mut symbolizer), &[0x10, 0x10, 0x20]);
         assert_eq!(chain.locations().len(), 3);
         assert_eq!(
@@ -416,6 +446,36 @@ mod tests {
             2,
             "distinct addresses are cached once each"
         );
+    }
+
+    #[test]
+    fn rate_limited_miss_is_not_cached_and_resolves_after_cooldown() {
+        let anchor = refresh_test_anchor();
+        let mut symbolizer = Symbolizer::with_maps(Vec::new());
+        symbolizer.last_maps_refresh = Some(Instant::now());
+
+        // Inside the refresh cooldown: yields an address-only frame and does not cache the miss.
+        let chain = symbolized_chain(Some(&mut symbolizer), &[anchor]);
+        let locs = chain.locations();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].address, anchor);
+        assert_eq!(locs[0].function.name, "");
+        assert!(
+            !symbolizer.cache.contains_key(&anchor),
+            "rate-limited miss must not be cached"
+        );
+
+        // Once the cooldown elapses, the next lookup refreshes maps, resolves, and caches it.
+        symbolizer.last_maps_refresh =
+            Some(Instant::now() - MAPS_REFRESH_INTERVAL - Duration::from_millis(1));
+        let chain = symbolized_chain(Some(&mut symbolizer), &[anchor]);
+        let locs = chain.locations();
+        assert!(
+            locs.iter()
+                .any(|loc| loc.function.name.contains("refresh_test_anchor")),
+            "expected resolved name after cooldown in {locs:?}"
+        );
+        assert!(symbolizer.cache.contains_key(&anchor));
     }
 
     /// A known-real return address for refresh tests: `entry + 1` of this very function sits in
@@ -430,7 +490,9 @@ mod tests {
         // With deliberately stale (empty) maps, the first resolve of a real address finds no
         // containing mapping, re-reads the maps, and resolves against them.
         let mut state = Symbolizer::with_maps(Vec::new());
-        let frames = state.resolve_address(refresh_test_anchor());
+        let frames = state
+            .resolve_address(refresh_test_anchor())
+            .expect("refresh was allowed");
         assert!(
             state.last_maps_refresh.is_some(),
             "the miss triggered a refresh"
@@ -446,21 +508,21 @@ mod tests {
     fn refreshes_are_rate_limited_to_one_per_interval() {
         let mut state = Symbolizer::with_maps(Vec::new());
 
-        // Inside the rate window a miss does NOT re-read: the resolve runs against the stale
-        // (empty) maps and stays unresolved.
+        // Inside the rate window a miss does NOT re-read: returns None so callers don't cache it.
         state.last_maps_refresh = Some(std::time::Instant::now());
-        let frames = state.resolve_address(refresh_test_anchor());
+        assert!(state.resolve_address(refresh_test_anchor()).is_none());
         assert!(
             state.maps.is_empty(),
             "the rate limiter blocked the refresh"
         );
-        assert!(frames.iter().all(|f| f.name.is_none()));
 
         // After the window elapses the refresh happens again.
         state.last_maps_refresh = Some(
             std::time::Instant::now() - MAPS_REFRESH_INTERVAL - std::time::Duration::from_millis(1),
         );
-        let frames = state.resolve_address(refresh_test_anchor());
+        let frames = state
+            .resolve_address(refresh_test_anchor())
+            .expect("refresh allowed after cooldown");
         assert!(
             !state.maps.is_empty(),
             "a stale-enough miss refreshes again"
