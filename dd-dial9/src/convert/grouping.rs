@@ -16,7 +16,7 @@
 //!   gets a fresh budget.
 //!
 //! As long as some budget is left, events are registered individually. Once it is consumed, the
-//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per 
+//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per
 //! event type.
 //!
 //! The budget period is fixed (configured once, see [`GroupingConfig`]). Worker counts are
@@ -77,9 +77,9 @@ pub struct GroupingConfig {
     pub(crate) grouping_duration_threshold_ns: NonZeroU64,
     /// The window within which consecutive wakes issued by the same waking task on the same
     /// worker coalesce into one aggregated wake sample.
-    /// Wake coalescing is orthogonal to the budget, and is on even while the budget still has room.
-    /// One task's poll often wakes several other tasks at once, and one point sample per wake clutters
-    /// the timeline view and the profile in general.
+    /// Wake coalescing is orthogonal to the budget, and is on even while the budget still has
+    /// room. One task's poll often wakes several other tasks at once, and one point sample per
+    /// wake clutters the timeline view and the profile in general.
     pub(crate) wake_coalescing_window_ns: NonZeroU64,
 }
 
