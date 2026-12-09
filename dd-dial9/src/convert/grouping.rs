@@ -62,21 +62,24 @@ fn duration_to_nonzero_nanos(duration: Duration) -> NonZeroU64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupingConfig {
     /// The budget (proportional to estimated size in bytes). Once this much estimated size has
-    /// been emitted into the current budget period, grouping kicks in. This is the per budget
-    /// period budget, scaled down by [`scale_to_upload_window`](Self::scale_to_upload_window).
+    /// been emitted into the current budget period, grouping kicks in. This is per budget
+    /// period, scaled down by [`scale_to_upload_window`](Self::scale_to_upload_window).
     pub(crate) budget_bytes: u32,
     /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
     /// divisor of the upload window, but a custom value is fine too: everything resets at the
     /// end of an upload window anyway.
     pub(crate) budget_period_ns: NonZeroU64,
     /// The width of a grouping bucket, in nanoseconds of dial9 monotonic time.
+    /// Similar to a sampling frequency in spirit. Ideally a divisor of [Self::budget_period_ns],
+    /// but doesn't have to.
     pub(crate) bucket_period_ns: NonZeroU64,
     /// Events longer than this are never grouped and get their own sample.
     pub(crate) grouping_duration_threshold_ns: NonZeroU64,
     /// The window within which consecutive wakes issued by the same waking task on the same
-    /// worker coalesce into one aggregated wake sample *while the budget still has room*. One
-    /// task's poll often wakes several other tasks at once, and one point sample per wake clutters
-    /// the timeline view.
+    /// worker coalesce into one aggregated wake sample.
+    /// Wake coalescing is orthogonal to the budget, and is on even while the budget still has room.
+    /// One task's poll often wakes several other tasks at once, and one point sample per wake clutters
+    /// the timeline view and the profile in general.
     pub(crate) wake_coalescing_window_ns: NonZeroU64,
 }
 
@@ -189,7 +192,7 @@ impl Default for GroupingConfig {
             // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
             // ~11.6 MiB with a conservative 8x assumption (see the sizing test below).
             //
-            // A small budget period means that bursts of concurrent tasks easily enable grouping
+            // A small budget period means that bursts of concurrent tasks easily trigger grouping
             // mode, but grouping mode is also quicker to return to normal. A larger budget period
             // makes it possible to absorb a spike without grouping, but when grouping starts, it
             // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
@@ -204,8 +207,8 @@ impl Default for GroupingConfig {
     }
 }
 
-/// The timeline state a grouping bucket aggregates: one of the `rust` family's interval states
-/// plus the task-wake point samples. Each state keeps its own accumulators, so interleaved states
+/// Which timeline state a grouping bucket aggregates: one of the `rust` family's interval states
+/// plus the wake samples. Each state keeps its own accumulators, so interleaved states
 /// on one worker (e.g. short polls and parks) never merge into one sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum GroupState {
