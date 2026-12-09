@@ -16,7 +16,7 @@
 //!   gets a fresh budget.
 //!
 //! As long as some budget is left, events are registered individually. Once it is consumed, the
-//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per 
+//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per
 //! event type.
 //!
 //! The budget period is fixed (configured once, see [`GroupingConfig`]). Worker counts are
@@ -24,7 +24,7 @@
 //! The size bound is carried by the budget itself: grouped samples are charged to it like any
 //! other sample.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -197,7 +197,7 @@ impl Default for GroupingConfig {
             // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
             // ~11.6 MiB with a conservative 8x assumption (see the sizing test below).
             //
-            // A small budget period means that bursts of concurrent tasks easily enable grouping
+            // A small budget period means that bursts of concurrent tasks easily trigger grouping
             // mode, but grouping mode is also quicker to return to normal. A larger budget period
             // makes it possible to absorb a spike without grouping, but when grouping starts, it
             // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
