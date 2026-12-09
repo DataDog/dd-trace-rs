@@ -16,10 +16,12 @@ use libdd_profiling::api;
 
 use crate::stack_curation;
 
-/// Resolves a raw callchain to symbolized frames.
+/// Resolves a raw callchain of return addresses to symbolized frames.
 ///
-/// With a `symbolizer`, each address is resolved into the symbolizer's cache (see
-/// [`Symbolizer::cache_address`]) and the chain holds only references to the cached.
+/// The address is captured by `_Unwind_GetIP` in dial9 task dumps which points to the instruction
+/// *after* the call (return address). We actually symbolize `address - 1` but the raw return
+/// address is used otherwise as a cache key, [`api::Location::address`] and overall as the official
+/// identifier of the funcition.
 ///
 /// Without a symbolizer, the chain holds address-only frames instead.
 pub(crate) fn symbolized_chain<'s>(
@@ -31,7 +33,7 @@ pub(crate) fn symbolized_chain<'s>(
             // Resolve (and cache) every address first, so the chain can then borrow the cached
             // frames immutably.
             for &address in callchain {
-                symbolizer.cache_address(address);
+                symbolizer.cache_return_address(address);
             }
             SymbolizedChain::Symbolized(
                 callchain
@@ -86,10 +88,11 @@ pub(crate) struct Symbolizer {
     /// When the maps were last re-read by [`resolve_address`](Self::resolve_address)'s
     /// refresh-on-miss, if ever.
     last_maps_refresh: Option<Instant>,
-    /// Resolved-frame cache keyed by address, filled by [`cache_address`](Self::cache_address).
-    /// Each entry holds every frame the address expands to, that is the function it belongs to
-    /// plus anything inlined into it, ordered from outermost to innermost as blazesym returns
-    /// them (see [`ResolvedFrame::resolve_all`]).
+    /// Resolved-frame cache keyed by return address, filled by
+    /// [`cache_return_address`](Self::cache_return_address). Each entry holds every frame the
+    /// address expands to, that is the function it belongs to plus anything inlined into it,
+    /// ordered from outermost to innermost as blazesym returns them (see
+    /// [`ResolvedFrame::resolve_all`]).
     cache: HashMap<u64, Arc<[ResolvedFrame]>>,
 }
 
@@ -127,13 +130,13 @@ impl Symbolizer {
         }
     }
 
-    /// Resolves `address` into the cache if it is not cached yet. Callchains share frames
+    /// Resolves a return address into the cache if it is not cached yet. Callchains share frames
     /// heavily, so each distinct address is resolved (a blazesym walk per frame) exactly once,
     /// and every later sample reusing it pays only a map lookup.
-    fn cache_address(&mut self, address: u64) {
-        if !self.cache.contains_key(&address) {
-            let resolved = self.resolve_address(address);
-            self.cache.insert(address, resolved);
+    fn cache_return_address(&mut self, return_address: u64) {
+        if !self.cache.contains_key(&return_address) {
+            let resolved = self.resolve_address(return_address);
+            self.cache.insert(return_address, resolved);
         }
     }
 
@@ -144,13 +147,19 @@ impl Symbolizer {
     /// When the `stack-traces` feature is disabled, this is a no-op.
     pub(crate) fn warm_up(&mut self) {
         #[cfg(feature = "stack-traces")]
-        let _ = self.resolve_address(Self::warm_up as *const () as usize as u64);
+        let _ =
+            self.resolve_address((Self::warm_up as *const () as usize as u64).saturating_add(1));
     }
 
-    /// Resolves one address to its frames, refreshing the maps first if needed.
-    fn resolve_address(&mut self, address: u64) -> Arc<[ResolvedFrame]> {
-        if !Self::maps_contain(&self.maps, address)
-            && !is_kernel_address(address)
+    /// Resolves a return address to its frames, refreshing `/proc/self/maps` first if needed.
+    ///
+    /// Return addresses point to the instruction after the `call`. We actually symbolize the
+    /// address just before (`return_address.saturating_sub(1)`), while keeping the raw
+    /// `return_address` on every resulting [`ResolvedFrame`].
+    fn resolve_address(&mut self, return_address: u64) -> Arc<[ResolvedFrame]> {
+        let lookup_address = return_address.saturating_sub(1);
+        if !Self::maps_contain(&self.maps, lookup_address)
+            && !is_kernel_address(lookup_address)
             && self
                 .last_maps_refresh
                 .is_none_or(|t| t.elapsed() >= MAPS_REFRESH_INTERVAL)
@@ -159,7 +168,7 @@ impl Symbolizer {
             self.last_maps_refresh = Some(Instant::now());
         }
 
-        ResolvedFrame::resolve_all(address, self)
+        ResolvedFrame::resolve_all(return_address, self)
     }
 
     /// Whether `address` falls inside any mapping. It's a cheap linear scan done before delegating
@@ -197,23 +206,26 @@ impl ResolvedFrame {
         }
     }
 
-    /// Resolves `address` via dial9's blazesym symbolizer against the live process's memory maps.
+    /// Resolves a return address via dial9's blazesym symbolizer against the live process's memory
+    /// maps. Looks up `return_address.saturating_sub(1)` while storing the raw `return_address` on
+    /// every resulting frame.
     ///
     /// A sampled address expands to every frame it covers, that is including functions inlined into
     /// the enclosing one (in the outermost to innermost order).
     ///
     /// An unresolvable address yields a single [`address_only`](Self::address_only) frame.
-    fn resolve_all(address: u64, state: &Symbolizer) -> Arc<[ResolvedFrame]> {
+    fn resolve_all(return_address: u64, state: &Symbolizer) -> Arc<[ResolvedFrame]> {
+        let lookup_address = return_address.saturating_sub(1);
         let infos: Vec<SymbolInfo> =
-            resolve_symbols_with_maps(address, &state.blazesym, &state.maps);
+            resolve_symbols_with_maps(lookup_address, &state.blazesym, &state.maps);
         if infos.is_empty() {
-            return Arc::from(vec![ResolvedFrame::address_only(address)]);
+            return Arc::from(vec![ResolvedFrame::address_only(return_address)]);
         }
 
         Arc::from(
             infos
                 .into_iter()
-                .map(|info| ResolvedFrame::from_symbol_info(address, info))
+                .map(|info| ResolvedFrame::from_symbol_info(return_address, info))
                 .collect::<Vec<_>>(),
         )
     }
@@ -291,9 +303,10 @@ mod tests {
         fn marker_symbol() -> u64 {
             black_box(0x1234_5678)
         }
-        let address = black_box(marker_symbol as *const () as usize as u64);
+        let return_address =
+            black_box(marker_symbol as *const () as usize as u64).saturating_add(1);
 
-        let frames = ResolvedFrame::resolve_all(address, &Symbolizer::new());
+        let frames = ResolvedFrame::resolve_all(return_address, &Symbolizer::new());
         let name = frames[0]
             .name
             .as_deref()
@@ -303,8 +316,36 @@ mod tests {
             "resolved name {name:?} should mention the function"
         );
         for frame in &frames[..] {
-            assert_eq!(frame.address, address);
+            assert_eq!(frame.address, return_address);
         }
+    }
+
+    #[test]
+    fn symbolized_chain_adjusts_return_address_for_lookup_and_preserves_raw_address() {
+        use std::hint::black_box;
+
+        fn marker_return_target() -> u64 {
+            black_box(0x8765_4321)
+        }
+        // Pass `entry + 1` as a synthetic return address: subtracting 1 lands on the function's
+        // first byte, while the emitted Location keeps the raw return address.
+        let return_address =
+            black_box(marker_return_target as *const () as usize as u64).wrapping_add(1);
+
+        let mut symbolizer = Symbolizer::new();
+        let chain = symbolized_chain(Some(&mut symbolizer), &[return_address]);
+        let locations = chain.locations();
+        assert!(!locations.is_empty());
+        assert!(
+            locations
+                .iter()
+                .any(|loc| loc.function.name.contains("marker_return_target")),
+            "expected marker_return_target in {locations:?}"
+        );
+        for loc in &locations {
+            assert_eq!(loc.address, return_address);
+        }
+        assert!(symbolizer.cache.contains_key(&return_address));
     }
 
     #[test]
@@ -377,10 +418,11 @@ mod tests {
         );
     }
 
-    /// A known-real address for refresh tests: this very function sits in the binary's `r-xp`
-    /// mapping, so it resolves to a named frame once the maps are (re)read.
+    /// A known-real return address for refresh tests: `entry + 1` of this very function sits in
+    /// the binary's `r-xp` mapping, so looking up `address - 1` resolves to a named frame once the
+    /// maps are (re)read.
     fn refresh_test_anchor() -> u64 {
-        refresh_test_anchor as *const () as usize as u64
+        (refresh_test_anchor as *const () as usize as u64).saturating_add(1)
     }
 
     #[test]
