@@ -657,7 +657,6 @@ dependencies = [
  "libdd-trace-model",
  "libdd-trace-utils",
  "log",
- "lru",
  "opentelemetry",
  "opentelemetry-appender-log",
  "opentelemetry-otlp",
