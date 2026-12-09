@@ -1,9 +1,10 @@
 name: Publish
 
+# datadog-opentelemetry tag publishes both datadog-opentelemetry and datatdog-telemetry-api crates
 on:
   push:
     tags:
-      - '*-v[0-9]+.[0-9]+.[0-9]+*'
+      - 'datadog-opentelemetry-v[0-9]+.[0-9]+.[0-9]+*'
 env:
   RUST_VERSION: 1.91.1
 
@@ -41,4 +42,5 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           PUBLISH_TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          ./scripts/publish-crate.sh "${PUBLISH_TAG}"
+          API_TAG="datadog-telemetry-api-v${PUBLISH_TAG#datadog-opentelemetry-v}"
+          ./scripts/publish-crate.sh "${API_TAG}" "${PUBLISH_TAG}"
