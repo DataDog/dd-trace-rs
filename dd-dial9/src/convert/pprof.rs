@@ -48,19 +48,12 @@ pub(super) const FRAME_WAKE: &str = "wake";
 /// Synthetic frame for a task wake issued outside any task (timer, I/O driver, etc.).
 pub(super) const FRAME_WAKE_BY_RUNTIME: &str = "wake by runtime";
 
-/// What a sample measures. Every kind owns a pair of consecutive pprof value types in
-/// [`SAMPLE_TYPES`].
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Kind {
-    /// A reconstructed poll/park interval: `wall-time` nanoseconds. Also carries the
-    /// point-in-time samples of self-contained events (task wakes), which use the sentinel amount
-    /// `1` — pprof value 0 is unrepresentable (`NonZeroI64` timestamp) and would be skipped by the
-    /// backend.
-    Wall,
-}
-
 /// pprof value types emitted by this converter, in the order their values appear in
-/// [`api::Sample::values`]: one `(amount, count)` pair per [`Kind`].
+/// [`api::Sample::values`]: a `(wall-time, wall-samples)` pair.
+///
+/// Interval samples (polls, parks, scheduling delays) carry their duration in nanoseconds;
+/// point-in-time samples (task wakes) use the sentinel amount `1` because pprof value `0` is
+/// skipped by the backend.
 pub(super) const SAMPLE_TYPES: [api::ValueType; 2] = [
     api::ValueType::new("wall-time", "nanoseconds"),
     api::ValueType::new("wall-samples", "count"),
@@ -72,27 +65,19 @@ pub(super) const SAMPLE_TYPES: [api::ValueType; 2] = [
 pub(super) const SAMPLE_SLOTS: [api::SampleType; 2] =
     [api::SampleType::WallTime, api::SampleType::WallSamples];
 
-// Exactly one value pair per `Kind`: this is what makes the indexing in `values` infallible.
-const _: () = assert!(SAMPLE_TYPES.len() == 2 * (Kind::Wall as usize + 1));
-
-/// The per-sample values for the [`SAMPLE_TYPES`], in order.
+/// The per-sample values for [`SAMPLE_TYPES`], in order.
 pub(super) type Values = [i64; SAMPLE_TYPES.len()];
 
-/// The value vector of one sample of `kind`: `amount` in the kind's amount slot, `1` in its
-/// count slot, zero everywhere else.
-pub(super) fn values(kind: Kind, amount: i64) -> Values {
-    values_with_count(kind, amount, 1)
+/// The value vector of one sample: `amount` in the `wall-time` slot and `1` in `wall-samples`.
+pub(super) fn values(amount: i64) -> Values {
+    values_with_count(amount, 1)
 }
 
-/// Like [`values`], but with an explicit `count` in the kind's count slot. Grouped samples use
+/// Like [`values`], but with an explicit `count` in the `wall-samples` slot. Grouped samples use
 /// this to report how many sub-events they aggregate: pprof's count slot exists exactly for
 /// this, and it keeps aggregate/flamegraph views truthful under grouping.
-pub(super) fn values_with_count(kind: Kind, amount: i64, count: i64) -> Values {
-    let mut v = [0; SAMPLE_TYPES.len()];
-    let i = 2 * kind as usize;
-    v[i] = amount;
-    v[i + 1] = count;
-    v
+pub(super) fn values_with_count(amount: i64, count: i64) -> Values {
+    [amount, count]
 }
 
 /// Builds a numeric pprof label with no string component or unit.
@@ -265,18 +250,13 @@ mod tests {
 
     #[test]
     fn value_constructors_have_expected_layout() {
-        assert_eq!(values(Kind::Wall, 150), [150, 1]);
+        assert_eq!(values(150), [150, 1]);
 
         // Grouped samples report their sub-event count in the count slot instead of the
         // hard-coded 1.
-        assert_eq!(values_with_count(Kind::Wall, 150, 7), [150, 7]);
+        assert_eq!(values_with_count(150, 7), [150, 7]);
 
-        // Each kind's pair lines up with the matching value-type names.
-        let pairs = [(Kind::Wall, "wall-time", "wall-samples")];
-        for (kind, amount, count) in pairs {
-            let i = 2 * kind as usize;
-            assert_eq!(SAMPLE_TYPES[i].r#type, amount, "{kind:?}");
-            assert_eq!(SAMPLE_TYPES[i + 1].r#type, count, "{kind:?}");
-        }
+        assert_eq!(SAMPLE_TYPES[0].r#type, "wall-time");
+        assert_eq!(SAMPLE_TYPES[1].r#type, "wall-samples");
     }
 }
