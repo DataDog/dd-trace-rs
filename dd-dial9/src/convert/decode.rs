@@ -18,11 +18,13 @@
 //! upstream's typed decode structs (which would keep the whole serde-based decode path that we
 //! don't use for performance reasons).
 use std::borrow::Cow;
+use std::fmt;
 
 use anyhow::anyhow;
 
+use dial9::__trace_format::types::InternedStackFrames;
 use dial9::format::decoder::RawEvent;
-use dial9::format::types::FieldValueRef;
+use dial9::format::types::{FieldValueRef, InternedString};
 
 /// Worker thread identifier, as encoded on the dial9 wire. `255` marks non-worker threads and `254`
 /// the blocking pool
@@ -219,80 +221,130 @@ fn require_field(raw: &RawEvent<'_, '_>, name: &str) -> anyhow::Result<usize> {
     find_field(raw, name).ok_or_else(|| anyhow!("{} event is missing its `{name}` field", raw.name))
 }
 
+/// A field-level decode failure reported by the [`Decode`] readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldDecodeError {
+    /// The event's field list has no entry at the resolved index.
+    Missing { idx: usize },
+    /// The field at the resolved index holds a value of an unexpected wire type.
+    UnexpectedValue { idx: usize, actual: &'static str },
+    /// A pooled string id has no entry in the segment's string pool.
+    StringPoolMiss { id: InternedString },
+    /// A pooled stack-frames id has no entry in the segment's stack pool.
+    StackPoolMiss { id: InternedStackFrames },
+}
+
+impl fmt::Display for FieldDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FieldDecodeError::Missing { idx } => write!(f, "no field at index {idx}"),
+            FieldDecodeError::UnexpectedValue { idx, actual } => {
+                write!(f, "unexpected value at index {idx}: found {actual}")
+            }
+            FieldDecodeError::StringPoolMiss { id } => {
+                write!(f, "string id {id:?} not found in the string pool")
+            }
+            FieldDecodeError::StackPoolMiss { id } => {
+                write!(f, "stack-frames id {id:?} not found in the stack pool")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FieldDecodeError {}
+
+/// Short name of the wire type a field value carries, for error reporting.
+fn wire_value_kind(value: &FieldValueRef<'_>) -> &'static str {
+    match value {
+        FieldValueRef::I64(_) => "i64",
+        FieldValueRef::F64(_) => "f64",
+        FieldValueRef::Bool(_) => "bool",
+        FieldValueRef::String(_) => "string",
+        FieldValueRef::Bytes(_) => "bytes",
+        FieldValueRef::PooledString(_) => "pooled string",
+        FieldValueRef::StackFrames(_) => "stack frames",
+        FieldValueRef::PooledStackFrames(_) => "pooled stack frames",
+        FieldValueRef::Varint(_) => "varint",
+        FieldValueRef::StringMap(_) => "string map",
+        FieldValueRef::List(_) => "list",
+        FieldValueRef::Map(_) => "map",
+        FieldValueRef::None => "null",
+        // `FieldValueRef` is `#[non_exhaustive]` upstream; new wire types surface as "unknown".
+        _ => "unknown",
+    }
+}
+
 /// Typed positional field readers for a decoded dial9 trace event.
 ///
 /// Field positions are resolved once per event type by [`EventLayouts`] and passed into these
 /// readers so per-event decoding indexes directly into [`RawEvent::fields`].
 pub(crate) trait Decode {
     /// Reads a required unsigned-integer field at pre-resolved index `idx`.
-    fn u64_at(&self, idx: usize, name: &str) -> anyhow::Result<u64>;
+    fn u64_at(&self, idx: usize) -> Result<u64, FieldDecodeError>;
 
     /// Reads an optional unsigned-integer field at pre-resolved index `idx`.
     /// Returns `None` both when the schema omits the field and when the wire value is null.
-    fn opt_u64_at(&self, idx: Option<usize>, name: &str) -> anyhow::Result<Option<u64>>;
+    fn opt_u64_at(&self, idx: Option<usize>) -> Result<Option<u64>, FieldDecodeError>;
 
     /// Reads a callchain field at pre-resolved index `idx`: borrows directly from the stack pool
     /// when pooled, or collects inline frames.
-    fn callchain_at(&self, idx: usize, name: &str) -> anyhow::Result<Cow<'_, [u64]>>;
+    fn callchain_at(&self, idx: usize) -> Result<Cow<'_, [u64]>, FieldDecodeError>;
 
     /// Reads an optional non-empty string field (inline or pooled) at pre-resolved index `idx`.
     /// Returns `None` when the field is absent, explicitly null, or empty.
-    fn opt_str_at(&self, idx: Option<usize>, name: &str) -> anyhow::Result<Option<&str>>;
+    fn opt_str_at(&self, idx: Option<usize>) -> Result<Option<&str>, FieldDecodeError>;
 
     /// Reads the `worker_id` field at pre-resolved index `idx` as a [`WorkerId`].
-    fn worker_id_at(&self, idx: usize) -> anyhow::Result<WorkerId>;
+    fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError>;
 }
 
 impl<'a, 'f> Decode for RawEvent<'a, 'f> {
     #[inline]
-    fn u64_at(&self, idx: usize, name: &str) -> anyhow::Result<u64> {
+    fn u64_at(&self, idx: usize) -> Result<u64, FieldDecodeError> {
         match self.fields.get(idx) {
             Some(FieldValueRef::Varint(v)) => Ok(*v),
-            Some(other) => Err(anyhow!(
-                "field `{name}` of a {} event has an unexpected value: {other:?}",
-                self.name
-            )),
-            None => Err(anyhow!("{} event is missing its `{name}` field", self.name)),
+            Some(other) => Err(FieldDecodeError::UnexpectedValue {
+                idx,
+                actual: wire_value_kind(other),
+            }),
+            None => Err(FieldDecodeError::Missing { idx }),
         }
     }
 
     #[inline]
-    fn opt_u64_at(&self, idx: Option<usize>, name: &str) -> anyhow::Result<Option<u64>> {
+    fn opt_u64_at(&self, idx: Option<usize>) -> Result<Option<u64>, FieldDecodeError> {
         let Some(idx) = idx else {
             return Ok(None);
         };
         match self.fields.get(idx) {
             None | Some(FieldValueRef::None) => Ok(None),
             Some(FieldValueRef::Varint(v)) => Ok(Some(*v)),
-            Some(other) => Err(anyhow!(
-                "field `{name}` of a {} event has an unexpected value: {other:?}",
-                self.name
-            )),
+            Some(other) => Err(FieldDecodeError::UnexpectedValue {
+                idx,
+                actual: wire_value_kind(other),
+            }),
         }
     }
 
     #[inline]
-    fn callchain_at(&self, idx: usize, name: &str) -> anyhow::Result<Cow<'_, [u64]>> {
+    fn callchain_at(&self, idx: usize) -> Result<Cow<'_, [u64]>, FieldDecodeError> {
         match self.fields.get(idx) {
-            Some(FieldValueRef::PooledStackFrames(id)) => {
-                self.stack_pool.get(*id).map(Cow::Borrowed).ok_or_else(|| {
-                    anyhow!(
-                        "stack-frames id {id:?} of a {} event not found in the stack pool",
-                        self.name
-                    )
-                })
-            }
+            Some(FieldValueRef::PooledStackFrames(id)) => self
+                .stack_pool
+                .get(*id)
+                .map(Cow::Borrowed)
+                .ok_or(FieldDecodeError::StackPoolMiss { id: *id }),
             Some(FieldValueRef::StackFrames(frames)) => Ok(Cow::Owned(frames.iter().collect())),
-            Some(other) => Err(anyhow!(
-                "field `{name}` of a {} event has an unexpected value: {other:?}",
-                self.name
-            )),
-            None => Err(anyhow!("{} event is missing its `{name}` field", self.name)),
+            Some(other) => Err(FieldDecodeError::UnexpectedValue {
+                idx,
+                actual: wire_value_kind(other),
+            }),
+            None => Err(FieldDecodeError::Missing { idx }),
         }
     }
 
     #[inline]
-    fn opt_str_at(&self, idx: Option<usize>, name: &str) -> anyhow::Result<Option<&str>> {
+    fn opt_str_at(&self, idx: Option<usize>) -> Result<Option<&str>, FieldDecodeError> {
         let Some(idx) = idx else {
             return Ok(None);
         };
@@ -303,22 +355,17 @@ impl<'a, 'f> Decode for RawEvent<'a, 'f> {
                 .string_pool
                 .get(*id)
                 .map(|s| (!s.is_empty()).then_some(s))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "string id {id:?} of a {} event not found in the string pool",
-                        self.name
-                    )
-                }),
-            Some(other) => Err(anyhow!(
-                "field `{name}` of a {} event has an unexpected value: {other:?}",
-                self.name
-            )),
+                .ok_or(FieldDecodeError::StringPoolMiss { id: *id }),
+            Some(other) => Err(FieldDecodeError::UnexpectedValue {
+                idx,
+                actual: wire_value_kind(other),
+            }),
         }
     }
 
     #[inline]
-    fn worker_id_at(&self, idx: usize) -> anyhow::Result<WorkerId> {
-        Ok(WorkerId::from(self.u64_at(idx, "worker_id")?))
+    fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError> {
+        Ok(WorkerId::from(self.u64_at(idx)?))
     }
 }
 
@@ -464,11 +511,7 @@ mod tests {
             &[&[FieldValue::Varint(2), FieldValue::Varint(500)]],
             &mut |layouts, raw| {
                 let layout = layouts.worker_unpark(raw).unwrap();
-                assert_eq!(
-                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
-                        .unwrap(),
-                    Some(500)
-                );
+                assert_eq!(raw.opt_u64_at(layout.sched_wait_ns).unwrap(), Some(500));
             },
         );
 
@@ -482,11 +525,7 @@ mod tests {
             &[&[FieldValue::Varint(2), FieldValue::None]],
             &mut |layouts, raw| {
                 let layout = layouts.worker_unpark(raw).unwrap();
-                assert_eq!(
-                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
-                        .unwrap(),
-                    None
-                );
+                assert_eq!(raw.opt_u64_at(layout.sched_wait_ns).unwrap(), None);
             },
         );
 
@@ -499,11 +538,7 @@ mod tests {
             &mut |layouts, raw| {
                 let layout = layouts.worker_unpark(raw).unwrap();
                 assert!(layout.sched_wait_ns.is_none());
-                assert_eq!(
-                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
-                        .unwrap(),
-                    None
-                );
+                assert_eq!(raw.opt_u64_at(layout.sched_wait_ns).unwrap(), None);
             },
         );
     }
@@ -539,8 +574,8 @@ mod tests {
             ],
             &mut |layouts, raw| {
                 let layout = layouts.poll_start(raw).unwrap();
-                let task_id = raw.u64_at(layout.task_id, "task_id").unwrap();
-                let loc = raw.opt_str_at(layout.spawn_loc, "spawn_loc").unwrap();
+                let task_id = raw.u64_at(layout.task_id).unwrap();
+                let loc = raw.opt_str_at(layout.spawn_loc).unwrap();
                 match task_id {
                     7 => assert_eq!(loc, Some("src/main.rs:10")),
                     8 => assert_eq!(loc, None, "empty strings read as absent"),
@@ -598,16 +633,27 @@ mod tests {
         let result = decoder.try_for_each_event(|raw| -> anyhow::Result<()> {
             let layout = layouts.poll_start(&raw)?;
             seen.push((
-                raw.u64_at(layout.task_id, "task_id")?,
-                raw.opt_str_at(layout.spawn_loc, "spawn_loc")?
-                    .map(str::to_owned),
+                raw.u64_at(layout.task_id)?,
+                raw.opt_str_at(layout.spawn_loc)?.map(str::to_owned),
             ));
             Ok(())
         });
 
         // Iteration stops at the pool miss, but the interned string before it decoded fine.
-        let err = format!("{:?}", result.unwrap_err());
-        assert!(err.contains("not found in the string pool"), "{err}");
+        let err = match result.unwrap_err() {
+            TryForEachError::User(err) => err,
+            other => panic!("unexpected decode error: {other:?}"),
+        };
+        assert_eq!(
+            err.downcast_ref::<FieldDecodeError>(),
+            Some(&FieldDecodeError::StringPoolMiss {
+                id: InternedString::from_raw(999)
+            })
+        );
+        assert!(
+            err.to_string().contains("not found in the string pool"),
+            "unexpected error: {err}"
+        );
         assert_eq!(seen, vec![(7, Some("src/api/handler.rs:42".to_owned()))]);
     }
 
@@ -627,7 +673,7 @@ mod tests {
             ]],
             &mut |layouts, raw| {
                 let layout = layouts.task_dump(raw).unwrap();
-                match raw.callchain_at(layout.callchain, "callchain").unwrap() {
+                match raw.callchain_at(layout.callchain).unwrap() {
                     Cow::Owned(frames) => assert_eq!(frames, vec![0xabc, 0xdef]),
                     other => panic!("expected owned inline frames, got {other:?}"),
                 }
@@ -673,15 +719,26 @@ mod tests {
         let result = decoder.try_for_each_event(|raw| -> anyhow::Result<()> {
             let layout = layouts.task_dump(&raw)?;
             seen.push((
-                raw.u64_at(layout.task_id, "task_id")?,
-                raw.callchain_at(layout.callchain, "callchain")?
-                    .into_owned(),
+                raw.u64_at(layout.task_id)?,
+                raw.callchain_at(layout.callchain)?.into_owned(),
             ));
             Ok(())
         });
 
-        let err = format!("{:?}", result.unwrap_err());
-        assert!(err.contains("not found in the stack pool"), "{err}");
+        let err = match result.unwrap_err() {
+            TryForEachError::User(err) => err,
+            other => panic!("unexpected decode error: {other:?}"),
+        };
+        assert_eq!(
+            err.downcast_ref::<FieldDecodeError>(),
+            Some(&FieldDecodeError::StackPoolMiss {
+                id: InternedStackFrames::from_raw(999)
+            })
+        );
+        assert!(
+            err.to_string().contains("not found in the stack pool"),
+            "unexpected error: {err}"
+        );
         assert_eq!(seen, vec![(7, vec![0x123, 0x456])]);
     }
 
@@ -698,11 +755,15 @@ mod tests {
             &[&[FieldValue::Varint(2), FieldValue::String("oops".into())]],
             &mut |layouts, raw| {
                 let layout = layouts.worker_unpark(raw).unwrap();
-                let err = raw
-                    .opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")
-                    .unwrap_err();
-                let msg = format!("{err:?}");
-                assert!(msg.contains("unexpected value"), "{msg}");
+                let err = raw.opt_u64_at(layout.sched_wait_ns).unwrap_err();
+                assert_eq!(
+                    err,
+                    FieldDecodeError::UnexpectedValue {
+                        idx: 1,
+                        actual: "string"
+                    }
+                );
+                assert_eq!(err.to_string(), "unexpected value at index 1: found string");
             },
         );
 
@@ -713,9 +774,13 @@ mod tests {
             &[&[FieldValue::String("oops".into())]],
             &mut |layouts, raw| {
                 let layout = layouts.worker_park(raw).unwrap();
-                let err = raw.u64_at(layout.worker_id, "worker_id").unwrap_err();
-                let msg = format!("{err:?}");
-                assert!(msg.contains("unexpected value"), "{msg}");
+                assert_eq!(
+                    raw.u64_at(layout.worker_id).unwrap_err(),
+                    FieldDecodeError::UnexpectedValue {
+                        idx: 0,
+                        actual: "string"
+                    }
+                );
             },
         );
 
@@ -734,9 +799,27 @@ mod tests {
             ]],
             &mut |layouts, raw| {
                 let layout = layouts.poll_start(raw).unwrap();
-                let err = raw.opt_str_at(layout.spawn_loc, "spawn_loc").unwrap_err();
-                let msg = format!("{err:?}");
-                assert!(msg.contains("unexpected value"), "{msg}");
+                assert_eq!(
+                    raw.opt_str_at(layout.spawn_loc).unwrap_err(),
+                    FieldDecodeError::UnexpectedValue {
+                        idx: 2,
+                        actual: "varint"
+                    }
+                );
+            },
+        );
+
+        // A reader pointed past the end of the field list reports the missing field.
+        with_decoded_events(
+            "WorkerParkEvent",
+            &[("worker_id", FieldType::Varint)],
+            &[&[FieldValue::Varint(1)]],
+            &mut |layouts, raw| {
+                let layout = layouts.worker_park(raw).unwrap();
+                assert_eq!(
+                    raw.u64_at(layout.worker_id + 1).unwrap_err(),
+                    FieldDecodeError::Missing { idx: 1 }
+                );
             },
         );
     }
@@ -777,7 +860,7 @@ mod tests {
                 seen.push((
                     layout.worker_id,
                     layout.sched_wait_ns,
-                    raw.opt_u64_at(layout.sched_wait_ns, "sched_wait_ns")?,
+                    raw.opt_u64_at(layout.sched_wait_ns)?,
                 ));
                 Ok(())
             })
