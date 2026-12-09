@@ -19,9 +19,9 @@
 //! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per 
 //! event type.
 //!
-//! The bucket period is fixed (configured once, see [`GroupingConfig`]). Worker counts are low
-//! and bounded anyway (at most 255 worker ids), so the number of open buckets stays small, and
-//! the size bound is carried by the budget itself: grouped samples are charged to it like any
+//! The budget period is fixed (configured once, see [`GroupingConfig`]). Worker counts are
+//! expected to be low, so the number of open buckets stays small.
+//! The size bound is carried by the budget itself: grouped samples are charged to it like any
 //! other sample.
 
 use std::num::NonZeroU64;
