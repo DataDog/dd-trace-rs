@@ -34,3 +34,6 @@ jobs:
       # instrumentation/ is a separate Cargo workspace with its own Cargo.lock;
       # check it too so a dependency-only change there cannot bypass the gate.
       run: cargo deny --log-level error --manifest-path instrumentation/Cargo.toml check bans
+    - name: Block PRs that introduce banned or compromised crates (dd-dial9 workspace)
+      # dd-dial9/ is a separate Cargo workspace with its own Cargo.lock.
+      run: cargo deny --log-level error --manifest-path dd-dial9/Cargo.toml check bans

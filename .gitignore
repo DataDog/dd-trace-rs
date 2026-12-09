@@ -2,3 +2,4 @@
 /.vscode
 /datadog-opentelemetry/target
 /instrumentation/**/target
+/dd-dial9/target

@@ -778,8 +778,10 @@ fn extract_traceparent(traceparent: &str) -> Result<Traceparent, Error> {
     let span_id = extract_span_id(span_id)?;
     let trace_flags = extract_trace_flags(flags)?;
 
-    extract_version(version, tail, trace_flags)?;
+    extract_version(version, tail)?;
 
+    // Only the sampled bit is used. Other flags, such as the W3C Level 2 random trace ID flag
+    // (0x02), are ignored as the spec requires.
     let is_sampled = (trace_flags & 0x1) == 1;
     let sampling_priority = if is_sampled {
         priority::AUTO_KEEP
@@ -794,7 +796,7 @@ fn extract_traceparent(traceparent: &str) -> Result<Traceparent, Error> {
     })
 }
 
-fn extract_version(version: &str, tail: &str, trace_flags: u8) -> Result<(), Error> {
+fn extract_version(version: &str, tail: &str) -> Result<(), Error> {
     match version {
         "ff" => {
             return Err(Error::extract(
@@ -806,12 +808,6 @@ fn extract_version(version: &str, tail: &str, trace_flags: u8) -> Result<(), Err
             if !tail.is_empty() {
                 return Err(Error::extract(
                     "Traceparent with version `00` should contain only 4 values delimited by `-`",
-                    "traceparent",
-                ));
-            }
-            if trace_flags > 2 {
-                return Err(Error::extract(
-                    "invalid trace flags for version 00",
                     "traceparent",
                 ));
             }
@@ -1138,6 +1134,37 @@ mod test {
         let context = propagator.try_extract(&headers, &Config::builder().build());
 
         assert!(matches!(context, Some(Err(_))));
+    }
+
+    #[test]
+    fn test_extract_traceparent_ignores_unknown_trace_flags() {
+        for (flags, expected_priority) in [
+            ("00", priority::AUTO_REJECT),
+            ("01", priority::AUTO_KEEP),
+            ("02", priority::AUTO_REJECT),
+            ("03", priority::AUTO_KEEP),
+            ("ff", priority::AUTO_KEEP),
+        ] {
+            let traceparent =
+                format!("00-80f198ee56343ba864fe8b2a57d3eff7-00f067aa0ba902b7-{flags}");
+            let headers = HashMap::from([("traceparent".to_string(), traceparent.clone())]);
+
+            let context = TracePropagationStyle::TraceContext
+                .try_extract(&headers, &Config::builder().build())
+                .unwrap_or_else(|| panic!("{traceparent}: no context"))
+                .unwrap_or_else(|e| panic!("{traceparent}: {e:?}"));
+
+            assert_eq!(
+                context.trace_id, 0x80f198ee56343ba864fe8b2a57d3eff7,
+                "{traceparent}"
+            );
+            assert_eq!(context.span_id, 0x00f067aa0ba902b7, "{traceparent}");
+            assert_eq!(
+                context.sampling.priority,
+                Some(expected_priority),
+                "{traceparent}"
+            );
+        }
     }
 
     #[test]
