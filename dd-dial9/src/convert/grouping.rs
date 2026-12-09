@@ -16,7 +16,8 @@
 //!   gets a fresh budget.
 //!
 //! As long as some budget is left, events are registered individually. Once it is consumed, the
-//! profiler enters grouped mode for the remainder of the window. Buckets are kept per event type.
+//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per 
+//! event type.
 //!
 //! The bucket period is fixed (configured once, see [`GroupingConfig`]). Worker counts are low
 //! and bounded anyway (at most 255 worker ids), so the number of open buckets stays small, and
