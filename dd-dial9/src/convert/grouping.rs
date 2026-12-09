@@ -16,23 +16,22 @@
 //!   gets a fresh budget.
 //!
 //! As long as some budget is left, events are registered individually. Once it is consumed, the
-//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per
-//! event type.
+//! profiler enters grouped mode for the remainder of the window. Buckets are kept per event type.
 //!
-//! The budget period is fixed (configured once, see [`GroupingConfig`]). Worker counts are
-//! expected to be low, so the number of open buckets stays small.
-//! The size bound is carried by the budget itself: grouped samples are charged to it like any
+//! The bucket period is fixed (configured once, see [`GroupingConfig`]). Worker counts are low
+//! and bounded anyway (at most 255 worker ids), so the number of open buckets stays small, and
+//! the size bound is carried by the budget itself: grouped samples are charged to it like any
 //! other sample.
 
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::Context as _;
 
 use super::decode::{TaskId, WorkerId};
 
-/// Estimated size contribution of the fixed parts of a sample. A sample's cost is typically a few
-/// hundred to a few thousand bytes, well within `u32`.
+/// Estimated size contribution of the fixed parts of a sample. A sample's cost is a few
+/// hundred bytes at most (a stack has tens of frames), well within `u32`.
 const SAMPLE_BASE_COST: u32 = 64;
 
 /// Estimated size contribution of one stack location.
@@ -47,23 +46,15 @@ const DEFAULT_BUCKET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap()
 const DEFAULT_GROUPING_THRESHOLD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
 const DEFAULT_WAKE_COALESCING_WINDOW_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
 
-/// Estimates the contribution of a sample to the uncompressed size of a profile.
-pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
-    let loc_cost = u32::try_from(locations)
-        .unwrap_or(u32::MAX)
-        .saturating_mul(LOCATION_COST);
-    let label_cost = u32::try_from(labels)
-        .unwrap_or(u32::MAX)
-        .saturating_mul(LABEL_COST);
-    SAMPLE_BASE_COST
-        .saturating_add(loc_cost)
-        .saturating_add(label_cost)
-}
-
 /// Converts a positive duration to nonzero nanoseconds, saturating at `u64::MAX`, or returns
 /// `None` for [`Duration::ZERO`].
 fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
     NonZeroU64::new(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Estimates the contribution of a sample to the uncompressed size of a profile.
+pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
+    SAMPLE_BASE_COST + locations as u32 * LOCATION_COST + labels as u32 * LABEL_COST
 }
 
 /// The grouping configuration. See [the module doc][self] for the budget and bucket semantics.
@@ -203,10 +194,9 @@ impl Default for GroupingConfig {
             // Budget calibrated against libdatadog's 16 MiB compressed-profile cap: the worst
             // measured compressed/estimated-charge ratio across the scenario baselines is ~11x
             // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
-            // ~11.6 MiB at the measured 11x worst case (and 16 MiB at a conservative 8x
-            // assumption; see the sizing test below).
+            // ~11.6 MiB with a conservative 8x assumption (see the sizing test below).
             //
-            // A small budget period means that bursts of concurrent tasks easily trigger grouping
+            // A small budget period means that bursts of concurrent tasks easily enable grouping
             // mode, but grouping mode is also quicker to return to normal. A larger budget period
             // makes it possible to absorb a spike without grouping, but when grouping starts, it
             // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
@@ -435,6 +425,7 @@ impl Bucket {
             duration_ns: sub.duration(),
             stack: callchain.to_vec(),
         });
+
         true
     }
 
