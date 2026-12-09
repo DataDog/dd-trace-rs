@@ -16,7 +16,7 @@ bench = false
 anyhow = "1.0"
 cargo_metadata = "0.18"
 clap = { version = "4.0", features = ["derive"] }
-quick-xml = "0.37"
+quick-xml = "0.41"
 
 [[bin]]
 name = "add_junit_file_attributes"
