@@ -466,13 +466,10 @@ impl Bucket {
     }
 }
 
-/// The flush of one worker's under-budget wake-coalescing cache entry (see [`WakeCoalescer`]):
-/// either the wake never aggregated — emit it as a regular individual sample — or the bag it grew
-/// into — emit it as one aggregated wake sample.
+/// The flush of one worker's coalesced wake (see [`WakeCoalescer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CoalescedWake {
-    /// A lone wake, never aggregated with another. Carries everything the individual wake
-    /// emission needs.
+    /// A lone wake, never aggregated with another.
     Single {
         /// The worker the wake was issued from (255 = off any worker thread).
         worker: WorkerId,
@@ -480,9 +477,8 @@ pub(super) enum CoalescedWake {
         waker_task_id: TaskId,
         woken_task_id: TaskId,
     },
-    /// Several wakes issued by one worker, all by the same waking task, each within the
-    /// coalescing window of the bag's first sub-wake. The woken tasks' identities are what
-    /// coalescing gives up; the waking task's is kept (it is shared by every sub-wake).
+    /// Several wakes issued by one worker, all by the same waking task within the
+    /// coalescing window of the first sub-wake.
     Aggregated {
         /// The worker the wakes were issued from (255 = off any worker thread).
         worker: WorkerId,
@@ -503,11 +499,9 @@ impl CoalescedWake {
     }
 }
 
-/// One entry of the per-worker wake-coalescing cache: the last wake seen on that worker, or the
-/// coalescing bag it has grown into. The bag keeps the first sub-wake's timestamp — the coalescing
-/// window is anchored there, so a bag's span is bounded by one window — and that sub-wake's woken
-/// task, so an entry that never aggregates flushes back into a regular individual sample,
-/// indistinguishable from an un-coalesced wake.
+/// One entry of the coalesced wake cache, per worker: the last wake seen on that worker, or the
+/// coalescing bag it has grown into. The bag keeps the first sub-wake's timestamp (the coalescing
+/// window is anchored there) and that sub-wake's woken task.
 #[derive(Debug)]
 struct CoalescingWake {
     first_timestamp_ns: u64,
@@ -552,8 +546,7 @@ impl CoalescingWake {
     }
 }
 
-/// Under-budget wake coalescing (see [the module doc][self]). It's a per-worker unique cache slot.
-/// A new wake joins the bag when the same waking task issued it within the coalescing window.
+/// Wake coalescing (see [the module doc][self]). It's a per-worker cache slot.
 ///
 /// Deliberately minimal: no timers and no eviction. A stale entry simply sits in the cache until a
 /// later wake on that worker displaces it or the window's serialization drains it.
@@ -579,10 +572,9 @@ impl WakeCoalescer {
         self.entries.clear();
     }
 
-    /// Absorbs one under-budget wake into the worker's cache entry: the entry aggregates when
-    /// the wake extends it (same waking task, within the window of its first sub-wake), and
-    /// otherwise the previous entry is flushed as-is and replaced. The flush, if any, is
-    /// returned for the profiler to emit.
+    /// Absorbs one wake into the worker's cache entry. If the new entry is from the same waking task within the 
+    // coalescing window, it is coalesced.
+    // Otherwise, the previous entry is returned to be flushed and replaced by the new one.
     #[must_use]
     fn push(
         &mut self,
@@ -646,14 +638,13 @@ pub(super) struct GroupingState {
     next_budget_rollover_ns: u64,
     /// Open buckets, keyed by (worker, state).
     buckets: HashMap<(WorkerId, GroupState), Bucket>,
-    /// Under-budget wake coalescing state (see [`WakeCoalescer`]).
+    /// Wake coalescing state (see [`WakeCoalescer`]).
     wake_coalescer: WakeCoalescer,
 }
 
 impl GroupingState {
     /// Creates the grouping state for a window. The config is always valid by construction
-    /// (see [`GroupingConfig`]): the periods and threshold are nonzero, so no sanitizing is
-    /// needed here.
+    /// (see [`GroupingConfig`]).
     pub(super) fn new(config: GroupingConfig) -> Self {
         Self {
             next_budget_rollover_ns: 0,
@@ -704,7 +695,7 @@ impl GroupingState {
         !self.wake_coalescer.is_empty()
     }
 
-    /// Absorbs one task wake while the budget still has room (see [the module doc][self]). The
+    /// Absorbs one wake while the budget still has room (see [the module doc][self]). The
     /// worker's cache entry aggregates consecutive wakes of the same waking task within the
     /// coalescing window. The flushed previous entry is returned for the profiler to emit.
     #[must_use]
@@ -719,7 +710,7 @@ impl GroupingState {
             .push(worker, timestamp_ns, waker_task_id, woken_task_id)
     }
 
-    /// Flushes every open wake-coalescing entry, in a deterministic timestamp order, for the upload
+    /// Flushes every open coalescing wake entry, in a deterministic timestamp order, for the upload
     /// window.
     pub(super) fn drain_coalesced_wakes(&mut self) -> Vec<CoalescedWake> {
         self.wake_coalescer.drain()
@@ -850,12 +841,9 @@ impl GroupingState {
     }
 
     /// Reloads the budget when the current budget period has elapsed (see
-    /// [`GroupingConfig::budget_period`]), on a per-budget-period schedule of trace time
-    /// anchored at the first grouped push.
+    /// [`GroupingConfig::budget_period`]).
     ///
-    /// This keeps short events from spending the whole upload window's budget in a burst and
-    /// suffering low-fidelity grouping for the rest of it: each budget period gets a fresh
-    /// budget. Open buckets are deliberately left open: they close on their key's next push,
+    /// Open buckets are deliberately left open: they close on their key's next push,
     /// or at the upload window's drain, so no absorbed sub-event is lost.
     ///
     /// The first call only anchors the schedule and deliberately does not reload: the budget is
@@ -878,7 +866,7 @@ impl GroupingState {
     }
 }
 
-/// The start of the period interval containing `timestamp_ns`, for a period of `period_ns`.
+/// The start of the period interval containing `timestamp_ns`.
 fn period_start(timestamp_ns: u64, period_ns: u64) -> u64 {
     timestamp_ns - timestamp_ns % period_ns
 }
