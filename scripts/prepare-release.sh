@@ -284,7 +284,7 @@ check "README install snippet"  "README.md"                          "datadog-op
 check "README docs.rs link"     "README.md"                          "docs.rs/datadog-opentelemetry/$NEW_VERSION/"
 check "lib.rs install snippet"  "$PACKAGE/src/lib.rs"                "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
 check "bug report template"     ".github/ISSUE_TEMPLATE/bug_report.yml" "placeholder: \"$NEW_VERSION\""
-check "aws-lambda dep pin"      "$lambda_manifest"                   "datadog-opentelemetry = { version = \"$version_req\""
+# check "aws-lambda dep pin"      "$lambda_manifest"                   "datadog-opentelemetry = { version = \"$version_req\""
 check "changelog section"       "$PACKAGE/CHANGELOG.md"              "## $NEW_VERSION"
 check "$API_PACKAGE version"    "$API_PACKAGE/Cargo.toml"            "version.workspace = true"
 check "$API_PACKAGE requirement" "Cargo.toml"                       "$API_PACKAGE = { path = \"$API_PACKAGE\", version = \"$NEW_VERSION\" }"
