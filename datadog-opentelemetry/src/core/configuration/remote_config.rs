@@ -15,7 +15,6 @@ use crate::core::configuration::Config;
 use async_trait::async_trait;
 use core::fmt;
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::Endpoint;
 use libdd_remote_config::fetch::{
     ConfigApplyState, ConfigInvariants, ConfigOptions, SingleChangesFetcher,
 };
@@ -26,6 +25,7 @@ use libdd_remote_config::parse::{
 };
 use libdd_remote_config::{RemoteConfigCapabilities, RemoteConfigProduct, Target};
 use libdd_shared_runtime::{BasicRuntime, SharedRuntime, Worker};
+use libdd_types::Endpoint;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -412,14 +412,9 @@ impl Worker for RemoteConfigClientWorker {
 }
 
 fn build_endpoint(config: &Config) -> Result<Endpoint, RemoteConfigClientError> {
-    let agent_url = libdd_common::parse_uri(&config.trace_agent_url())
+    let agent_url = libdd_types::parse_uri(&config.trace_agent_url())
         .map_err(|_| RemoteConfigClientError::InvalidAgentUri)?;
-    Ok(Endpoint {
-        url: agent_url,
-        api_key: None,
-        timeout_ms: FETCH_TIMEOUT_MS,
-        ..Default::default()
-    })
+    Ok(Endpoint::from_url(agent_url).with_timeout(FETCH_TIMEOUT_MS))
 }
 
 fn build_target(config: &Config) -> Target {

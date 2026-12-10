@@ -2406,7 +2406,7 @@ impl Config {
             service_name: Some(self.service().to_owned()),
             service_env: self.env().map(str::to_owned),
             service_version: self.version().map(str::to_owned),
-            container_id: libdd_common::entity_id::get_container_id().map(str::to_owned),
+            container_id: libdd_host_identity::entity_id::get_container_id().map(str::to_owned),
             // Advertise that this process publishes per-thread OTel context records. The default
             // metadata leaves `attribute_keys` empty, so we only advertise the implicit index-0 key
             // (`datadog.local_root_span_id`); add more here if `thread_ctx` starts encoding extra

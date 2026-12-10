@@ -11,8 +11,7 @@ use std::{
 use arc_swap::ArcSwap;
 use libdd_capabilities_impl::NativeCapabilities;
 use libdd_data_pipeline::trace_buffer::{
-    BufferSize, Export, ResponseHandler, TraceBuffer, TraceBufferConfig, TraceBufferError,
-    TraceChunk,
+    BufferSpan, Export, ResponseHandler, TraceBuffer, TraceBufferConfig, TraceBufferError,
 };
 use libdd_data_pipeline::trace_exporter::{
     agent_response::AgentResponse, error::TraceExporterError, stats::CardinalityLimitConfig,
@@ -34,7 +33,8 @@ use crate::{
 
 pub use libdd_data_pipeline::trace_buffer::TraceBufferError as DatadogExporterError;
 
-pub type QueueMetricsFetcher = libdd_data_pipeline::trace_buffer::QueueMetricsFetcher<BufferedSpan>;
+pub type QueueMetricsFetcher =
+    libdd_data_pipeline::trace_buffer::QueueMetricsFetcher<Vec<BufferedSpan>>;
 
 /// `SpanData` wrapper that approximates its in-memory size so it can be stored
 /// in libdatadog's [`TraceBuffer`].
@@ -83,7 +83,7 @@ fn wrap_span_vec(spans: Vec<SpanData>) -> Vec<BufferedSpan> {
     }
 }
 
-impl BufferSize for BufferedSpan {
+impl BufferSpan for BufferedSpan {
     fn byte_size(&self) -> usize {
         let s = &self.0;
         let mut size: usize = FIXED_SPAN_OVERHEAD;
@@ -113,7 +113,7 @@ pub struct DatadogExporter {
     // Wrapped in `Option` so `Drop` can move them onto a dedicated std thread —
     // their drop transitively drops a `tokio::runtime::Runtime`, which panics when
     // run from inside an async context. See `Drop for DatadogExporter`.
-    trace_buffer: Option<TraceBuffer<BufferedSpan>>,
+    trace_buffer: Option<TraceBuffer<Vec<BufferedSpan>>>,
     shared_runtime: Option<Arc<BasicRuntime>>,
     otel_resource: Arc<ArcSwap<Resource>>,
     shutdown_rx: Mutex<Option<mpsc::Receiver<Result<(), SharedRuntimeError>>>>,
@@ -186,7 +186,7 @@ impl DatadogExporter {
         })?
     }
 
-    fn trace_buffer(&self) -> &TraceBuffer<BufferedSpan> {
+    fn trace_buffer(&self) -> &TraceBuffer<Vec<BufferedSpan>> {
         self.trace_buffer
             .as_ref()
             .expect("trace_buffer accessed after DatadogExporter::drop")
@@ -442,10 +442,10 @@ struct SpanDataExport {
     span_pool: SpanPool<SpanStr<'static>>,
 }
 
-impl Export<BufferedSpan> for SpanDataExport {
+impl Export<Vec<BufferedSpan>> for SpanDataExport {
     fn export_trace_chunks(
         &mut self,
-        trace_chunks: Vec<TraceChunk<BufferedSpan>>,
+        trace_chunks: Vec<Vec<BufferedSpan>>,
         force_flush: bool,
     ) -> Pin<
         Box<
@@ -481,6 +481,10 @@ impl Export<BufferedSpan> for SpanDataExport {
                 })
                 .collect::<Vec<_>>();
 
+            // In OTLP mode the OTel sampling decision is strict: drop every unsampled chunk
+            // here, because libdatadog's `drop_chunks` would otherwise keep the ones that
+            // contain an error or a single-span-sampled span (correct for the Datadog agent,
+            // but it would export spans the sampler rejected).
             let services = dd_trace_chunks
                 .iter()
                 .flatten()

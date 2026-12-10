@@ -338,8 +338,8 @@ async fn test_native_export_unchanged_without_otlp() {
     );
 }
 
-/// In OTLP mode unsampled chunks are dropped strictly, even when they contain an error span
-/// (libdatadog would otherwise keep them for the Datadog agent).
+/// In OTLP mode unsampled (P0) chunks are dropped by libdatadog, even when they contain an error
+/// span (which it keeps by default for the Datadog agent).
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unsampled_error_chunk_not_exported() {
     use opentelemetry::trace::{Span, Status};
@@ -361,6 +361,7 @@ async fn test_unsampled_error_chunk_not_exported() {
             .start_with_context(&tracer, &Context::new());
         span.set_status(Status::error("boom"));
         drop(span);
+        drop(SpanBuilder::from_name("dropped.span").start_with_context(&tracer, &Context::new()));
         tracer_provider.force_flush().expect("force_flush failed");
         tracer_provider.shutdown().expect("shutdown failed");
     });

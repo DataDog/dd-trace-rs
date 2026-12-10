@@ -119,7 +119,7 @@ macro_rules! telemetry_metrics {
                 &'static str,
                 data::metrics::MetricNamespace,
                 data::metrics::MetricType,
-                Vec<libdd_common::tag::Tag>
+                Vec<libdd_types::tag::Tag>
             ) {
                 use data::metrics::MetricNamespace::*;
                 use data::metrics::MetricType::*;
@@ -128,7 +128,7 @@ macro_rules! telemetry_metrics {
                     $(
                         $variant => ($name, $ns, $ty, vec![
                             $(
-                                libdd_common::tag!($key, $val),
+                                libdd_types::tag!($key, $val),
                             )*
                         ]),
                     )*

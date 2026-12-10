@@ -61,7 +61,8 @@ libdd-capabilities-impl = { workspace = true }
 libdd-trace-utils = { workspace = true }
 libdd-trace-model = { workspace = true }
 libdd-telemetry = { workspace = true }
-libdd-common = { workspace = true }
+libdd-types = { workspace = true }
+libdd-host-identity = { workspace = true }
 libdd-tinybytes = { workspace = true }
 libdd-sampling = { workspace = true }
 libdd-shared-runtime = { workspace = true }
@@ -153,7 +154,6 @@ https = [
     "libdd-capabilities-impl/https",
     "libdd-trace-utils/https",
     "libdd-telemetry/https",
-    "libdd-common/https",
     "libdd-remote-config/https",
     "libdd-shared-runtime/https",
     "opentelemetry-otlp?/reqwest-rustls",
