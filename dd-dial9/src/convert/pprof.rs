@@ -104,8 +104,9 @@ pub(super) fn str_label<'a>(key: &'a str, value: &'a str) -> api::Label<'a> {
 /// [`worker_lane_name`]'s id cap).
 pub(super) const WORKER_LANE_NAME_MAX_LEN: usize =
     "worker-".len() + MAX_WORKER_ID.ilog10() as usize + 1;
-// Tokio caps the number of runtime workers, so anything above this value is unexpected. This let us
-// use a fixed-size buffer with a reasonable size.
+// Dial9 assigns global worker IDs across attached runtimes, so it's theoretically unbounded. In
+// practice, the worker count is in the order of CPU cores, which is very small. We cap at 5 digit
+// worker IDs so that `"worker-{}"` fit in a small buffer.
 const MAX_WORKER_ID: u64 = 99_999;
 
 /// Stack buffer sized to hold [`worker_lane_name`]'s output.
@@ -113,7 +114,7 @@ pub(super) type WorkerLaneBuf = [u8; WORKER_LANE_NAME_MAX_LEN];
 
 /// Synthesizes a stable timeline lane name for a Tokio worker thread in place of the OS thread's
 /// `/proc` comm name. Formats `worker-{id}` into a fixed buffer.
-pub(super) fn worker_lane_name(worker_id: WorkerId, buf: &mut [u8]) -> &str {
+pub(super) fn worker_lane_name(worker_id: WorkerId, buf: &mut WorkerLaneBuf) -> &str {
     let id = u64::from(worker_id).min(MAX_WORKER_ID);
 
     let original_len = buf.len();
@@ -123,13 +124,12 @@ pub(super) fn worker_lane_name(worker_id: WorkerId, buf: &mut [u8]) -> &str {
         // cursor non-destructively, and reconstruct the subslice of stuff that actually got
         // written.
         let mut tail: &mut [u8] = buf;
-        // unwrap: the buffer is sized for `"worker-"` plus the number of digits of MAX_WORKER_ID,
-        // so the write can't fail.
-        write!(&mut tail, "worker-{}", id).unwrap();
+        // the write should never fail, as the buffer is sized for `id`.
+        let _ = write!(&mut tail, "worker-{id}");
         original_len - tail.len()
     };
 
-    // unwrap: the output is the ASCII prefix plus ASCII digits, so this cannot fail.
+    // unwrap(): the worker lane name worker-{id} is pure ASCII
     std::str::from_utf8(&buf[..written]).unwrap()
 }
 
