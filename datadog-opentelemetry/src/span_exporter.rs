@@ -491,6 +491,9 @@ impl Export<BufferedSpan> for SpanDataExport {
             // The default sampling mechanism in OTLP mode is explicit (`Default`, rate 1.0,
             // see `make_tracer`): agent sampling rates are never refreshed here, since the OTLP
             // send path returns `AgentResponse::Unchanged`.
+            // TODO(APMAPI-3012): replace this pre-filter with libdatadog's strict-sampling flag
+            // once released. Filtering here runs before libdatadog's stats concentrator, so OTLP
+            // trace metrics would undercount; do not merge with OTLP stats enabled until then.
             if self.otlp_traces {
                 dd_trace_chunks.retain(|chunk| ddtrace_transform::chunk_is_sampled(chunk));
             }
