@@ -228,6 +228,14 @@
         "propertyKeys": ["trace_obfuscation_query_string_regexp"]
       }
     ],
+    "DD_TRACE_OTEL_SEMANTICS_ENABLED": [
+      {
+        "version": "A",
+        "type": "boolean",
+        "default": "false",
+        "propertyKeys": ["trace_otel_semantics_enabled"]
+      }
+    ],
     "DD_TRACE_PARTIAL_FLUSH_ENABLED": [
       {
         "version": "A",
