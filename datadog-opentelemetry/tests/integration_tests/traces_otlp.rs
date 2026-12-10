@@ -337,3 +337,37 @@ async fn test_native_export_unchanged_without_otlp() {
         "no OTLP request expected without `otlp` exporter, but received: {got:?}"
     );
 }
+
+/// In OTLP mode unsampled chunks are dropped strictly, even when they contain an error span
+/// (libdatadog would otherwise keep them for the Datadog agent).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unsampled_error_chunk_not_exported() {
+    use opentelemetry::trace::{Span, Status};
+
+    let mut collector = MockCollector::start().await;
+
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-drop-svc".to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_trace_sample_rate(0.0);
+
+    std::thread::spawn(move || {
+        let cfg = Arc::new(cfg.build());
+        let tracer_provider = make_test_tracer(cfg).tracer_provider;
+        let tracer = tracer_provider.tracer("otlp-drop-test");
+        let mut span = SpanBuilder::from_name("dropped.error.span")
+            .start_with_context(&tracer, &Context::new());
+        span.set_status(Status::error("boom"));
+        drop(span);
+        tracer_provider.force_flush().expect("force_flush failed");
+        tracer_provider.shutdown().expect("shutdown failed");
+    });
+
+    let got = tokio::time::timeout(Duration::from_secs(3), collector.next_trace_request()).await;
+    assert!(
+        matches!(got, Ok(None) | Err(_)),
+        "unsampled error span should not be exported, but received: {got:?}"
+    );
+}

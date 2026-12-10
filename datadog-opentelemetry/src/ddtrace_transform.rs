@@ -41,6 +41,18 @@ fn otel_sampling_to_dd_sampling(
     }
 }
 
+/// Whether a chunk was kept by the sampler, i.e. its sampling priority is positive.
+///
+/// Mirrors libdatadog's priority lookup (first span carrying `_sampling_priority_v1`; a chunk
+/// without priority is kept), but without its error/single-span retention.
+pub(crate) fn chunk_is_sampled(chunk: &[DdSpan]) -> bool {
+    let priority_key = SpanStr::from_static_str("_sampling_priority_v1");
+    chunk
+        .iter()
+        .find_map(|span| span.metrics.get(&priority_key))
+        .is_none_or(|priority| *priority > 0.0)
+}
+
 // Transform a vector of opentelemetry span data into a vector of datadog tracechunks
 pub fn otel_trace_chunk_to_dd_trace_chunk<'a, I>(
     cached_config: &'a CachedConfig,
@@ -453,6 +465,26 @@ mod tests {
         for kind in ["Server", "internal", "producer", "consumer"] {
             assert_eq!(error_after(&cached_config, span(kind, Some("200"), -7)), -7);
         }
+    }
+
+    #[test]
+    fn test_chunk_is_sampled_ignores_errors() {
+        let chunk = |priority: Option<f64>, error: i32| {
+            let mut span = DdSpan {
+                error,
+                ..Default::default()
+            };
+            if let Some(p) = priority {
+                span.metrics
+                    .insert(SpanStr::from_static_str("_sampling_priority_v1"), p);
+            }
+            vec![span]
+        };
+        assert!(chunk_is_sampled(&chunk(Some(1.0), 0)));
+        assert!(chunk_is_sampled(&chunk(Some(2.0), 0)));
+        assert!(chunk_is_sampled(&chunk(None, 0)));
+        assert!(!chunk_is_sampled(&chunk(Some(0.0), 0)));
+        assert!(!chunk_is_sampled(&chunk(Some(-1.0), 1)));
     }
 
     #[test]
