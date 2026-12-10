@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The pprof vocabulary of the converter: the sample-type layout, the Datadog timeline label keys
-//! and `rust`-family state strings, the synthetic frame names, and related helpers
+//! and `rust`-family state strings, the synthetic frame names, and related helpers.
+
+use std::io::Write as _;
+use std::str;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use libdd_profiling::api;
 
 use super::decode::{TaskId, WorkerId};
-use libdd_profiling::api;
-use std::io::Write as _;
 
-/// Well-known Datadog timeline label keys (exact strings expected by the backend).
+/// Datadog timeline label key identifying the worker lane (`"thread name"`).
 pub(super) const LABEL_THREAD_NAME: &str = "thread name";
+/// Datadog timeline label key carrying the numeric Tokio task id (`"task id"`).
 pub(super) const LABEL_TASK_ID: &str = "task id";
 /// Selects the Rust timeline event state (colour, idle classification, collation). Only meaningful
 /// on `wall-time` samples.
@@ -134,14 +139,13 @@ pub(super) fn worker_lane_name(worker_id: WorkerId, buf: &mut WorkerLaneBuf) -> 
     };
 
     // unwrap(): the worker lane name worker-{id} is pure ASCII
-    std::str::from_utf8(&buf[..written]).unwrap()
+    str::from_utf8(&buf[..written]).unwrap()
 }
 
-/// Converts Unix-epoch nanoseconds to a [`SystemTime`](std::time::SystemTime), for the profile
-/// `[start, end]` window. Negative values (before the epoch) clamp to
-/// [`UNIX_EPOCH`](std::time::UNIX_EPOCH) (they cannot occur for real traces).
-pub(super) fn epoch_ns_to_system_time(epoch_ns: i64) -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_nanos(epoch_ns.max(0) as u64)
+/// Converts Unix-epoch nanoseconds to a [`SystemTime`], for the profile `[start, end]` window.
+/// Negative values (before the epoch) clamp to [`UNIX_EPOCH`] (they cannot occur for real traces).
+pub(super) fn epoch_ns_to_system_time(epoch_ns: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(epoch_ns.max(0) as u64)
 }
 
 /// Builds one synthetic pprof location with `name` as its function name.
@@ -204,7 +208,7 @@ mod tests {
     fn worker_lane_name_is_derived_from_worker_id() {
         let mut buf = WorkerLaneBuf::default();
         assert_eq!(worker_lane_name(WorkerId::from(3u64), &mut buf), "worker-3");
-        // Zero-padded digit handling: 0 and a value longer than one digit.
+        // Single- and multi-digit ids.
         assert_eq!(worker_lane_name(WorkerId::from(0u64), &mut buf), "worker-0");
         assert_eq!(
             worker_lane_name(WorkerId::from(12345u64), &mut buf),
@@ -283,5 +287,29 @@ mod tests {
         // hard-coded 1.
         assert_eq!(values_with_count(150, 7), [150, 7]);
         assert_eq!(SAMPLE_SLOTS.map(api::ValueType::from), SAMPLE_TYPES);
+    }
+
+    #[test]
+    fn epoch_ns_to_system_time_clamps_negative_and_handles_max() {
+        assert_eq!(epoch_ns_to_system_time(-1), UNIX_EPOCH);
+        assert_eq!(epoch_ns_to_system_time(i64::MIN), UNIX_EPOCH);
+        assert_eq!(epoch_ns_to_system_time(0), UNIX_EPOCH);
+        assert_eq!(
+            epoch_ns_to_system_time(1_234_567_890),
+            UNIX_EPOCH + Duration::from_nanos(1_234_567_890)
+        );
+        assert_eq!(
+            epoch_ns_to_system_time(i64::MAX),
+            UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64)
+        );
+    }
+
+    #[test]
+    fn synthetic_location_builds_single_named_frame() {
+        let stack = synthetic_location(FRAME_PARKED);
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].function.name, "parked");
+        assert_eq!(stack[0].address, 0);
+        assert_eq!(stack[0].line, 0);
     }
 }
