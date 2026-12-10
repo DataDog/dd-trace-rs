@@ -24,7 +24,7 @@
 //! The size bound is carried by the budget itself: grouped samples are charged to it like any
 //! other sample.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use super::decode::{TaskId, WorkerId};
@@ -61,10 +61,11 @@ fn duration_to_nonzero_nanos(duration: Duration) -> NonZeroU64 {
 /// timestamp onto one bucket, a zero threshold would group every event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupingConfig {
-    /// The budget (proportional to estimated size in bytes). Once this much estimated size has
-    /// been emitted into the current budget period, grouping kicks in. This is per budget
-    /// period, scaled down by [`scale_to_upload_window`](Self::scale_to_upload_window).
-    pub(crate) budget_bytes: u32,
+    /// The budget (proportional to estimated size in bytes), or `None` when grouping is disabled.
+    /// Once this much estimated size has been emitted into the current budget period, grouping
+    /// kicks in. This is per budget period, scaled down by
+    /// [`scale_to_upload_window`](Self::scale_to_upload_window).
+    pub(crate) budget_bytes: Option<NonZeroU32>,
     /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
     /// divisor of the upload window, but a custom value is fine too: everything resets at the
     /// end of an upload window anyway.
@@ -134,25 +135,32 @@ impl GroupingConfig {
     /// Use when the application's event rate is known to be tame and full fidelity is wanted.
     pub fn disabled() -> Self {
         Self {
-            // Cannot be consumed in practice (`charge_sample` subtracts from an i64, and this
-            // is ~4 GiB of estimated samples): grouping never engages.
-            budget_bytes: u32::MAX,
+            budget_bytes: None,
             ..Self::default()
         }
     }
 
+    /// Whether budget-driven grouping is enabled (`false` for [`Self::disabled`]).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.budget_bytes.is_some()
+    }
+
     /// Scales a full-window budget to a budget-period budget.
     pub(crate) fn scale_to_upload_window(
-        unscaled_budget: u32,
+        unscaled_budget: NonZeroU32,
         period_ns: NonZeroU64,
         window: Duration,
-    ) -> u32 {
-        let window_ns = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
+    ) -> NonZeroU32 {
+        let window_ns = window.as_nanos();
+        let period_ns = u128::from(period_ns.get());
 
-        if window_ns > period_ns.get() {
-            let scaled =
-                (u64::from(unscaled_budget).saturating_mul(period_ns.get()) / window_ns).max(1);
-            u32::try_from(scaled).unwrap_or(unscaled_budget)
+        if window_ns > period_ns {
+            let scaled = (u128::from(unscaled_budget.get()) * period_ns / window_ns).max(1);
+            u32::try_from(scaled)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .unwrap_or(unscaled_budget)
         } else {
             unscaled_budget
         }
@@ -198,7 +206,7 @@ impl Default for GroupingConfig {
             // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
             // calibrated to avoid grouping for occasionally active services, while still
             // throttling big spikes.
-            budget_bytes: 128 * 1024 * 1024,
+            budget_bytes: NonZeroU32::new(128 * 1024 * 1024),
             budget_period_ns: NonZeroU64::new(5_000_000_000).unwrap_or(NonZeroU64::MIN),
             bucket_period_ns: NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
             grouping_duration_threshold_ns: NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
@@ -442,7 +450,10 @@ mod tests {
         const CONSERVATIVE_RATIO: u64 = 8;
 
         let config = GroupingConfig::default();
-        let worst_compressed = u64::from(config.budget_bytes) / CONSERVATIVE_RATIO;
+        let budget = config
+            .budget_bytes
+            .expect("default config has grouping enabled");
+        let worst_compressed = u64::from(budget.get()) / CONSERVATIVE_RATIO;
         assert!(
             worst_compressed <= MAX_PROFILE_SIZE,
             "default budget {config:?}: worst-case compressed {worst_compressed} must stay \
@@ -473,15 +484,41 @@ mod tests {
 
         // Scaling a 60s window down to a 5s budget period divides by 12.
         let period = NonZeroU64::new(5_000_000_000).unwrap();
+        let budget_1200 = NonZeroU32::new(1200).unwrap();
         assert_eq!(
-            GroupingConfig::scale_to_upload_window(1200, period, Duration::from_secs(60)),
+            GroupingConfig::scale_to_upload_window(budget_1200, period, Duration::from_secs(60))
+                .get(),
             100
         );
         // A budget period at least as long as the upload window keeps the full budget.
         assert_eq!(
-            GroupingConfig::scale_to_upload_window(1200, period, Duration::from_secs(5)),
-            1200
+            GroupingConfig::scale_to_upload_window(budget_1200, period, Duration::from_secs(5)),
+            budget_1200
         );
+        // Large budgets × periods must not overflow u64 intermediate multiplication.
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(
+                NonZeroU32::MAX,
+                period,
+                Duration::from_secs(60)
+            )
+            .get(),
+            u32::MAX / 12
+        );
+        // Very small budgets clamp at 1 rather than 0.
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(
+                NonZeroU32::MIN,
+                period,
+                Duration::from_secs(60)
+            ),
+            NonZeroU32::MIN
+        );
+
+        // Disabled config explicitly carries no budget.
+        assert!(GroupingConfig::default().is_enabled());
+        assert!(!GroupingConfig::disabled().is_enabled());
+        assert_eq!(GroupingConfig::disabled().budget_bytes, None);
     }
 
     #[test]
