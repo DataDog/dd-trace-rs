@@ -143,8 +143,9 @@ impl GroupingConfig {
         Ok(self)
     }
 
-    /// Disables grouping. Every event will be registered individually, whatever the profile size.
-    /// Use when the application's event rate is known to be tame and full fidelity is wanted.
+    /// Disables budget-driven grouping. Polls, parks, and scheduling delays are registered
+    /// individually regardless of profile size. Wake coalescing is orthogonal to the budget and
+    /// remains active.
     pub fn disabled() -> Self {
         Self {
             budget_bytes: None,
