@@ -572,7 +572,8 @@ impl WakeCoalescer {
         self.entries.clear();
     }
 
-    /// Absorbs one wake into the worker's cache entry. If the new entry is from the same waking task within the 
+    /// Absorbs one wake into the worker's cache entry. If the new entry is from the same waking
+    /// task within the
     // coalescing window, it is coalesced.
     // Otherwise, the previous entry is returned to be flushed and replaced by the new one.
     #[must_use]
@@ -631,11 +632,9 @@ pub(super) struct GroupingState {
     /// Remaining estimated uncompressed bytes for the current budget period. Negative values are
     /// how [`grouping_engaged`](Self::grouping_engaged) stays stable without a mode flag.
     remaining_bytes: i64,
-    /// The trace timestamp (monotonic ns) at which the budget reloads. The schedule is one reload
-    /// per budget period of trace time, anchored at the first grouped push. It runs across upload
-    /// windows (the budget reloads on its own cadence, and the window reset resets the budget
-    /// regardless).
-    next_budget_rollover_ns: u64,
+    /// The trace timestamp (monotonic ns) at which the budget reloads. Anchored the first time the
+    /// budget is exhausted in a window, and cleared on [`reset_window`](Self::reset_window).
+    next_budget_rollover_ns: Option<u64>,
     /// Open buckets, keyed by (worker, state).
     buckets: HashMap<(WorkerId, GroupState), Bucket>,
     /// Wake coalescing state (see [`WakeCoalescer`]).
@@ -647,7 +646,7 @@ impl GroupingState {
     /// (see [`GroupingConfig`]).
     pub(super) fn new(config: GroupingConfig) -> Self {
         Self {
-            next_budget_rollover_ns: 0,
+            next_budget_rollover_ns: None,
             remaining_bytes: i64::from(config.budget_bytes),
             config,
             buckets: HashMap::new(),
@@ -655,9 +654,22 @@ impl GroupingState {
         }
     }
 
-    /// Whether the window's budget is consumed and grouping is engaged. Stays engaged for the rest
-    /// of the budget period (or the end of the current upload window, if that comes first).
+    /// Whether grouping is currently engaged (without advancing the reload clock).
+    #[cfg(test)]
     pub(super) fn grouping_engaged(&self) -> bool {
+        self.remaining_bytes <= 0
+    }
+
+    /// Returns whether an event at `now_ns` should be grouped.
+    ///
+    /// Fast path: while budget remains, returns `false` without touching the reload schedule.
+    /// Once exhausted, checks whether the current budget period has elapsed: if so, reloads the
+    /// budget and returns `false` (avoiding entering grouping); otherwise returns `true`.
+    pub(super) fn should_group(&mut self, now_ns: u64) -> bool {
+        if self.remaining_bytes > 0 {
+            return false;
+        }
+        self.roll_budget_if_due(now_ns);
         self.remaining_bytes <= 0
     }
 
@@ -672,14 +684,15 @@ impl GroupingState {
     }
 
     /// Charges one emitted sample's estimated size to the budget. A sample's cost fits `u32`
-    /// (a few hundred bytes at most), so the conversion is infallible.
+    /// (a few hundred to a few thousand bytes), so the conversion is infallible.
     pub(super) fn charge_sample(&mut self, cost: u32) {
         self.remaining_bytes -= i64::from(cost);
     }
 
-    /// Resets the budget and clears the bucket bookkeeping.
+    /// Resets the budget, reload schedule, and bucket/wake bookkeeping for a new upload window.
     pub(super) fn reset_window(&mut self) {
         self.remaining_bytes = i64::from(self.config.budget_bytes);
+        self.next_budget_rollover_ns = None;
         self.buckets.clear();
         self.wake_coalescer.clear();
     }
@@ -774,8 +787,6 @@ impl GroupingState {
     ) -> Option<GroupedSample> {
         use hashbrown::hash_map::Entry;
 
-        self.roll_budget_if_due(end_ns);
-
         let bucket_period_ns = self.config.bucket_period_ns.get();
         let key = (worker, state);
         let period_start = period_start(end_ns, bucket_period_ns);
@@ -851,18 +862,19 @@ impl GroupingState {
     /// undoing that engagement would keep grouping from ever engaging for more than one event
     /// per period.
     fn roll_budget_if_due(&mut self, now_ns: u64) {
-        if self.next_budget_rollover_ns == 0 {
+        let Some(rollover_ns) = self.next_budget_rollover_ns else {
             self.next_budget_rollover_ns =
-                now_ns.saturating_add(self.config.budget_period_ns.get());
+                Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
             return;
-        }
+        };
 
-        if now_ns < self.next_budget_rollover_ns {
+        if now_ns < rollover_ns {
             return;
         }
 
         self.remaining_bytes = i64::from(self.config.budget_bytes);
-        self.next_budget_rollover_ns = now_ns.saturating_add(self.config.budget_period_ns.get());
+        self.next_budget_rollover_ns =
+            Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
     }
 }
 
@@ -1041,14 +1053,13 @@ mod tests {
             "overshoot stays internal"
         );
 
-        // ... and it stays engaged: there is no mid-window re-arm, the budget is a total for
-        // the window's final profile.
+        // ... and it stays engaged for the remainder of the budget period.
         state.charge_sample(1);
         assert!(state.grouping_engaged());
     }
 
     #[test]
-    fn budget_re_arms_only_on_a_window_reset() {
+    fn budget_re_arms_on_a_window_reset() {
         let config = GroupingConfig {
             budget_bytes: 50,
             ..GroupingConfig::default()
@@ -1064,51 +1075,68 @@ mod tests {
     }
 
     #[test]
-    fn budget_reloads_on_a_fixed_trace_time_cadence() {
-        // A budget of two wake samples over a 1 µs budget period: the two first wakes consume
-        // it, and the next one past the period end reloads it (and restarts the bucket period).
+    fn budget_reloads_on_a_trace_time_period() {
+        // A budget of two wake samples over a 1 µs budget period: exhausting the budget engages
+        // grouping until `now + period`, after which `should_group` reloads before entering
+        // grouping.
         let cost = estimate_sample_cost(0, 0);
         let mut state = GroupingState::new(GroupingConfig {
             budget_bytes: 2 * cost,
             budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
             ..GroupingConfig::default()
         });
-        let worker = WorkerId::from(1u64);
 
-        // The first grouped push starts the reload schedule at now + period.
-        assert!(state.push_wake(worker, 100).is_none());
         state.charge_sample(cost);
-        assert!(!state.grouping_engaged(), "within budget");
+        assert!(!state.should_group(100), "within budget");
         state.charge_sample(cost);
         // One sample more than the budget: the overshoot keeps the state negative.
         state.charge_sample(cost);
-        assert!(state.grouping_engaged(), "budget consumed");
+        // First exhausted check anchors the reload schedule at 100 + 1_000 = 1_100.
+        assert!(state.should_group(100), "budget consumed, anchors deadline");
 
-        // Before the period end: still overdrawn.
-        state.push_wake(worker, 500);
-        assert!(state.grouping_engaged());
+        // Before the period end: still grouped.
+        assert!(state.should_group(500));
 
-        // Past the period end (100 + 1_000): the budget reloads and grouping disengages.
-        state.push_wake(worker, 2_000);
-        assert!(!state.grouping_engaged(), "budget reloaded");
+        // Past the period end (100 + 1_000): reloads and avoids entering grouping.
+        assert!(!state.should_group(2_000), "budget reloaded");
         assert_eq!(
             state.remaining_budget_bytes(),
             u64::from(2 * cost),
             "full budget again"
         );
 
-        // The schedule is per budget period: the next reload is one period later, not
-        // immediately.
+        // Next reload is one period later (2_000 + 1_000 = 3_000), not immediately.
         state.charge_sample(cost);
         state.charge_sample(cost);
-        assert!(state.grouping_engaged());
-        state.push_wake(worker, 2_500);
         assert!(
-            state.grouping_engaged(),
+            state.should_group(2_500),
             "not due yet (next reload at 3_000)"
         );
-        state.push_wake(worker, 3_100);
-        assert!(!state.grouping_engaged(), "second period reloaded");
+        assert!(!state.should_group(3_100), "second period reloaded");
+    }
+
+    #[test]
+    fn reset_window_clears_stale_reload_deadline() {
+        let cost = estimate_sample_cost(0, 0);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: 2 * cost,
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Window 1: exhaust budget and anchor a deadline at 1_100.
+        state.charge_sample(2 * cost);
+        assert!(state.should_group(100));
+
+        // Window 2 starts much later: reset_window clears the stale 1_100 deadline so exhausting
+        // the new window's budget anchors a fresh deadline at 20_000 + 1_000 instead of
+        // immediately reloading.
+        state.reset_window();
+        state.charge_sample(2 * cost);
+        assert!(
+            state.should_group(20_000),
+            "first exhaustion after reset_window must anchor, not reload"
+        );
     }
 
     #[test]
