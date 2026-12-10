@@ -307,6 +307,28 @@ pub(super) struct GroupedSample {
     pub(super) stack: Option<Vec<u64>>,
 }
 
+/// Metadata of the longest sub-poll retained by a [`Bucket`], used as the preferred target for
+/// stack trace attachment. Its stack trace, if any, lives in [`Bucket::longest_stacked`].
+#[derive(Debug, Clone, Copy)]
+struct LongestSubPoll {
+    task_id: TaskId,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+impl LongestSubPoll {
+    fn duration(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+}
+
+/// The longest sub-poll carrying a callchain retained by a [`Bucket`].
+#[derive(Debug)]
+struct StackedSubPoll {
+    duration_ns: u64,
+    stack: Vec<u64>,
+}
+
 /// One open grouping bucket: the sub-events of one `(worker, state)` key accumulated over one
 /// grouping interval.
 ///
@@ -325,13 +347,12 @@ struct Bucket {
     /// A dump usually arrives after its sub-poll's `PollEnd` (the capture event rides the task's
     /// next poll), and the only candidate that can still accept a chain then is a stack-less one.
     /// `longest` is therefore the bucket's dump-attachment target. Once a dump lands on it, its
-    /// chain also becomes the bucket's preferred representative (see
-    /// [`Bucket::into_representative_stack`]).
-    longest: Option<SubPoll>,
+    /// chain is stored in `longest_stacked` as the bucket's representative stack.
+    longest: Option<LongestSubPoll>,
     /// Longest sub-poll carrying a stack. Kept apart from `longest` so a stacked (but shorter)
-    /// poll can supply the bucket's representative chain when the longest one has none. Unlike
-    /// `longest` it never accepts a dump (it always carries one, by construction).
-    longest_stacked: Option<SubPoll>,
+    /// poll can supply the bucket's representative chain when the longest one has none. Because
+    /// `longest` only ever grows, whenever `longest` has a stack it is also `longest_stacked`.
+    longest_stacked: Option<StackedSubPoll>,
 }
 
 impl Bucket {
@@ -358,20 +379,26 @@ impl Bucket {
     /// The duration/count accounting is on `absorb`. This only maintains the representative
     /// candidates.
     fn retain_if_longest(&mut self, sub: SubPoll) {
-        if self
-            .longest
-            .as_ref()
-            .is_none_or(|l| sub.duration() > l.duration())
-        {
-            self.longest = Some(sub.clone());
+        let duration = sub.duration();
+
+        if self.longest.is_none_or(|l| duration > l.duration()) {
+            self.longest = Some(LongestSubPoll {
+                task_id: sub.task_id,
+                start_ns: sub.start_ns,
+                end_ns: sub.end_ns,
+            });
         }
-        if sub.stack.is_some()
+
+        if let Some(stack) = sub.stack
             && self
                 .longest_stacked
                 .as_ref()
-                .is_none_or(|l| sub.duration() > l.duration())
+                .is_none_or(|l| duration > l.duration_ns)
         {
-            self.longest_stacked = Some(sub);
+            self.longest_stacked = Some(StackedSubPoll {
+                duration_ns: duration,
+                stack,
+            });
         }
     }
 
@@ -383,30 +410,33 @@ impl Bucket {
     /// construction, so a dump can never attach there, and the duplicate case is not worth
     /// reporting. When nothing attaches here, the caller may try its next rule.
     fn attach_dump(&mut self, timestamp_ns: u64, task_id: TaskId, callchain: &[u64]) -> bool {
-        let Some(sub) = self.longest.as_mut() else {
+        let Some(sub) = self.longest else {
             return false;
         };
-        if sub.task_id != task_id || sub.start_ns > timestamp_ns || timestamp_ns > sub.end_ns {
+        if sub.task_id != task_id
+            || sub.start_ns > timestamp_ns
+            || timestamp_ns > sub.end_ns
+            || self
+                .longest_stacked
+                .as_ref()
+                .is_some_and(|s| s.duration_ns >= sub.duration())
+        {
             return false;
         }
-        if sub.stack.is_some() {
-            return false;
-        }
-        sub.stack = Some(callchain.to_vec());
         // The longest candidate just became stacked: it is now the longest stacked one too (it
         // already compares as such).
-        self.longest_stacked = self.longest.clone();
+        self.longest_stacked = Some(StackedSubPoll {
+            duration_ns: sub.duration(),
+            stack: callchain.to_vec(),
+        });
         true
     }
 
     /// The representative chain to emit with the bucket's sample, taken out of the bucket: the
-    /// longest sub-poll's chain when it has one, else the longest chain carried by any retained
-    /// sub-poll, else none.
-    fn into_representative_stack(mut self) -> Option<Vec<u64>> {
-        match self.longest.as_mut() {
-            Some(l) if l.stack.is_some() => l.stack.take(),
-            _ => self.longest_stacked.as_mut().and_then(|s| s.stack.take()),
-        }
+    /// longest stacked sub-poll's chain (which is also `longest`'s chain whenever `longest` is
+    /// stacked), else none.
+    fn into_representative_stack(self) -> Option<Vec<u64>> {
+        self.longest_stacked.map(|s| s.stack)
     }
 
     /// Converts the closed bucket into the sample the profiler emits, taking ownership of the
