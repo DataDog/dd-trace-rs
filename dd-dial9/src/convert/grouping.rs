@@ -31,8 +31,8 @@ use anyhow::Context as _;
 
 use super::decode::{TaskId, WorkerId};
 
-/// Estimated size contribution of the fixed parts of a sample. A sample's cost is a few
-/// hundred bytes at most (a stack has tens of frames), well within `u32`.
+/// Estimated size contribution of the fixed parts of a sample. A sample's cost is typically a few
+/// hundred to a few thousand bytes, well within `u32`.
 const SAMPLE_BASE_COST: u32 = 64;
 
 /// Estimated size contribution of one stack location.
@@ -55,7 +55,15 @@ fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
 
 /// Estimates the contribution of a sample to the uncompressed size of a profile.
 pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
-    SAMPLE_BASE_COST + locations as u32 * LOCATION_COST + labels as u32 * LABEL_COST
+    let loc_cost = u32::try_from(locations)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LOCATION_COST);
+    let label_cost = u32::try_from(labels)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LABEL_COST);
+    SAMPLE_BASE_COST
+        .saturating_add(loc_cost)
+        .saturating_add(label_cost)
 }
 
 /// The grouping configuration. See [the module doc][self] for the budget and bucket semantics.
@@ -195,7 +203,8 @@ impl Default for GroupingConfig {
             // Budget calibrated against libdatadog's 16 MiB compressed-profile cap: the worst
             // measured compressed/estimated-charge ratio across the scenario baselines is ~11x
             // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
-            // ~11.6 MiB with a conservative 8x assumption (see the sizing test below).
+            // ~11.6 MiB at the measured 11x worst case (and 16 MiB at a conservative 8x
+            // assumption; see the sizing test below).
             //
             // A small budget period means that bursts of concurrent tasks easily trigger grouping
             // mode, but grouping mode is also quicker to return to normal. A larger budget period
