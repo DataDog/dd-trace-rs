@@ -27,10 +27,12 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 use super::decode::{TaskId, WorkerId};
 
-/// Estimated size contribution of the fixed parts of a sample. A sample's cost is a few
-/// hundred bytes at most (a stack has tens of frames), well within `u32`.
+/// Estimated size contribution of the fixed parts of a sample. A sample's cost is typically a few
+/// hundred to a few thousand bytes, well within `u32`.
 const SAMPLE_BASE_COST: u32 = 64;
 
 /// Estimated size contribution of one stack location.
@@ -39,16 +41,29 @@ const LOCATION_COST: u32 = 48;
 /// Estimated size contribution of one label.
 const LABEL_COST: u32 = 32;
 
+const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
+const DEFAULT_BUDGET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(5_000_000_000).unwrap();
+const DEFAULT_BUCKET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+const DEFAULT_GROUPING_THRESHOLD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+const DEFAULT_WAKE_COALESCING_WINDOW_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+
 /// Estimates the contribution of a sample to the uncompressed size of a profile.
 pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
-    SAMPLE_BASE_COST + locations as u32 * LOCATION_COST + labels as u32 * LABEL_COST
+    let loc_cost = u32::try_from(locations)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LOCATION_COST);
+    let label_cost = u32::try_from(labels)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LABEL_COST);
+    SAMPLE_BASE_COST
+        .saturating_add(loc_cost)
+        .saturating_add(label_cost)
 }
 
-/// Converts a duration to nonzero nanoseconds, saturating at the maximum representable value.
-/// Only ever called on durations already checked (or defaulted) to be greater than zero.
-fn duration_to_nonzero_nanos(duration: Duration) -> NonZeroU64 {
+/// Converts a positive duration to nonzero nanoseconds, saturating at `u64::MAX`, or returns
+/// `None` for [`Duration::ZERO`].
+fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
     NonZeroU64::new(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(NonZeroU64::MAX)
 }
 
 /// The grouping configuration. See [the module doc][self] for the budget and bucket semantics.
@@ -58,13 +73,15 @@ fn duration_to_nonzero_nanos(duration: Duration) -> NonZeroU64 {
 ///
 /// A `GroupingConfig` is guaranteed to be valid by construction: every period and threshold is
 /// a [`NonZeroU64`], so the bucketing cannot degenerate (a zero period would align every
-/// timestamp onto one bucket, a zero threshold would group every event).
+/// timestamp onto one bucket, and a zero threshold would silently disable grouping for
+/// nonzero-duration events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupingConfig {
-    /// The budget (proportional to estimated size in bytes), or `None` when grouping is disabled.
-    /// Once this much estimated size has been emitted into the current budget period, grouping
-    /// kicks in. This is per budget period, scaled down by
-    /// [`scale_to_upload_window`](Self::scale_to_upload_window).
+    /// The budget (as an estimated size in bytes), or `None` when grouping is disabled.
+    ///
+    /// Represents the unscaled per-upload-window budget. Callers scale it down to a smaller budget
+    /// period with [`scale_to_upload_window`](Self::scale_to_upload_window). Once that scaled
+    /// amount has been emitted into the current budget period, grouping kicks in.
     pub(crate) budget_bytes: Option<NonZeroU32>,
     /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
     /// divisor of the upload window, but a custom value is fine too: everything resets at the
@@ -90,17 +107,11 @@ impl GroupingConfig {
     ///
     /// Errors when `period` or `threshold` is zero.
     pub fn new(period: Duration, threshold: Duration) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            period > Duration::ZERO,
-            "grouping bucket period must be greater than zero"
-        );
-        anyhow::ensure!(
-            threshold > Duration::ZERO,
-            "grouping duration threshold must be greater than zero"
-        );
         Ok(Self {
-            bucket_period_ns: duration_to_nonzero_nanos(period),
-            grouping_duration_threshold_ns: duration_to_nonzero_nanos(threshold),
+            bucket_period_ns: duration_to_nonzero_nanos(period)
+                .context("grouping bucket period must be greater than zero")?,
+            grouping_duration_threshold_ns: duration_to_nonzero_nanos(threshold)
+                .context("grouping duration threshold must be greater than zero")?,
             ..Default::default()
         })
     }
@@ -110,11 +121,8 @@ impl GroupingConfig {
     /// Errors when `period` is zero. Ideally a divisor of the upload window flush period, but a
     /// custom value is fine: everything resets at the end of an upload window anyway.
     pub fn with_budget_period(mut self, period: Duration) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            period > Duration::ZERO,
-            "grouping budget period must be greater than zero"
-        );
-        self.budget_period_ns = duration_to_nonzero_nanos(period);
+        self.budget_period_ns = duration_to_nonzero_nanos(period)
+            .context("grouping budget period must be greater than zero")?;
         Ok(self)
     }
 
@@ -123,11 +131,8 @@ impl GroupingConfig {
     ///
     /// Errors when `window` is zero.
     pub fn with_wake_coalescing_window(mut self, window: Duration) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            window > Duration::ZERO,
-            "wake coalescing window must be greater than zero"
-        );
-        self.wake_coalescing_window_ns = duration_to_nonzero_nanos(window);
+        self.wake_coalescing_window_ns = duration_to_nonzero_nanos(window)
+            .context("wake coalescing window must be greater than zero")?;
         Ok(self)
     }
 
@@ -198,7 +203,8 @@ impl Default for GroupingConfig {
             // Budget calibrated against libdatadog's 16 MiB compressed-profile cap: the worst
             // measured compressed/estimated-charge ratio across the scenario baselines is ~11x
             // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
-            // ~11.6 MiB with a conservative 8x assumption (see the sizing test below).
+            // ~11.6 MiB at the measured 11x worst case (and 16 MiB at a conservative 8x
+            // assumption; see the sizing test below).
             //
             // A small budget period means that bursts of concurrent tasks easily trigger grouping
             // mode, but grouping mode is also quicker to return to normal. A larger budget period
@@ -206,11 +212,11 @@ impl Default for GroupingConfig {
             // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
             // calibrated to avoid grouping for occasionally active services, while still
             // throttling big spikes.
-            budget_bytes: NonZeroU32::new(128 * 1024 * 1024),
-            budget_period_ns: NonZeroU64::new(5_000_000_000).unwrap_or(NonZeroU64::MIN),
-            bucket_period_ns: NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
-            grouping_duration_threshold_ns: NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
-            wake_coalescing_window_ns: NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
+            budget_bytes: Some(DEFAULT_BUDGET_BYTES),
+            budget_period_ns: DEFAULT_BUDGET_PERIOD_NS,
+            bucket_period_ns: DEFAULT_BUCKET_PERIOD_NS,
+            grouping_duration_threshold_ns: DEFAULT_GROUPING_THRESHOLD_NS,
+            wake_coalescing_window_ns: DEFAULT_WAKE_COALESCING_WINDOW_NS,
         }
     }
 }
