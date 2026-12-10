@@ -7,13 +7,18 @@
 #   1. bumps the (workspace-shared) crate version,
 #   2. updates version references (README, lib.rs, bug report template) via
 #      cargo-release `pre-release-replacements`,
-#   3. prepends a changelog section listing the commits since the last release that touch
+#   3. prepends a changelog section listing the commits since the last stable release that touch
 #      datadog-opentelemetry or datadog-telemetry-api (via git-cliff),
 #   4. verifies the result (rustdocs build, reference consistency, publish dry-run).
 #
 # It intentionally does NOT commit, tag, publish, or push. The caller (the
 # release-proposal workflow) opens the PR; tagging and publishing remain manual
 # (git tag -> .github/workflows/publish.yaml -> scripts/publish-crate.sh).
+#
+# A pre-release (e.g. 0.7.0-rc.1) is opt-in for users: cargo never selects it for a plain
+# requirement. So for a pre-release, steps 2 and 3 are skipped: the README, crate docs and bug
+# report template keep pointing at the latest stable release, and the changelog is left to the
+# next stable release, which lists every change since the previous stable one.
 
 set -euo pipefail
 
@@ -205,8 +210,10 @@ esac
 echo -e "${BLUE}--- Bumping version ($LEVEL_OR_VERSION) ---${NC}"
 cargo release version "$LEVEL_OR_VERSION" --package "$PACKAGE" --execute --no-confirm
 
-# 2. Apply pre-release replacements (docs + changelog).
-echo -e "${BLUE}--- Updating version references and changelog ---${NC}"
+# 2. Apply pre-release replacements (version references in docs). cargo-release skips them when
+# bumping to a pre-release, since none of them sets `prerelease = true` (see
+# datadog-opentelemetry/Cargo.toml).
+echo -e "${BLUE}--- Updating version references ---${NC}"
 cargo release replace --package "$PACKAGE" --execute --no-confirm
 
 NEW_VERSION="$(crate_version)"
@@ -216,6 +223,11 @@ if [ "$NEW_VERSION" = "$PREV_VERSION" ]; then
     echo -e "${RED}❌ ERROR: version did not change${NC}" >&2
     exit 1
 fi
+
+case "$NEW_VERSION" in
+    *-*) IS_PRERELEASE=true ;;
+    *)   IS_PRERELEASE=false ;;
+esac
 
 # The instrumentation crates are a separate workspace, so cargo-release does not touch them.
 # Bump their datadog-opentelemetry dependency pin (kept as major.minor to match the existing
@@ -231,45 +243,50 @@ echo -e "${BLUE}--- Bumping datadog-opentelemetry pin in $lambda_manifest to $ve
 "$SED" -i -E "s|(datadog-opentelemetry = \{ version = \")[^\"]+|\1${version_req}|g" "$lambda_manifest"
 cargo update --manifest-path instrumentation/Cargo.toml --package datadog-opentelemetry
 
-# 3. Prepend a changelog section listing the commits since the last release.
-echo -e "${BLUE}--- Populating changelog for $NEW_VERSION ---${NC}"
-CHANGELOG="$PACKAGE/CHANGELOG.md"
-# The previous tag: the most recent release tag reachable from HEAD (not merely the
-# highest version, which may live on another branch).
-previous_tag="$(git describe --tags --abbrev=0 --match "$PACKAGE-v*" 2>/dev/null || true)"
-
-# Only commits touching the released crates belong in their changelog; the repository also hosts
-# unrelated crates (e.g. dd-dial9, instrumentation/*) whose commits must not be listed here.
-cliff_paths=(--include-path "$PACKAGE/**" --include-path "$API_PACKAGE/**")
-
-# git-cliff renders the entries: a plain list with PR links, omitting chore/ci/docs/test (see
-# cliff.toml). Pass an explicit range when there is a previous tag; otherwise omit the range so
-# git-cliff walks all history. (An empty-string range argument makes git-cliff error, so the two
-# cases are branched rather than relying on array expansion.) The range must come before
-# --include-path, which takes multiple values and would otherwise swallow it as a path pattern.
-# Strip leading blank lines it emits.
-if [ -n "$previous_tag" ]; then
-    echo "Listing commits since $previous_tag" >&2
-    commits="$(git cliff --config cliff.toml "$previous_tag..HEAD" "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
+# 3. Prepend a changelog section listing the commits since the last stable release.
+if [ "$IS_PRERELEASE" = true ]; then
+    echo -e "${BLUE}--- Skipping changelog for pre-release $NEW_VERSION ---${NC}"
 else
-    echo "No previous $PACKAGE release tag found; listing all history" >&2
-    commits="$(git cliff --config cliff.toml "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
-fi
-if [ -z "$commits" ]; then
-    commits="- _No changes._"
-fi
+    echo -e "${BLUE}--- Populating changelog for $NEW_VERSION ---${NC}"
+    CHANGELOG="$PACKAGE/CHANGELOG.md"
+    # The previous tag: the most recent stable release tag reachable from HEAD (not merely the
+    # highest version, which may live on another branch). Pre-release tags are excluded, so the
+    # stable release after a pre-release lists everything since the previous stable release.
+    previous_tag="$(git describe --tags --abbrev=0 --match "$PACKAGE-v*" --exclude "$PACKAGE-v*-*" 2>/dev/null || true)"
 
-# Insert a new "## <version> (<date>)" section right after the "# Changelog" title line.
-release_date="$(date +'%b %d, %Y')"
-tmp="$(mktemp)"
-{
-    printf '# Changelog\n\n'
-    printf '## %s (%s)\n\n' "$NEW_VERSION" "$release_date"
-    printf '%s\n\n' "$commits"
-    # everything after the original "# Changelog" title line (drop its following blank line)
-    tail -n +2 "$CHANGELOG" | "$SED" '1{/^$/d}'
-} > "$tmp"
-mv "$tmp" "$CHANGELOG"
+    # Only commits touching the released crates belong in their changelog; the repository also hosts
+    # unrelated crates (e.g. dd-dial9, instrumentation/*) whose commits must not be listed here.
+    cliff_paths=(--include-path "$PACKAGE/**" --include-path "$API_PACKAGE/**")
+
+    # git-cliff renders the entries: a plain list with PR links, omitting chore/ci/docs/test (see
+    # cliff.toml). Pass an explicit range when there is a previous tag; otherwise omit the range so
+    # git-cliff walks all history. (An empty-string range argument makes git-cliff error, so the two
+    # cases are branched rather than relying on array expansion.) The range must come before
+    # --include-path, which takes multiple values and would otherwise swallow it as a path pattern.
+    # Strip leading blank lines it emits.
+    if [ -n "$previous_tag" ]; then
+        echo "Listing commits since $previous_tag" >&2
+        commits="$(git cliff --config cliff.toml "$previous_tag..HEAD" "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
+    else
+        echo "No previous $PACKAGE release tag found; listing all history" >&2
+        commits="$(git cliff --config cliff.toml "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
+    fi
+    if [ -z "$commits" ]; then
+        commits="- _No changes._"
+    fi
+
+    # Insert a new "## <version> (<date>)" section right after the "# Changelog" title line.
+    release_date="$(date +'%b %d, %Y')"
+    tmp="$(mktemp)"
+    {
+        printf '# Changelog\n\n'
+        printf '## %s (%s)\n\n' "$NEW_VERSION" "$release_date"
+        printf '%s\n\n' "$commits"
+        # everything after the original "# Changelog" title line (drop its following blank line)
+        tail -n +2 "$CHANGELOG" | "$SED" '1{/^$/d}'
+    } > "$tmp"
+    mv "$tmp" "$CHANGELOG"
+fi
 
 # 3a. Verify rustdocs still build (mirrors docs/releasing.md).
 echo -e "${BLUE}--- Building rustdocs (+$DOC_TOOLCHAIN) ---${NC}"
@@ -287,12 +304,15 @@ check() {
         echo -e "${GREEN}  ✓ $description${NC}"
     fi
 }
-check "README install snippet"  "README.md"                          "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
-check "README docs.rs link"     "README.md"                          "docs.rs/datadog-opentelemetry/$NEW_VERSION/"
-check "lib.rs install snippet"  "$PACKAGE/src/lib.rs"                "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
-check "bug report template"     ".github/ISSUE_TEMPLATE/bug_report.yml" "placeholder: \"$NEW_VERSION\""
+# A pre-release leaves the documented version and the changelog untouched (see steps 2 and 3).
+if [ "$IS_PRERELEASE" != true ]; then
+    check "README install snippet"  "README.md"                          "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
+    check "README docs.rs link"     "README.md"                          "docs.rs/datadog-opentelemetry/$NEW_VERSION/"
+    check "lib.rs install snippet"  "$PACKAGE/src/lib.rs"                "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
+    check "bug report template"     ".github/ISSUE_TEMPLATE/bug_report.yml" "placeholder: \"$NEW_VERSION\""
+    check "changelog section"       "$PACKAGE/CHANGELOG.md"              "## $NEW_VERSION"
+fi
 check "aws-lambda dep pin"      "$lambda_manifest"                   "datadog-opentelemetry = { version = \"$version_req\""
-check "changelog section"       "$PACKAGE/CHANGELOG.md"              "## $NEW_VERSION"
 check "$API_PACKAGE version"    "$API_PACKAGE/Cargo.toml"            "version.workspace = true"
 check "$API_PACKAGE requirement" "Cargo.toml"                       "$API_PACKAGE = { path = \"$API_PACKAGE\", version = \"$NEW_VERSION\" }"
 if [ "$fail" -ne 0 ]; then
