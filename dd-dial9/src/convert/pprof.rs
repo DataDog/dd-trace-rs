@@ -174,12 +174,21 @@ pub(super) fn wake_leaf_frame(waker_task_id: TaskId) -> &'static str {
 pub(super) fn wake_labels(
     woken_task_id: TaskId,
     waker_task_id: TaskId,
-    waking_worker: u8,
+    waking_worker: WorkerId,
 ) -> [api::Label<'static>; 3] {
     [
-        num_label(LABEL_TASK_ID, u64::from(woken_task_id) as i64),
-        num_label(LABEL_WAKER_TASK_ID, u64::from(waker_task_id) as i64),
-        num_label(LABEL_WAKING_WORKER, waking_worker as i64),
+        num_label(
+            LABEL_TASK_ID,
+            i64::try_from(woken_task_id).unwrap_or(i64::MAX),
+        ),
+        num_label(
+            LABEL_WAKER_TASK_ID,
+            i64::try_from(waker_task_id).unwrap_or(i64::MAX),
+        ),
+        num_label(
+            LABEL_WAKING_WORKER,
+            i64::try_from(waking_worker).unwrap_or(i64::MAX),
+        ),
     ]
 }
 
@@ -217,7 +226,7 @@ mod tests {
 
     #[test]
     fn wake_labels_key_the_woken_task_and_claim_no_thread() {
-        let labels = wake_labels(TaskId::from(9), TaskId::from(42), 3);
+        let labels = wake_labels(TaskId::from(9), TaskId::from(42), WorkerId::from(3));
         let find = |key: &str| {
             labels
                 .iter()
@@ -231,21 +240,35 @@ mod tests {
         // The issuing worker is the backend's input for the lane decision, not a lane claim here.
         assert_eq!(find("waking worker id").num, 3);
         // The 255 sentinel passes through raw (wake issued off any worker thread).
+        let unknown_worker_labels =
+            wake_labels(TaskId::from(9), TaskId::from(42), WorkerId::from(255));
         assert_eq!(
-            wake_labels(TaskId::from(9), TaskId::from(42), 255)[2].num,
+            unknown_worker_labels
+                .iter()
+                .find(|l| l.key == "waking worker id")
+                .unwrap()
+                .num,
             255
         );
         // No `thread name` on any wake, whatever the issuer: lane attribution is the backend's
         // decision alone (and this is what removes the old synthetic `task events` lane).
         assert!(labels.iter().all(|l| l.key != LABEL_THREAD_NAME));
         assert!(
-            wake_labels(TaskId::from(9), TaskId::from(42), 255)
+            unknown_worker_labels
                 .iter()
                 .all(|l| l.key != LABEL_THREAD_NAME)
         );
         // No `state` label → the backend emits the `wake` point event type, which the UI renders
         // as a point-in-time diamond.
         assert!(labels.iter().all(|l| l.key != LABEL_STATE));
+
+        // Ids above i64::MAX saturate to i64::MAX rather than wrapping negative.
+        let clamped = wake_labels(
+            TaskId::from(u64::MAX),
+            TaskId::from(u64::MAX),
+            WorkerId::from(u64::MAX),
+        );
+        assert!(clamped.iter().all(|l| l.num == i64::MAX));
     }
 
     #[test]

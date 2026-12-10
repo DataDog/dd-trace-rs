@@ -19,6 +19,7 @@
 //! don't use for performance reasons).
 use std::borrow::Cow;
 use std::fmt;
+use std::num::TryFromIntError;
 
 use anyhow::anyhow;
 
@@ -37,6 +38,14 @@ impl From<WorkerId> for u64 {
     }
 }
 
+impl TryFrom<WorkerId> for i64 {
+    type Error = TryFromIntError;
+
+    fn try_from(w: WorkerId) -> Result<Self, Self::Error> {
+        i64::try_from(w.0)
+    }
+}
+
 // This does not handle sentinels (255, 254) in any special way.
 impl From<u64> for WorkerId {
     fn from(v: u64) -> Self {
@@ -51,6 +60,14 @@ pub(crate) struct TaskId(pub(crate) u64);
 impl From<TaskId> for u64 {
     fn from(t: TaskId) -> Self {
         t.0
+    }
+}
+
+impl TryFrom<TaskId> for i64 {
+    type Error = TryFromIntError;
+
+    fn try_from(t: TaskId) -> Result<Self, Self::Error> {
+        i64::try_from(t.0)
     }
 }
 
