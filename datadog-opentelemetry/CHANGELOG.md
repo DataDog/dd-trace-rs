@@ -2,14 +2,8 @@
 
 ## 0.7.0-rc.1 (Dec 09, 2026)
 
-- Add dial9 segment decoder in https://github.com/DataDog/dd-trace-rs/pull/381
-- Add DebugArchive pipeline stage in https://github.com/DataDog/dd-trace-rs/pull/377
-- Add Rust stack frame curation in https://github.com/DataDog/dd-trace-rs/pull/380
-- Add Endpoint and UploaderConfig export types in https://github.com/DataDog/dd-trace-rs/pull/378
-- Add byte-bounded channel in https://github.com/DataDog/dd-trace-rs/pull/376
 - Accept any traceparent trace-flags value in https://github.com/DataDog/dd-trace-rs/pull/375
 - Only collect dependencies for release builds by default in https://github.com/DataDog/dd-trace-rs/pull/365
-- Tag the SQS queue URL and SNS topic ARN of the request in https://github.com/DataDog/dd-trace-rs/pull/367
 - Report application dependencies collected at build time (SCA) in https://github.com/DataDog/dd-trace-rs/pull/347
 - Use non allocating path in dyn lib constructor in https://github.com/DataDog/dd-trace-rs/pull/357
 - Resolve span properties as the exporter does in https://github.com/DataDog/dd-trace-rs/pull/354
