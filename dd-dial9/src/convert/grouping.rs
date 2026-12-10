@@ -498,6 +498,14 @@ impl CoalescedWake {
             | CoalescedWake::Aggregated { timestamp_ns, .. } => *timestamp_ns,
         }
     }
+
+    fn worker(&self) -> WorkerId {
+        match self {
+            CoalescedWake::Single { worker, .. } | CoalescedWake::Aggregated { worker, .. } => {
+                *worker
+            }
+        }
+    }
 }
 
 /// One entry of the coalesced wake cache, per worker: the last wake seen on that worker, or the
@@ -574,9 +582,8 @@ impl WakeCoalescer {
     }
 
     /// Absorbs one wake into the worker's cache entry. If the new entry is from the same waking
-    /// task within the
-    // coalescing window, it is coalesced.
-    // Otherwise, the previous entry is returned to be flushed and replaced by the new one.
+    /// task within the coalescing window, it is coalesced. Otherwise, the previous entry is
+    /// returned to be flushed and replaced by the new one.
     #[must_use]
     fn push(
         &mut self,
@@ -612,7 +619,8 @@ impl WakeCoalescer {
         }
     }
 
-    /// Flushes every open entry, in a deterministic timestamp order, for the upload window.
+    /// Flushes every open entry, in a deterministic `(timestamp, worker)` order, for the upload
+    /// window.
     #[must_use]
     fn drain(&mut self) -> Vec<CoalescedWake> {
         let mut drained: Vec<_> = self
@@ -621,7 +629,7 @@ impl WakeCoalescer {
             .map(|(worker, entry)| entry.into_coalesced_wake(worker))
             .collect();
 
-        drained.sort_unstable_by_key(CoalescedWake::timestamp);
+        drained.sort_unstable_by_key(|w| (w.timestamp(), w.worker()));
         drained
     }
 }
@@ -724,14 +732,16 @@ impl GroupingState {
             .push(worker, timestamp_ns, waker_task_id, woken_task_id)
     }
 
-    /// Flushes every open coalescing wake entry, in a deterministic timestamp order, for the upload
-    /// window.
+    /// Flushes every open coalescing wake entry, in a deterministic `(timestamp, worker)` order,
+    /// for the upload window.
+    #[must_use]
     pub(super) fn drain_coalesced_wakes(&mut self) -> Vec<CoalescedWake> {
         self.wake_coalescer.drain()
     }
 
     /// Absorbs one task wake into the bucket. The closed bucket, if any, is returned for the
     /// profiler to emit.
+    #[must_use]
     pub(super) fn push_wake(
         &mut self,
         issuing_worker: WorkerId,
@@ -742,6 +752,7 @@ impl GroupingState {
 
     /// Absorbs one finished short poll into the bucket. The closed bucket, if any, is returned for
     /// the profiler to emit.
+    #[must_use]
     pub(super) fn push_poll(&mut self, worker: WorkerId, sub: SubPoll) -> Option<GroupedSample> {
         let emission = self.push(worker, GroupState::Polling, sub.end_ns, sub.duration());
 
@@ -753,6 +764,7 @@ impl GroupingState {
     }
 
     /// Absorbs one park event. The closed bucket, if any, is returned for the profiler to emit.
+    #[must_use]
     pub(super) fn push_parked(
         &mut self,
         worker: WorkerId,
@@ -764,6 +776,7 @@ impl GroupingState {
 
     /// Absorbs one scheduling delay event. The closed bucket, if any, is returned for the profiler
     /// to emit.
+    #[must_use]
     pub(super) fn push_sched_delay(
         &mut self,
         worker: WorkerId,
@@ -802,12 +815,11 @@ impl GroupingState {
                 return None;
             }
             Entry::Occupied(mut occupied) => {
-                // The new bucket opens under the current configured period. The entry is
-                // reused in place, keeping its slot.
+                // Later period: close the previous bucket and reuse its slot for the new period.
                 closed = occupied
                     .insert(Bucket::new(
                         period_start,
-                        period_start + bucket_period_ns,
+                        period_start.saturating_add(bucket_period_ns),
                         duration_ns,
                     ))
                     .into();
@@ -815,7 +827,7 @@ impl GroupingState {
             Entry::Vacant(vacant) => {
                 vacant.insert(Bucket::new(
                     period_start,
-                    period_start + bucket_period_ns,
+                    period_start.saturating_add(bucket_period_ns),
                     duration_ns,
                 ));
             }
@@ -844,6 +856,7 @@ impl GroupingState {
     }
 
     /// Closes every open bucket, in a deterministic (timestamp, key) order, for the upload window.
+    #[must_use]
     pub(super) fn drain_buckets(&mut self) -> Vec<GroupedSample> {
         let mut drained: Vec<_> = self
             .buckets
@@ -1266,7 +1279,7 @@ mod tests {
                 end_ns: 150,
                 stack: None,
             };
-            state.push_poll(worker, sub);
+            assert!(state.push_poll(worker, sub).is_none());
             state
         };
 
