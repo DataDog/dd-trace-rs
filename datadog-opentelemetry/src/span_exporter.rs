@@ -488,10 +488,9 @@ impl Export<BufferedSpan> for SpanDataExport {
             // here, because libdatadog's `drop_chunks` would otherwise keep the ones that
             // contain an error or a single-span-sampled span (correct for the Datadog agent,
             // but it would export spans the sampler rejected).
-            // Agent sampling rates are never refreshed in OTLP mode (the OTLP send path returns
-            // `AgentResponse::Unchanged`), so the sampler keeps its default agent rate (no
-            // explicit OTLP default rule); only sampling rules, rate limit and
-            // `DD_TRACE_SAMPLE_RATE` control volume.
+            // The default sampling mechanism in OTLP mode is explicit (`Default`, rate 1.0,
+            // see `make_tracer`): agent sampling rates are never refreshed here, since the OTLP
+            // send path returns `AgentResponse::Unchanged`.
             if self.otlp_traces {
                 dd_trace_chunks.retain(|chunk| ddtrace_transform::chunk_is_sampled(chunk));
             }
