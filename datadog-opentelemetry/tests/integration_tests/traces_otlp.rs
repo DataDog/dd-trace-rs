@@ -337,3 +337,49 @@ async fn test_native_export_unchanged_without_otlp() {
         "no OTLP request expected without `otlp` exporter, but received: {got:?}"
     );
 }
+
+/// Exports one span over OTLP http/json, with the OTel semantics mode on or off, and returns the
+/// request body.
+async fn export_json_with_semantics(otel_semantics: bool) -> String {
+    let mut collector = MockCollector::start().await;
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-semantics-svc".to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_otlp_traces_protocol("http/json".to_string())
+        .set_trace_otel_semantics_enabled(otel_semantics);
+
+    std::thread::spawn(move || emit_one_sampled_span(cfg));
+
+    collector
+        .next_trace_request()
+        .await
+        .expect("did not receive an OTLP /v1/traces request")
+        .body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_otlp_default_mode_has_datadog_attributes() {
+    let body = export_json_with_semantics(false).await;
+    for key in ["resource.name", "span.type", "operation.name"] {
+        assert!(body.contains(key), "default mode is missing {key}: {body}");
+    }
+    assert!(
+        body.contains("datadog"),
+        "no datadog semantics marker: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_otlp_otel_semantics_mode_drops_datadog_attributes() {
+    let body = export_json_with_semantics(true).await;
+    for key in ["resource.name", "span.type", "operation.name"] {
+        assert!(!body.contains(key), "OTel mode still has {key}: {body}");
+    }
+    assert!(
+        body.contains("datadog.sdk.semantics"),
+        "missing semantics resource attribute: {body}"
+    );
+    assert!(body.contains("\"otel\""), "semantics is not otel: {body}");
+}
