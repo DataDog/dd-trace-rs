@@ -793,8 +793,10 @@ impl GroupingState {
         let mut closed = None;
 
         match self.buckets.entry(key) {
-            Entry::Occupied(mut occupied) if occupied.get().period_start_ns == period_start => {
-                // Same period: absorb and keep the bucket open. Nothing to emit.
+            Entry::Occupied(mut occupied) if occupied.get().period_start_ns >= period_start => {
+                // Same period (or a late out-of-order event from an earlier period, e.g. on
+                // shared worker id 255): absorb into the open bucket rather than closing a newer
+                // bucket and thrashing between periods.
                 occupied.get_mut().absorb(duration_ns);
                 return None;
             }
@@ -1277,5 +1279,22 @@ mod tests {
         assert!(!state.attach_dump_to_bucket(120, TaskId::from(9), &[5, 6]));
         let mut state = make_state();
         assert!(!state.attach_dump_to_bucket(200, TaskId::from(7), &[5, 6]));
+    }
+
+    #[test]
+    fn out_of_order_push_absorbs_into_open_bucket_without_closing_it() {
+        let mut state = GroupingState::new(GroupingConfig::default());
+        let worker = WorkerId::from(255u64);
+
+        // Open a bucket in period [2_000_000, 3_000_000).
+        assert!(state.push_wake(worker, 2_500_000).is_none());
+        // A late event from an earlier period [1_000_000, 2_000_000) must absorb into the open
+        // bucket rather than closing the newer bucket.
+        assert!(state.push_wake(worker, 1_500_000).is_none());
+
+        let drained = state.drain_buckets();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].end_ns, 3_000_000);
+        assert_eq!(drained[0].subevent_count, 2);
     }
 }
