@@ -3,7 +3,8 @@
 # Used by scripts/prepare-release.sh to render the list of changelog entries for a release: a plain
 # (ungrouped) list of the meaningful commits since the previous tag, each linking its PR. The
 # "## <version> (<date>)" heading and placement in CHANGELOG.md are handled by the script, so this
-# config emits only the bullet list.
+# config emits only the bullet list. The script also restricts the commits to those touching the
+# released crates (git-cliff --include-path), since the repository hosts unrelated crates too.
 
 [changelog]
 header = ""

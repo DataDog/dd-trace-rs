@@ -7,7 +7,8 @@
 #   1. bumps the (workspace-shared) crate version,
 #   2. updates version references (README, lib.rs, bug report template) via
 #      cargo-release `pre-release-replacements`,
-#   3. prepends a changelog section listing the commits since the last release (via git-cliff),
+#   3. prepends a changelog section listing the commits since the last release that touch
+#      datadog-opentelemetry or datadog-telemetry-api (via git-cliff),
 #   4. verifies the result (rustdocs build, reference consistency, publish dry-run).
 #
 # It intentionally does NOT commit, tag, publish, or push. The caller (the
@@ -237,16 +238,22 @@ CHANGELOG="$PACKAGE/CHANGELOG.md"
 # highest version, which may live on another branch).
 previous_tag="$(git describe --tags --abbrev=0 --match "$PACKAGE-v*" 2>/dev/null || true)"
 
+# Only commits touching the released crates belong in their changelog; the repository also hosts
+# unrelated crates (e.g. dd-dial9, instrumentation/*) whose commits must not be listed here.
+cliff_paths=(--include-path "$PACKAGE/**" --include-path "$API_PACKAGE/**")
+
 # git-cliff renders the entries: a plain list with PR links, omitting chore/ci/docs/test (see
 # cliff.toml). Pass an explicit range when there is a previous tag; otherwise omit the range so
 # git-cliff walks all history. (An empty-string range argument makes git-cliff error, so the two
-# cases are branched rather than relying on array expansion.) Strip leading blank lines it emits.
+# cases are branched rather than relying on array expansion.) The range must come before
+# --include-path, which takes multiple values and would otherwise swallow it as a path pattern.
+# Strip leading blank lines it emits.
 if [ -n "$previous_tag" ]; then
     echo "Listing commits since $previous_tag" >&2
-    commits="$(git cliff --config cliff.toml "$previous_tag..HEAD" 2>/dev/null | "$SED" '/./,$!d')"
+    commits="$(git cliff --config cliff.toml "$previous_tag..HEAD" "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
 else
     echo "No previous $PACKAGE release tag found; listing all history" >&2
-    commits="$(git cliff --config cliff.toml 2>/dev/null | "$SED" '/./,$!d')"
+    commits="$(git cliff --config cliff.toml "${cliff_paths[@]}" 2>/dev/null | "$SED" '/./,$!d')"
 fi
 if [ -z "$commits" ]; then
     commits="- _No changes._"
