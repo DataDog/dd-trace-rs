@@ -216,6 +216,20 @@ if [ "$NEW_VERSION" = "$PREV_VERSION" ]; then
     exit 1
 fi
 
+# The instrumentation crates are a separate workspace, so cargo-release does not touch them.
+# Bump their datadog-opentelemetry dependency pin (kept as major.minor to match the existing
+# style) and refresh that workspace's lockfile so it stays consistent with the released version.
+# For a stable release keep the pin as major.minor; for a prerelease pin the exact version, since a
+# caret requirement on major.minor (e.g. "0.6") does not match a prerelease (0.6.0-rc.1 < 0.6.0).
+case "$NEW_VERSION" in
+    *-*) version_req="$NEW_VERSION" ;;
+    *)   version_req="$(printf '%s' "$NEW_VERSION" | cut -d. -f1,2)" ;;
+esac
+lambda_manifest="instrumentation/datadog-aws-lambda/Cargo.toml"
+echo -e "${BLUE}--- Bumping datadog-opentelemetry pin in $lambda_manifest to $version_req ---${NC}"
+"$SED" -i -E "s|(datadog-opentelemetry = \{ version = \")[^\"]+|\1${version_req}|g" "$lambda_manifest"
+cargo update --manifest-path instrumentation/Cargo.toml --package datadog-opentelemetry
+
 # 3. Prepend a changelog section listing the commits since the last release.
 echo -e "${BLUE}--- Populating changelog for $NEW_VERSION ---${NC}"
 CHANGELOG="$PACKAGE/CHANGELOG.md"
@@ -270,6 +284,7 @@ check "README install snippet"  "README.md"                          "datadog-op
 check "README docs.rs link"     "README.md"                          "docs.rs/datadog-opentelemetry/$NEW_VERSION/"
 check "lib.rs install snippet"  "$PACKAGE/src/lib.rs"                "datadog-opentelemetry = { version = \"$NEW_VERSION\" }"
 check "bug report template"     ".github/ISSUE_TEMPLATE/bug_report.yml" "placeholder: \"$NEW_VERSION\""
+check "aws-lambda dep pin"      "$lambda_manifest"                   "datadog-opentelemetry = { version = \"$version_req\""
 check "changelog section"       "$PACKAGE/CHANGELOG.md"              "## $NEW_VERSION"
 check "$API_PACKAGE version"    "$API_PACKAGE/Cargo.toml"            "version.workspace = true"
 check "$API_PACKAGE requirement" "Cargo.toml"                       "$API_PACKAGE = { path = \"$API_PACKAGE\", version = \"$NEW_VERSION\" }"
