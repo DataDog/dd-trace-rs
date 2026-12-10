@@ -332,7 +332,6 @@ fn build_on_dedicated_thread(
         otel_resource: Arc::clone(&otel_resource),
         cached_config: CachedConfig::new(&config),
         config: Arc::clone(&config),
-        otlp_traces: config.otlp_signal_config(Signal::Traces).enabled,
         // We assume a single span is ~500 bytes.
         // The buffer buffers at most 5MB, which is 10 000 spans
         span_pool: SpanPool::with_capacity(10_000),
@@ -440,8 +439,6 @@ struct SpanDataExport {
     otel_resource: Arc<ArcSwap<Resource>>,
     cached_config: CachedConfig,
     config: Arc<Config>,
-    /// Whether traces are exported over OTLP (rather than to the Datadog agent).
-    otlp_traces: bool,
     span_pool: SpanPool<SpanStr<'static>>,
 }
 
@@ -471,7 +468,7 @@ impl Export<BufferedSpan> for SpanDataExport {
             // outlives the pooled chunks holding them.
             let span_pool: &SpanPool<SpanStr<'_>> =
                 unsafe { std::mem::transmute::<&SpanPool<SpanStr<'static>>, _>(&self.span_pool) };
-            let mut dd_trace_chunks = trace_chunks
+            let dd_trace_chunks = trace_chunks
                 .iter()
                 .map(|chunk| {
                     ddtrace_transform::otel_trace_chunk_to_dd_trace_chunk(
@@ -483,20 +480,6 @@ impl Export<BufferedSpan> for SpanDataExport {
                     )
                 })
                 .collect::<Vec<_>>();
-
-            // In OTLP mode the OTel sampling decision is strict: drop every unsampled chunk
-            // here, because libdatadog's `drop_chunks` would otherwise keep the ones that
-            // contain an error or a single-span-sampled span (correct for the Datadog agent,
-            // but it would export spans the sampler rejected).
-            // The default sampling mechanism in OTLP mode is explicit (`Default`, rate 1.0,
-            // see `make_tracer`): agent sampling rates are never refreshed here, since the OTLP
-            // send path returns `AgentResponse::Unchanged`.
-            // TODO(APMAPI-3012): replace this pre-filter with libdatadog's strict-sampling flag
-            // once released. Filtering here runs before libdatadog's stats concentrator, so OTLP
-            // trace metrics would undercount; do not merge with OTLP stats enabled until then.
-            if self.otlp_traces {
-                dd_trace_chunks.retain(|chunk| ddtrace_transform::chunk_is_sampled(chunk));
-            }
 
             let services = dd_trace_chunks
                 .iter()
