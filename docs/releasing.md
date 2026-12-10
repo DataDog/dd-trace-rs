@@ -97,8 +97,7 @@ It will:
 - verify your checkout is in sync with the release branch,
 - bump the workspace crate version (shared by `datadog-opentelemetry` and
   `datadog-telemetry-api`, along with the `datadog-opentelemetry` requirement on it),
-- update the version references in `README.md`, `src/lib.rs`, the bug-report issue template, and the
-  `datadog-aws-lambda` dependency pin (plus its lockfile),
+- update the version references in `README.md`, `src/lib.rs` and the bug-report issue template,
 - prepend a `CHANGELOG.md` section listing the commits that touch `datadog-opentelemetry` or
   `datadog-telemetry-api` since the previous stable release tag,
 - for a pre-release (e.g. `0.7.0-rc.1`), skip the `README.md`, `src/lib.rs`, issue template and
