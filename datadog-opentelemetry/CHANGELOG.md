@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 (Dec 10, 2026)
+
+- _No changes._
+
+## 0.7.0 (Dec 10, 2026)
+
 ## 0.6.0 (Oct 29, 2026)
 
 - Apply tracing_enabled from APM_TRACING in https://github.com/DataDog/dd-trace-rs/pull/340
