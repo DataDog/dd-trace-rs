@@ -2,9 +2,9 @@
 
 ## 0.7.0 (Dec 10, 2026)
 
-- _No changes._
-
-## 0.7.0 (Dec 10, 2026)
+- Enable build-tim dependency collection for Datadog SCA in https://github.com/DataDog/dd-trace-rs/pull/347
+- Add a manual trace sampling decision API that overrides the sampler decision in https://github.com/DataDog/dd-trace-rs/pull/348
+- Log the tracer configuration at startup in https://github.com/DataDog/dd-trace-rs/pull/332
 
 ## 0.6.0 (Oct 29, 2026)
 
