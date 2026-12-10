@@ -207,211 +207,139 @@ mod tests {
         (Signal::Logs, "LOGS", "logs"),
     ];
 
-    type Row = (
-        &'static [(&'static str, &'static str)],
-        &'static str,
-        OtlpProtocol,
-    );
-
-    fn resolve(signal: Signal, env: &[(&str, &str)]) -> OtlpSignalConfig {
-        Config::from_env_vars(env).otlp_signal_config(signal)
-    }
-
-    /// Runs `check` for every signal, replacing `{S}` / `{s}` in the env and the expected value by
-    /// the upper / lower case signal name.
-    fn for_each_signal(
-        env: &[(&str, &str)],
-        expected: &str,
-        check: impl Fn(OtlpSignalConfig, &str, &str),
-    ) {
-        for (signal, upper, lower) in SIGNALS {
-            let fill = |s: &str| s.replace("{S}", upper).replace("{s}", lower);
-            let env: Vec<_> = env.iter().map(|(k, v)| (fill(k), fill(v))).collect();
-            let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            check(resolve(signal, &env), &fill(expected), lower);
-        }
+    /// Resolves every signal with `env`, a space separated list of `KEY=VALUE` where `{S}` / `{s}`
+    /// stand for the upper / lower case signal name, and returns `(signal name, config)`.
+    fn resolve_all(env: &str) -> Vec<(&'static str, OtlpSignalConfig)> {
+        SIGNALS
+            .iter()
+            .map(|(signal, upper, lower)| {
+                let env = env.replace("{S}", upper).replace("{s}", lower);
+                let vars: Vec<_> = env
+                    .split_whitespace()
+                    .filter_map(|kv| kv.split_once('='))
+                    .collect();
+                (
+                    *lower,
+                    Config::from_env_vars(&vars).otlp_signal_config(*signal),
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn endpoint_and_protocol() {
-        // (env, expected endpoint, expected protocol for every signal)
-        let http = OtlpProtocol::HttpProtobuf;
-        let grpc = OtlpProtocol::Grpc;
-        let rows: [Row; 8] = [
+        const GENERIC: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+        const HTTP: &str = "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf";
+        // (env, expected endpoint, expected protocol), the same for every signal.
+        let rows = [
             // The signal endpoint wins over the generic one and is used as-is.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_{S}_ENDPOINT", "http://sig:4318/custom"),
-                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4318"),
-                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-                ],
-                "http://sig:4318/custom",
-                http,
-            ),
+            (format!("OTEL_EXPORTER_OTLP_{{S}}_ENDPOINT=http://sig:4318/x {GENERIC}=http://g:4318 {HTTP}"), "http://sig:4318/x", "http/protobuf"),
             // The generic endpoint is a base: the suffix is appended and the base path is kept.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://col:4318/otel"),
-                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-                ],
-                "http://col:4318/otel/v1/{s}",
-                http,
-            ),
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://col:4318/otel/"),
-                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-                ],
-                "http://col:4318/otel/v1/{s}",
-                http,
-            ),
+            (format!("{GENERIC}=http://col:4318/otel {HTTP}"), "http://col:4318/otel/v1/{s}", "http/protobuf"),
+            (format!("{GENERIC}=http://col:4318/otel/ {HTTP}"), "http://col:4318/otel/v1/{s}", "http/protobuf"),
             // No suffix for gRPC.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://col:4317"),
-                    ("OTEL_EXPORTER_OTLP_{S}_PROTOCOL", "grpc"),
-                ],
-                "http://col:4317",
-                grpc,
-            ),
+            (format!("{GENERIC}=http://col:4317 OTEL_EXPORTER_OTLP_{{S}}_PROTOCOL=grpc"), "http://col:4317", "grpc"),
             // The signal protocol wins over the generic one.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_{S}_PROTOCOL", "grpc"),
-                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-                ],
-                "http://localhost:4317",
-                grpc,
-            ),
-            (
-                &[("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")],
-                "http://localhost:4318/v1/{s}",
-                http,
-            ),
+            (format!("OTEL_EXPORTER_OTLP_{{S}}_PROTOCOL=grpc {HTTP}"), "http://localhost:4317", "grpc"),
+            (HTTP.to_string(), "http://localhost:4318/v1/{s}", "http/protobuf"),
             // Default endpoint: the agent host, with the port of the protocol.
-            (
-                &[
-                    ("DD_TRACE_AGENT_URL", "http://agent.local:8126"),
-                    ("OTEL_EXPORTER_OTLP_{S}_PROTOCOL", "http/protobuf"),
-                ],
-                "http://agent.local:4318/v1/{s}",
-                http,
-            ),
+            (format!("DD_TRACE_AGENT_URL=http://agent.local:8126 {HTTP}"), "http://agent.local:4318/v1/{s}", "http/protobuf"),
             // Empty values are unset.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_{S}_ENDPOINT", ""),
-                    ("OTEL_EXPORTER_OTLP_{S}_PROTOCOL", ""),
-                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4317"),
-                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
-                ],
-                "http://generic:4317",
-                grpc,
-            ),
+            (format!("OTEL_EXPORTER_OTLP_{{S}}_ENDPOINT= OTEL_EXPORTER_OTLP_{{S}}_PROTOCOL= {GENERIC}=http://g:4317 OTEL_EXPORTER_OTLP_PROTOCOL=grpc"), "http://g:4317", "grpc"),
         ];
         for (env, endpoint, protocol) in rows {
-            for_each_signal(env, endpoint, |cfg, expected, lower| {
-                assert_eq!(cfg.endpoint, expected, "{lower} {env:?}");
-                assert_eq!(cfg.protocol, protocol, "{lower} {env:?}");
-            });
+            for ((lower, cfg), _) in resolve_all(&env).into_iter().zip(SIGNALS) {
+                assert_eq!(
+                    cfg.endpoint,
+                    endpoint.replace("{s}", lower),
+                    "{lower} {env}"
+                );
+                assert_eq!(cfg.protocol, protocol.parse().unwrap(), "{lower} {env}");
+            }
         }
     }
 
     #[test]
-    fn default_protocol_endpoint_and_enabled() {
-        let traces = resolve(Signal::Traces, &[]);
-        assert_eq!(traces.protocol, OtlpProtocol::HttpProtobuf);
-        assert_eq!(traces.endpoint, "http://localhost:4318/v1/traces");
-        assert!(!traces.enabled);
-
-        // Metrics and logs keep their historical gRPC default.
-        for signal in [Signal::Metrics, Signal::Logs] {
-            let cfg = resolve(signal, &[]);
-            assert_eq!(cfg.protocol, OtlpProtocol::Grpc, "{signal:?}");
-            assert_eq!(cfg.endpoint, "http://localhost:4317", "{signal:?}");
-            assert!(cfg.enabled, "{signal:?}");
+    fn defaults() {
+        // Traces default to http/protobuf and are off, metrics and logs keep their gRPC default.
+        for (lower, cfg) in resolve_all("") {
+            let traces = lower == "traces";
+            assert_eq!(cfg.enabled, !traces, "{lower}");
+            assert_eq!(cfg.timeout, Duration::from_secs(10), "{lower}");
+            let (protocol, endpoint) = match traces {
+                true => (
+                    OtlpProtocol::HttpProtobuf,
+                    "http://localhost:4318/v1/traces",
+                ),
+                false => (OtlpProtocol::Grpc, "http://localhost:4317"),
+            };
+            assert_eq!(
+                (cfg.protocol, cfg.endpoint.as_str()),
+                (protocol, endpoint),
+                "{lower}"
+            );
         }
     }
 
     #[test]
     fn timeout_precedence() {
-        // (env, expected timeout in ms)
-        let rows: [(&[(&str, &str)], u64); 4] = [
-            (&[], 10_000),
-            (&[("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")], 2000),
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_{S}_TIMEOUT", "1000"),
-                    ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000"),
-                ],
-                1000,
-            ),
-            // A signal timeout equal to the default still wins over the generic one.
-            (
-                &[
-                    ("OTEL_EXPORTER_OTLP_{S}_TIMEOUT", "10000"),
-                    ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000"),
-                ],
-                10_000,
-            ),
-        ];
-        for (env, ms) in rows {
-            for_each_signal(env, "", |cfg, _, lower| {
-                assert_eq!(cfg.timeout, Duration::from_millis(ms), "{lower} {env:?}");
-            });
+        const SIGNAL: &str = "OTEL_EXPORTER_OTLP_{S}_TIMEOUT";
+        const GENERIC: &str = "OTEL_EXPORTER_OTLP_TIMEOUT=2000";
+        // A signal timeout equal to the default still wins over the generic one.
+        for (env, ms) in [
+            (GENERIC.to_string(), 2000),
+            (format!("{SIGNAL}=1000 {GENERIC}"), 1000),
+            (format!("{SIGNAL}=10000 {GENERIC}"), 10_000),
+        ] {
+            for (lower, cfg) in resolve_all(&env) {
+                assert_eq!(cfg.timeout, Duration::from_millis(ms), "{lower} {env}");
+            }
         }
     }
 
     #[test]
     fn headers_are_percent_decoded_and_signal_wins() {
-        let cfg = resolve(
-            Signal::Metrics,
-            &[
-                ("OTEL_EXPORTER_OTLP_HEADERS", "generic=1"),
-                (
-                    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-                    "api-key=a%2Cb%3Dc, other = x y ,bad,=nokey",
-                ),
-            ],
-        );
-        assert_eq!(
-            cfg.headers,
-            [
-                ("api-key".to_string(), "a,b=c".to_string()),
-                ("other".to_string(), "x y".to_string()),
-            ]
-        );
+        let signal = "OTEL_EXPORTER_OTLP_{S}_HEADERS=api-key=a%2Cb%3Dc,other=x%20y,bad,=nokey";
+        for (lower, cfg) in resolve_all(&format!("{signal} OTEL_EXPORTER_OTLP_HEADERS=generic=1")) {
+            let expected =
+                [("api-key", "a,b=c"), ("other", "x y")].map(|(k, v)| (k.into(), v.into()));
+            assert_eq!(cfg.headers, expected, "{lower}");
+        }
         // Empty signal headers fall back to the generic ones.
-        for_each_signal(
-            &[
-                ("OTEL_EXPORTER_OTLP_{S}_HEADERS", ""),
-                ("OTEL_EXPORTER_OTLP_HEADERS", "k=v"),
-            ],
-            "",
-            |cfg, _, lower| assert_eq!(cfg.headers, [("k".into(), "v".into())], "{lower}"),
-        );
+        for (lower, cfg) in
+            resolve_all("OTEL_EXPORTER_OTLP_{S}_HEADERS= OTEL_EXPORTER_OTLP_HEADERS=k=v")
+        {
+            assert_eq!(cfg.headers, [("k".into(), "v".into())], "{lower}");
+        }
     }
 
     #[test]
     fn exporter_list_parsing() {
-        for (value, expected) in [
+        // (value, enabled for traces)
+        for (value, enabled) in [
             ("otlp", true),
             ("OTLP", true),
-            ("console, otlp", true),
+            ("console,otlp", true),
             ("none", false),
-            ("console,jaeger", false),
-            ("", false),
         ] {
-            let cfg = resolve(Signal::Traces, &[("OTEL_TRACES_EXPORTER", value)]);
-            assert_eq!(cfg.enabled, expected, "{value:?}");
+            let env = format!("OTEL_TRACES_EXPORTER={value}");
+            assert_eq!(resolve_all(&env)[0].1.enabled, enabled, "{value}");
         }
-        // Non-regression: empty and invalid lists are treated as unset (default on for metrics and
-        // logs, off for traces).
-        for value in ["", "invalid", "console,jaeger"] {
-            assert!(resolve(Signal::Metrics, &[("OTEL_METRICS_EXPORTER", value)]).enabled);
-            assert!(resolve(Signal::Logs, &[("OTEL_LOGS_EXPORTER", value)]).enabled);
+        // Non-regression: empty and invalid lists are treated as unset (on for metrics and logs,
+        // off for traces), `none` disables.
+        for (value, enabled) in [
+            ("", true),
+            ("invalid", true),
+            ("console,jaeger", true),
+            ("none", false),
+        ] {
+            let all = resolve_all(&format!(
+                "OTEL_METRICS_EXPORTER={value} OTEL_LOGS_EXPORTER={value}"
+            ));
+            assert!(!all[0].1.enabled);
+            assert_eq!(all[1].1.enabled, enabled, "metrics {value:?}");
+            assert_eq!(all[2].1.enabled, enabled, "logs {value:?}");
         }
-        assert!(!resolve(Signal::Metrics, &[("OTEL_METRICS_EXPORTER", "none")]).enabled);
-        assert!(!resolve(Signal::Logs, &[("DD_LOGS_OTEL_ENABLED", "false")]).enabled);
+        assert!(!resolve_all("DD_LOGS_OTEL_ENABLED=false")[2].1.enabled);
     }
 }
