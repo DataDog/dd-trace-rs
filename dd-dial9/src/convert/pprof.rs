@@ -91,7 +91,11 @@ pub(super) fn num_label(key: &str, num: i64) -> api::Label<'_> {
 }
 
 /// Builds a string pprof label.
+///
+/// `value` must be non-empty: `libdd-profiling` classifies labels with an empty `str` as numeric
+/// (`num = 0`) rather than string labels.
 pub(super) fn str_label<'a>(key: &'a str, value: &'a str) -> api::Label<'a> {
+    debug_assert!(!value.is_empty(), "str_label requires a non-empty value");
     api::Label {
         key,
         str: value,
@@ -278,8 +282,6 @@ mod tests {
         // Grouped samples report their sub-event count in the count slot instead of the
         // hard-coded 1.
         assert_eq!(values_with_count(150, 7), [150, 7]);
-
-        assert_eq!(SAMPLE_TYPES[0].r#type, "wall-time");
-        assert_eq!(SAMPLE_TYPES[1].r#type, "wall-samples");
+        assert_eq!(SAMPLE_SLOTS.map(api::ValueType::from), SAMPLE_TYPES);
     }
 }
