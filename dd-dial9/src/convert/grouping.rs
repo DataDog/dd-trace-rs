@@ -71,9 +71,9 @@ pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
 pub struct GroupingConfig {
     /// The budget (as an estimated size in bytes), or `None` when grouping is disabled.
     ///
-    /// Represents the unscaled per-upload-window budget. Callers scale it down to a smaller budget
-    /// period with [`scale_to_upload_window`](Self::scale_to_upload_window). Once that scaled
-    /// amount has been emitted into the current budget period, grouping kicks in.
+    /// Once this much estimated size has been emitted into the current budget period, grouping
+    /// kicks in. This is per budget period, scaled down by
+    /// [`scale_to_upload_window`](Self::scale_to_upload_window).
     pub(crate) budget_bytes: Option<NonZeroU32>,
     /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
     /// divisor of the upload window, but a custom value is fine too: everything resets at the
