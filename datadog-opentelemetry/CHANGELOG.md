@@ -1,15 +1,5 @@
 # Changelog
 
-## 0.7.0-rc.1 (Dec 09, 2026)
-
-- Accept any traceparent trace-flags value in https://github.com/DataDog/dd-trace-rs/pull/375
-- Only collect dependencies for release builds by default in https://github.com/DataDog/dd-trace-rs/pull/365
-- Report application dependencies collected at build time (SCA) in https://github.com/DataDog/dd-trace-rs/pull/347
-- Use non allocating path in dyn lib constructor in https://github.com/DataDog/dd-trace-rs/pull/357
-- Resolve span properties as the exporter does in https://github.com/DataDog/dd-trace-rs/pull/354
-- Add a trace sampling decision API in https://github.com/DataDog/dd-trace-rs/pull/348
-- Log the tracer configuration at startup in https://github.com/DataDog/dd-trace-rs/pull/332
-
 ## 0.6.0 (Oct 29, 2026)
 
 - Apply tracing_enabled from APM_TRACING in https://github.com/DataDog/dd-trace-rs/pull/340

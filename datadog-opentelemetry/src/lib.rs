@@ -16,7 +16,7 @@
 //! Add to you Cargo.toml
 //!
 //! ```toml
-//! datadog-opentelemetry = { version = "0.7.0-rc.1" }
+//! datadog-opentelemetry = { version = "0.6.0" }
 //! ```
 //!
 //! ### Creating traces, metrics and logs
