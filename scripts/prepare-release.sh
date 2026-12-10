@@ -242,7 +242,10 @@ else
 
     # Only commits touching the released crates belong in their changelog; the repository also hosts
     # unrelated crates (e.g. dd-dial9, instrumentation/*) whose commits must not be listed here.
-    cliff_paths=(--include-path "$PACKAGE/**" --include-path "$API_PACKAGE/**")
+    # The root workspace manifest is included too: the crates inherit dependencies from it, so a fix
+    # shipped through a dependency bump (e.g. libdd-data-pipeline) may change only the root
+    # Cargo.toml and Cargo.lock. The pattern matches the root manifest only, not nested ones.
+    cliff_paths=(--include-path "$PACKAGE/**" --include-path "$API_PACKAGE/**" --include-path "Cargo.toml")
 
     # git-cliff renders the entries: a plain list with PR links, omitting chore/ci/docs/test (see
     # cliff.toml). Pass an explicit range when there is a previous tag; otherwise omit the range so

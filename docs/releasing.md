@@ -98,8 +98,9 @@ It will:
 - bump the workspace crate version (shared by `datadog-opentelemetry` and
   `datadog-telemetry-api`, along with the `datadog-opentelemetry` requirement on it),
 - update the version references in `README.md`, `src/lib.rs` and the bug-report issue template,
-- prepend a `CHANGELOG.md` section listing the commits that touch `datadog-opentelemetry` or
-  `datadog-telemetry-api` since the previous stable release tag,
+- prepend a `CHANGELOG.md` section listing the commits that touch `datadog-opentelemetry`,
+  `datadog-telemetry-api` or the root `Cargo.toml` (inherited dependencies) since the previous
+  stable release tag,
 - for a pre-release (e.g. `0.7.0-rc.1`), skip the `README.md`, `src/lib.rs`, issue template and
   `CHANGELOG.md` updates: a pre-release is opt-in, so the docs keep pointing at the latest stable
   release, and the next stable release's changelog lists every change since the previous stable one,
