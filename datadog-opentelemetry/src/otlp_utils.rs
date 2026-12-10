@@ -111,14 +111,6 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
     matches!(protocol, OtlpProtocol::HttpJson)
 }
 
-/// Headers in the form expected by the HTTP exporters.
-#[cfg(any(feature = "metrics-http", feature = "logs-http"))]
-pub(crate) fn http_headers(
-    headers: &[(String, String)],
-) -> std::collections::HashMap<String, String> {
-    headers.iter().cloned().collect()
-}
-
 /// Headers as gRPC metadata. Entries that are not valid metadata are skipped with a warning.
 #[cfg(any(feature = "metrics-grpc", feature = "logs-grpc"))]
 pub(crate) fn grpc_metadata(

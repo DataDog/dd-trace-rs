@@ -20,8 +20,6 @@ use crate::core::configuration::Config;
 use crate::dd_warn;
 #[cfg(feature = "logs-grpc")]
 use crate::otlp_utils::grpc_metadata;
-#[cfg(feature = "logs-http")]
-use crate::otlp_utils::http_headers;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::otlp_utils::{build_otel_resource, is_unsupported_protocol};
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
@@ -109,7 +107,7 @@ fn build_logs_exporter(otlp: &OtlpSignalConfig) -> Result<LogExporter, String> {
             .with_http()
             .with_endpoint(otlp.endpoint.as_str())
             .with_timeout(otlp.timeout)
-            .with_headers(http_headers(&otlp.headers))
+            .with_headers(otlp.headers.iter().cloned().collect())
             .build()
             .map_err(|e| format!("Failed to build OTLP HTTP/protobuf exporter: {e}")),
         #[cfg(not(feature = "logs-http"))]

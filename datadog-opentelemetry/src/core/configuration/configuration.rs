@@ -19,7 +19,6 @@ use libdd_library_config::tracer_metadata::TracerMetadata;
 
 use rustc_version_runtime::version;
 
-use super::otlp::{resolve_otlp_signal_config, OtlpSignalConfig, RawOtlpSettings, Signal};
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
@@ -98,6 +97,10 @@ impl Default for RemoteConfigCallbacks {
     }
 }
 pub const TRACER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// A child module, to read the private fields of `Config`.
+#[path = "otlp.rs"]
+pub(crate) mod otlp;
 
 const DATADOG_TAGS_MAX_LENGTH: usize = 512;
 const RC_DEFAULT_POLL_INTERVAL: f64 = 5.0; // 5 seconds is the highest interval allowed by the spec
@@ -2114,55 +2117,6 @@ impl Config {
     /// Returns the OTLP logs timeout in milliseconds.
     pub fn otlp_logs_timeout(&self) -> u32 {
         *self.otlp_logs_timeout.value()
-    }
-
-    /// Resolves the OTLP export settings of `signal` (see [`OtlpSignalConfig`]).
-    // Unused without the metrics/logs features until the trace export consumes it.
-    #[allow(dead_code)]
-    pub(crate) fn otlp_signal_config(&self, signal: Signal) -> OtlpSignalConfig {
-        let (dd_enabled, exporters, endpoint, protocol, headers, timeout) = match signal {
-            Signal::Traces => (
-                true,
-                self.otel_traces_exporter(),
-                self.otlp_traces_endpoint(),
-                self.otlp_traces_protocol(),
-                self.otlp_traces_headers(),
-                &self.otlp_traces_timeout,
-            ),
-            Signal::Metrics => (
-                self.metrics_otel_enabled(),
-                self.otel_metrics_exporter(),
-                self.otlp_metrics_endpoint(),
-                self.otlp_metrics_protocol(),
-                self.otlp_metrics_headers(),
-                &self.otlp_metrics_timeout,
-            ),
-            Signal::Logs => (
-                self.logs_otel_enabled(),
-                self.otel_logs_exporter(),
-                self.otlp_logs_endpoint(),
-                self.otlp_logs_protocol(),
-                self.otlp_logs_headers(),
-                &self.otlp_logs_timeout,
-            ),
-        };
-        let agent_url = self.trace_agent_url();
-        resolve_otlp_signal_config(
-            signal,
-            &RawOtlpSettings {
-                dd_enabled,
-                exporters,
-                signal_endpoint: endpoint,
-                generic_endpoint: self.otlp_endpoint(),
-                signal_protocol: protocol,
-                generic_protocol: self.otlp_protocol(),
-                signal_headers: headers,
-                generic_headers: self.otlp_headers(),
-                signal_timeout_ms: (!timeout.is_default_value()).then(|| *timeout.value()),
-                generic_timeout_ms: self.otlp_timeout(),
-                agent_url: &agent_url,
-            },
-        )
     }
 
     /// Returns the trace exporters list (`OTEL_TRACES_EXPORTER`), empty when unset.

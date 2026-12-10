@@ -22,12 +22,10 @@
 #[allow(clippy::module_inception)]
 mod configuration;
 pub(crate) mod remote_config;
-// The resolver is consumed by the trace export (not wired yet), so some items are unused for now.
-#[allow(dead_code)]
-pub(crate) mod otlp;
 mod sources;
 mod supported_configurations;
 
+pub(crate) use configuration::otlp;
 pub use configuration::{
     BaggageTagKeyFilter, Config, ConfigBuilder, OtlpProtocol, TracePropagationBehaviorExtract,
     TracePropagationStyle,

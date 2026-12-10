@@ -22,8 +22,6 @@ use crate::core::configuration::Config;
 use crate::otlp_utils::build_otel_resource;
 #[cfg(feature = "metrics-grpc")]
 use crate::otlp_utils::grpc_metadata;
-#[cfg(feature = "metrics-http")]
-use crate::otlp_utils::http_headers;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::telemetry_metrics_exporter::TelemetryTrackingExporter;
 
@@ -141,7 +139,7 @@ fn build_exporter(
             .with_http()
             .with_endpoint(otlp.endpoint.as_str())
             .with_timeout(otlp.timeout)
-            .with_headers(http_headers(&otlp.headers))
+            .with_headers(otlp.headers.iter().cloned().collect())
             .with_temporality(temporality)
             .build()
             .map_err(|e| format!("Failed to build OTLP HTTP/protobuf exporter: {e}")),
