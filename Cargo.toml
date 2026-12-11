@@ -25,25 +25,27 @@ authors = ["Datadog Inc. <info@datadoghq.com>"]
 
 [workspace.dependencies]
 # Libdatadog dependencies
-libdd-data-pipeline = { version = "14.0.0", features = [
+# TEMPORARY: unreleased libdatadog (DataDog/libdatadog#3085, draft), pinned by rev. Switch back to a
+# crates.io release before merge.
+libdd-data-pipeline = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", features = [
     "stats-obfuscation",
     "telemetry",
 ], default-features = false }
-libdd-trace-utils = { version = "16.0.0", default-features = false }
-libdd-trace-model = { version = "1.0.0", default-features = false }
-libdd-capabilities-impl = { version = "9.0.0", default-features = false }
-libdd-telemetry = { version = "12.0.0", default-features = false }
+libdd-trace-utils = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-trace-model = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-capabilities-impl = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-telemetry = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
 libdd-types = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false, features = ["std"] }
 libdd-host-identity = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
-libdd-tinybytes = { version = "1.2.0", default-features = false }
-libdd-library-config = { version = "5.0.1", default-features = false }
-libdd-otel-thread-ctx = { version = "2.0.1", default-features = false }
-libdd-sampling = { version = "10.0.0", default-features = false }
-libdd-shared-runtime = { version = "8.0.0", default-features = false }
-libdd-remote-config = { version = "9.0.0", default-features = false, features = [
+libdd-tinybytes = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-library-config = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-otel-thread-ctx = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-sampling = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-shared-runtime = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
+libdd-remote-config = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false, features = [
     "client",
 ] }
-libdd-heap-allocator = { package = "libdd-profiling-heap-allocator", version = "1.2.0", default-features = false }
+libdd-heap-allocator = { package = "libdd-profiling-heap-allocator", git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd", default-features = false }
 # The opentelemetry versions are pinned temporarily, because 0.33.1 introduces
 # an issue that breaks our system tests. This can be relaxed once
 # https://github.com/open-telemetry/opentelemetry-rust/issues/3789 is fixed.
@@ -91,19 +93,3 @@ shared-version = true
 publish = false
 tag = false
 push = false
-
-# TEMPORARY: unreleased libdatadog (DataDog/libdatadog#3085, draft) for `enable_strict_sampling_drop`.
-# Pinned to a rev; switch back to a crates.io release before merge.
-[patch.crates-io]
-libdd-data-pipeline = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-trace-utils = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-trace-model = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-capabilities-impl = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-telemetry = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-tinybytes = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-library-config = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-otel-thread-ctx = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-sampling = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-shared-runtime = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-remote-config = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
-libdd-profiling-heap-allocator = { git = "https://github.com/DataDog/libdatadog", rev = "aa64fb4bc89c97f626a133c2fce4e12279941dfd" }
