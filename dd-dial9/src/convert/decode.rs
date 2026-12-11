@@ -313,6 +313,9 @@ pub(crate) trait Decode {
 
     /// Reads the `worker_id` field at pre-resolved index `idx` as a [`WorkerId`].
     fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError>;
+
+    /// Reads a task ID field at pre-resolved index `idx` as a [`TaskId`].
+    fn task_id_at(&self, idx: usize) -> Result<TaskId, FieldDecodeError>;
 }
 
 impl<'a, 'f> Decode for RawEvent<'a, 'f> {
@@ -383,6 +386,11 @@ impl<'a, 'f> Decode for RawEvent<'a, 'f> {
     #[inline]
     fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError> {
         Ok(WorkerId::from(self.u64_at(idx)?))
+    }
+
+    #[inline]
+    fn task_id_at(&self, idx: usize) -> Result<TaskId, FieldDecodeError> {
+        Ok(TaskId::from(self.u64_at(idx)?))
     }
 }
 
