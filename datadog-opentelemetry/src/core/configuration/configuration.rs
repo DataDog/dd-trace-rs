@@ -98,10 +98,6 @@ impl Default for RemoteConfigCallbacks {
 }
 pub const TRACER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// A child module, to read the private fields of `Config`.
-#[path = "otlp.rs"]
-pub(crate) mod otlp;
-
 const DATADOG_TAGS_MAX_LENGTH: usize = 512;
 const RC_DEFAULT_POLL_INTERVAL: f64 = 5.0; // 5 seconds is the highest interval allowed by the spec
 const DEFAULT_UNIX_TRACE_AGENT_URL: &str = "/var/run/datadog/apm.socket";
@@ -2742,9 +2738,10 @@ fn default_config() -> Config {
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
             None,
         ),
+        // 0 means unset, so that the generic timeout can apply.
         otlp_traces_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
-            10000u32,
+            0u32,
         ),
     }
 }

@@ -25,15 +25,6 @@ pub(crate) mod remote_config;
 mod sources;
 mod supported_configurations;
 
-// Used by the metrics and logs readers; the trace export will use it unconditionally.
-#[cfg(any(
-    test,
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
-pub(crate) use configuration::otlp;
 pub use configuration::{
     BaggageTagKeyFilter, Config, ConfigBuilder, OtlpProtocol, TracePropagationBehaviorExtract,
     TracePropagationStyle,
