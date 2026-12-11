@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, collections::HashMap, fmt::Write, str::FromStr, sync::LazyLock};
+use std::{borrow::Cow, fmt::Write, str::FromStr, sync::LazyLock};
 
 use crate::{
     core::{
@@ -11,8 +11,12 @@ use crate::{
     dd_debug, dd_error, dd_warn,
     propagation::{
         carrier::{Extractor, Injector},
-        context::{InjectSpanContext, Sampling, SpanContext, DATADOG_PROPAGATION_TAG_PREFIX},
-        datadog::DATADOG_LAST_PARENT_ID_KEY,
+        context::{
+            format_u64_hex_16, intern_tag_key, ExtractedSpanContext, InjectOverrides,
+            InjectSpanContext, InternalInjectSpanContext, PropagationTags, Sampling, SpanContext,
+            DATADOG_PROPAGATION_TAG_PREFIX,
+        },
+        datadog::{DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY, DATADOG_LAST_PARENT_ID_KEY},
         error::Error,
     },
 };
@@ -138,7 +142,7 @@ pub struct Tracestate {
     pub(crate) sampling: Option<Sampling>,
     pub(crate) origin: Option<String>,
     pub(crate) lower_order_trace_id: Option<String>,
-    pub(crate) propagation_tags: Option<HashMap<String, String>>,
+    pub(crate) propagation_tags: Option<Vec<(String, String)>>,
     pub(crate) additional_values: Option<Vec<(String, String)>>,
     pub(crate) ot_member: Option<String>,
 }
@@ -189,7 +193,12 @@ impl FromStr for Tracestate {
     fn from_str(tracestate: &str) -> Result<Self, Self::Err> {
         let ts_v = tracestate.split(',').take(TRACESTATE_MAX_MEMBERS);
 
-        let mut dd: Option<HashMap<String, String>> = None;
+        let mut has_dd = false;
+        let mut priority = None;
+        let mut mechanism = None;
+        let mut origin = None;
+        let mut lower_order_trace_id = None;
+        let mut dd_tags: Vec<(String, String)> = Vec::new();
         let mut additional_values = vec![];
         let mut ot: Option<String> = None;
 
@@ -202,28 +211,39 @@ impl FromStr for Tracestate {
             }
 
             if key == "dd" {
-                if dd.is_some() {
+                if has_dd {
                     dd_debug!("Tracestate: ignoring duplicate dd member: {v}");
                     continue;
                 }
+                has_dd = true;
 
-                dd = Some(
-                    value
-                        .trim()
-                        .split(';')
-                        .filter_map(|item| {
-                            if !item.as_bytes().iter().all(|c| matches!(c, b' '..=b'~')) {
-                                None
-                            } else {
-                                let mut parts = item.splitn(2, ':');
-                                Some((
-                                    parts.next()?.to_string(),
-                                    decode_tag_value(parts.next()?).to_string(),
-                                ))
-                            }
-                        })
-                        .collect(),
-                );
+                for item in value.trim().split(';') {
+                    if !item.as_bytes().iter().all(|c| matches!(c, b' '..=b'~')) {
+                        continue;
+                    }
+                    let Some((k, raw_val)) = item.split_once(':') else {
+                        continue;
+                    };
+                    let decoded = decode_tag_value(raw_val);
+                    match k {
+                        "s" => {
+                            priority = SamplingPriority::from_str(&decoded).ok();
+                        }
+                        "o" => {
+                            origin = Some(decoded.into_owned());
+                        }
+                        "p" => {
+                            lower_order_trace_id = Some(decoded.into_owned());
+                        }
+                        "t.dm" => {
+                            mechanism = SamplingMechanism::from_str(&decoded).ok();
+                            upsert_tag(&mut dd_tags, k, decoded.into_owned());
+                        }
+                        _ => {
+                            upsert_tag(&mut dd_tags, k, decoded.into_owned());
+                        }
+                    }
+                }
             } else {
                 if key == "ot" {
                     ot = Some(value.to_string());
@@ -234,11 +254,11 @@ impl FromStr for Tracestate {
 
         let mut tracestate = Tracestate {
             sampling: None,
-            origin: None,
-            lower_order_trace_id: None,
+            origin,
+            lower_order_trace_id,
             propagation_tags: None,
             additional_values: None,
-            ot_member: None,
+            ot_member: ot,
         };
 
         // the original order must be maintained
@@ -246,47 +266,25 @@ impl FromStr for Tracestate {
             tracestate.additional_values = Some(additional_values);
         }
 
-        let propagation_tags = if let Some(dd) = dd {
-            let mut tags = HashMap::new();
-            let mut priority = None;
-            let mut mechanism = None;
-
-            for (k, v) in dd {
-                match k.as_str() {
-                    "s" => {
-                        if let Ok(p_sp) = SamplingPriority::from_str(&v) {
-                            priority = Some(p_sp);
-                        }
-                    }
-                    "o" => tracestate.origin = Some(v),
-                    "p" => tracestate.lower_order_trace_id = Some(v.to_string()),
-                    "t.dm" => {
-                        if let Ok(p_sm) = SamplingMechanism::from_str(&v) {
-                            mechanism = Some(p_sm);
-                        }
-                        tags.insert(k, v);
-                    }
-                    _ => {
-                        tags.insert(k, v);
-                    }
-                }
-            }
-
+        if has_dd {
             tracestate.sampling = Some(Sampling {
                 priority,
                 mechanism,
             });
-
-            Some(tags)
+            tracestate.propagation_tags = Some(dd_tags);
         } else {
             dd_debug!("No `dd` value found in tracestate");
-            None
-        };
-
-        tracestate.propagation_tags = propagation_tags;
-        tracestate.ot_member = ot;
+        }
 
         Ok(tracestate)
+    }
+}
+
+fn upsert_tag(tags: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some((_, existing)) = tags.iter_mut().find(|(k, _)| k == key) {
+        *existing = value;
+    } else {
+        tags.push((key.to_owned(), value));
     }
 }
 
@@ -380,16 +378,26 @@ fn replace_chars<MatchFn: Fn(u8) -> bool>(
 }
 
 /// Inject trace context into a carrier using W3C Trace Context format.
+#[allow(dead_code)]
 pub fn inject(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+    let internal = InternalInjectSpanContext::from_public(context);
+    inject_internal(&internal, carrier, InjectOverrides::default());
+}
+
+pub(crate) fn inject_internal(
+    context: &InternalInjectSpanContext,
+    carrier: &mut dyn Injector,
+    overrides: InjectOverrides,
+) {
     if context.trace_id != 0 && context.span_id != 0 {
         inject_traceparent(context, carrier);
-        inject_tracestate(context, carrier);
+        inject_tracestate(context, carrier, overrides);
     } else {
         dd_debug!("Propagator (tracecontext): skipping inject");
     }
 }
 
-fn inject_traceparent(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+fn inject_traceparent(context: &InternalInjectSpanContext, carrier: &mut dyn Injector) {
     // TODO: if higher trace_id 64bits are 0, we should verify _dd.p.tid is unset
     // if not 0, verify that `_dd.p.tid` is either unset or set to the encoded value of
     // the higher-order 64 bits
@@ -443,45 +451,114 @@ impl BufAppender<'_> {
     }
 }
 
-fn append_dd_propagation_tags(context: &InjectSpanContext, tags_buffer: &mut BufAppender) {
+fn append_single_dd_propagation_tag(
+    key_suffix: &str,
+    value: &str,
+    tags_buffer: &mut BufAppender,
+) -> bool {
+    let t_key_suffix = replace_chars(
+        key_suffix,
+        |c| !matches!(c, b'!'..=b'+' | b'-'..=b'<' | b'>'..=b'~'),
+        INVALID_CHAR_REPLACEMENT,
+    );
+    let encoded_value = replace_chars(
+        value,
+        |c| !matches!(c, b' '..=b'+' | b'-'..=b':' | b'<'..=b'}'),
+        INVALID_CHAR_REPLACEMENT,
+    );
+    let encoded_value = encode_tag_value(&encoded_value);
+
+    let entry_size = TRACESTATE_DD_PAIR_SEPARATOR.len()
+        + TRACESTATE_DATADOG_PROPAGATION_TAG_PREFIX.len()
+        + t_key_suffix.len()
+        + 1
+        + encoded_value.len();
+
+    if tags_buffer.len() + entry_size > TRACESTATE_DD_KEY_MAX_LENGTH / 2 {
+        return false;
+    }
+
+    tags_buffer.push_str(super::const_concat!(
+        TRACESTATE_DD_PAIR_SEPARATOR,
+        TRACESTATE_DATADOG_PROPAGATION_TAG_PREFIX,
+    ));
+    tags_buffer.push_str(&t_key_suffix);
+    tags_buffer.push_str(":");
+    tags_buffer.push_str(&encoded_value);
+    true
+}
+
+fn append_dd_propagation_tags(
+    context: &InternalInjectSpanContext,
+    overrides: InjectOverrides,
+    tags_buffer: &mut BufAppender,
+) {
+    let tid_buf = overrides
+        .datadog_injected
+        .then_some(overrides.tid)
+        .flatten()
+        .map(format_u64_hex_16);
+    let tid_str = tid_buf.as_ref().and_then(|b| std::str::from_utf8(b).ok());
+    let dm_cow = overrides
+        .datadog_injected
+        .then_some(overrides.dm)
+        .flatten()
+        .map(|m| m.to_cow());
+    let dm_str = dm_cow.as_deref();
+
+    let mut emitted_tid = false;
+    let mut emitted_dm = false;
+
     for (key, value) in context.tags.iter() {
         let Some(key_suffix) = key.strip_prefix(DATADOG_PROPAGATION_TAG_PREFIX) else {
             continue;
         };
 
-        let t_key_suffix = replace_chars(
-            key_suffix,
-            |c| !matches!(c, b'!'..=b'+' | b'-'..=b'<' | b'>'..=b'~'),
-            INVALID_CHAR_REPLACEMENT,
-        );
-        let encoded_value = replace_chars(
-            value,
-            |c| !matches!(c, b' '..=b'+' | b'-'..=b':' | b'<'..=b'}'),
-            INVALID_CHAR_REPLACEMENT,
-        );
-        let encoded_value = encode_tag_value(&encoded_value);
-
-        let entry_size = TRACESTATE_DD_PAIR_SEPARATOR.len()
-            + TRACESTATE_DATADOG_PROPAGATION_TAG_PREFIX.len()
-            + t_key_suffix.len()
-            + 1
-            + encoded_value.len();
-
-        if tags_buffer.len() + entry_size > TRACESTATE_DD_KEY_MAX_LENGTH / 2 {
-            break;
+        if overrides.datadog_injected && key == DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY {
+            emitted_tid = true;
+            if let Some(tid) = tid_str {
+                if !append_single_dd_propagation_tag(key_suffix, tid, tags_buffer) {
+                    return;
+                }
+            }
+            continue;
         }
 
-        tags_buffer.push_str(super::const_concat!(
-            TRACESTATE_DD_PAIR_SEPARATOR,
-            TRACESTATE_DATADOG_PROPAGATION_TAG_PREFIX,
-        ));
-        tags_buffer.push_str(&t_key_suffix);
-        tags_buffer.push_str(":");
-        tags_buffer.push_str(&encoded_value);
+        if let Some(dm) = dm_str {
+            if key == SAMPLING_DECISION_MAKER_TAG_KEY {
+                emitted_dm = true;
+                if !append_single_dd_propagation_tag(key_suffix, dm, tags_buffer) {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        if !append_single_dd_propagation_tag(key_suffix, value, tags_buffer) {
+            return;
+        }
+    }
+
+    if !emitted_tid {
+        if let Some(tid) = tid_str {
+            if !append_single_dd_propagation_tag("tid", tid, tags_buffer) {
+                return;
+            }
+        }
+    }
+
+    if !emitted_dm {
+        if let Some(dm) = dm_str {
+            let _ = append_single_dd_propagation_tag("dm", dm, tags_buffer);
+        }
     }
 }
 
-fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+fn inject_tracestate(
+    context: &InternalInjectSpanContext,
+    carrier: &mut dyn Injector,
+    overrides: InjectOverrides,
+) {
     let mut tracestate = String::with_capacity(256);
     let mut member_count = 1;
 
@@ -493,10 +570,10 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     // Build sampling priority part
     let priority = context.sampling.priority.unwrap_or(priority::USER_KEEP);
     dd_parts.push_str(super::const_concat!(TRACESTATE_SAMPLING_PRIORITY_KEY, ":",));
-    dd_parts.push_str(&priority.to_string());
+    let _ = write!(&mut dd_parts.buf, "{priority}");
 
     // Build origin part if present
-    if let Some(origin) = context.origin.as_ref() {
+    if let Some(origin) = context.origin {
         let origin_encoded = replace_chars(
             origin,
             |c| !matches!(c, b' '..=b'+' | b'-'..=b':' | b'<'..=b'}'),
@@ -547,7 +624,7 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     // Build propagation tags part
     let mut tags_buffer = dd_parts.appender();
 
-    append_dd_propagation_tags(context, &mut tags_buffer);
+    append_dd_propagation_tags(context, overrides, &mut tags_buffer);
 
     // Add tags part to dd_parts if there's room
     if tags_buffer.len() == 0 || dd_parts.len() >= TRACESTATE_DD_KEY_MAX_LENGTH {
@@ -557,7 +634,6 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     let retained_ot = context.ot_member.filter(|ot| {
         context
             .tracestate
-            .as_ref()
             .is_some_and(|tracestate| tracestate.contains_ot(ot))
     });
 
@@ -569,7 +645,7 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
     }
 
     // Add additional tracestate values if present
-    if let Some(ts) = &context.tracestate {
+    if let Some(ts) = context.tracestate {
         for part in ts
             .additional_values(retained_ot)
             .take(TRACESTATE_MAX_MEMBERS - member_count)
@@ -589,12 +665,12 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
 
 /// Extract trace context from a carrier using W3C Trace Context format.
 ///
-/// `DatadogCompositePropagator` calls `try_extract` instead; this is for direct
+/// `DatadogCompositePropagator` calls `try_extract_internal` instead; this is for direct
 /// callers of the public propagation API (`_unstable_propagation`/`test-utils`).
 #[allow(dead_code)]
 pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
-    match try_extract(carrier)? {
-        Ok(context) => Some(context),
+    match try_extract_internal(carrier)? {
+        Ok(context) => Some(context.into_span_context()),
         Err(e) => {
             dd_error!("Propagator (tracecontext): Failed to extract traceparent: {e}");
             None
@@ -602,9 +678,16 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
     }
 }
 
-/// Same as [`extract`], but returns the error instead of logging it. The composite
-/// propagator uses this so it can log once, after checking if another format recovered.
+/// Same as [`extract`], but returns the error instead of logging it.
+#[cfg(test)]
 pub(crate) fn try_extract(carrier: &dyn Extractor) -> Option<Result<SpanContext, Error>> {
+    try_extract_internal(carrier).map(|result| result.map(ExtractedSpanContext::into_span_context))
+}
+
+/// Internal extraction returning compact [`ExtractedSpanContext`].
+pub(crate) fn try_extract_internal(
+    carrier: &dyn Extractor,
+) -> Option<Result<ExtractedSpanContext, Error>> {
     let tp = match carrier.get_all(TRACEPARENT_KEY)?.as_slice() {
         [tp] => tp.trim(),
         [] => return None,
@@ -620,8 +703,8 @@ pub(crate) fn try_extract(carrier: &dyn Extractor) -> Option<Result<SpanContext,
         Ok(traceparent) => {
             dd_debug!("Propagator (tracecontext): traceparent extracted successfully");
 
-            let mut tags = HashMap::new();
-            tags.insert(TRACEPARENT_KEY.to_string(), tp.to_string());
+            let mut tags = PropagationTags::with_capacity(4);
+            tags.insert(Cow::Borrowed(TRACEPARENT_KEY), tp.to_string());
 
             let mut origin = None;
             let mut sampling_priority = traceparent.sampling_priority;
@@ -632,7 +715,7 @@ pub(crate) fn try_extract(carrier: &dyn Extractor) -> Option<Result<SpanContext,
                 if let Ok(tracestate) = Tracestate::from_str(&raw_tracestate) {
                     dd_debug!("Propagator (tracecontext): tracestate header parsed successfully");
 
-                    tags.insert(TRACESTATE_KEY.to_string(), raw_tracestate.clone());
+                    tags.insert(Cow::Borrowed(TRACESTATE_KEY), raw_tracestate);
 
                     // Convert from `t.` to `_dd.p.`
                     if let Some(propagation_tags) = &tracestate.propagation_tags {
@@ -640,14 +723,20 @@ pub(crate) fn try_extract(carrier: &dyn Extractor) -> Option<Result<SpanContext,
                             if let Some(stripped) =
                                 k.strip_prefix(TRACESTATE_DATADOG_PROPAGATION_TAG_PREFIX)
                             {
-                                let nk = format!("{DATADOG_PROPAGATION_TAG_PREFIX}{stripped}");
-                                tags.insert(nk, v.to_string());
+                                let key = match stripped {
+                                    "dm" => Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
+                                    "tid" => Cow::Borrowed(DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY),
+                                    _ => intern_tag_key(&format!(
+                                        "{DATADOG_PROPAGATION_TAG_PREFIX}{stripped}"
+                                    )),
+                                };
+                                tags.insert(key, v.clone());
                             }
                         }
                     }
 
                     if let Some(ref lpid) = tracestate.lower_order_trace_id {
-                        tags.insert(DATADOG_LAST_PARENT_ID_KEY.to_string(), lpid.clone());
+                        tags.insert(Cow::Borrowed(DATADOG_LAST_PARENT_ID_KEY), lpid.clone());
                     }
 
                     origin.clone_from(&tracestate.origin);
@@ -672,7 +761,7 @@ pub(crate) fn try_extract(carrier: &dyn Extractor) -> Option<Result<SpanContext,
                 None
             };
 
-            Some(Ok(SpanContext {
+            Some(Ok(ExtractedSpanContext {
                 trace_id: traceparent.trace_id,
                 span_id: traceparent.span_id,
                 sampling: Sampling {
@@ -706,7 +795,7 @@ fn extract_raw_tracestate(carrier: &dyn Extractor) -> Option<String> {
 fn define_sampling_priority(
     traceparent_sampling_priority: SamplingPriority,
     tracestate_sampling_priority: Option<SamplingPriority>,
-    tags: &mut HashMap<String, String>,
+    tags: &mut PropagationTags,
 ) -> SamplingPriority {
     if let Some(ts_sp) = tracestate_sampling_priority {
         // If the both traceparent and tracestate headers are sampled, keep the tracestate sampling
@@ -724,11 +813,13 @@ fn define_sampling_priority(
     // Use the traceparent
     match traceparent_sampling_priority {
         priority::AUTO_KEEP => tags.insert(
-            SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
+            Cow::Borrowed(SAMPLING_DECISION_MAKER_TAG_KEY),
             mechanism::DEFAULT.to_cow().into_owned(),
         ),
-        priority::AUTO_REJECT => tags.remove(SAMPLING_DECISION_MAKER_TAG_KEY),
-        _ => None,
+        priority::AUTO_REJECT => {
+            tags.remove(SAMPLING_DECISION_MAKER_TAG_KEY);
+        }
+        _ => {}
     };
 
     traceparent_sampling_priority
@@ -861,6 +952,8 @@ pub fn keys() -> &'static [String] {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod test {
+    use std::collections::HashMap;
+
     use crate::core::{
         configuration::{Config, TracePropagationStyle},
         sampling::priority,
