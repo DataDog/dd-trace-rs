@@ -1397,7 +1397,7 @@ pub struct Config {
     otlp_metrics_headers: ConfigItem<Cow<'static, str>>,
     /// OTLP general protocol (fallback for metrics protocol)
     otlp_protocol: ConfigItem<Option<OtlpProtocol>>,
-    /// OTLP metrics timeout in milliseconds
+    /// OTLP metrics timeout in milliseconds (0 = unset, falls back to `otlp_timeout`)
     otlp_metrics_timeout: ConfigItem<u32>,
     /// OTLP general timeout
     otlp_timeout: ConfigItem<u32>,
@@ -1417,7 +1417,7 @@ pub struct Config {
     otlp_logs_headers: ConfigItem<Cow<'static, str>>,
     /// OTLP logs protocol (grpc, http/protobuf, http/json)
     otlp_logs_protocol: ConfigItem<Option<OtlpProtocol>>,
-    /// OTLP logs timeout in milliseconds
+    /// OTLP logs timeout in milliseconds (0 = unset, falls back to `otlp_timeout`)
     otlp_logs_timeout: ConfigItem<u32>,
 }
 
@@ -2641,7 +2641,7 @@ fn default_config() -> Config {
         otlp_protocol: ConfigItem::new(SupportedConfigurations::OTEL_EXPORTER_OTLP_PROTOCOL, None),
         otlp_metrics_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
-            10000u32,
+            0u32,
         ),
         otlp_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TIMEOUT,
@@ -2674,7 +2674,7 @@ fn default_config() -> Config {
         ),
         otlp_logs_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
-            10000u32,
+            0u32,
         ),
     }
 }

@@ -7,6 +7,14 @@
     feature = "logs-grpc",
     feature = "logs-http"
 ))]
+use std::collections::HashMap;
+
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
 use opentelemetry_sdk::Resource;
 
 #[cfg(any(
@@ -126,6 +134,65 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
     matches!(protocol, OtlpProtocol::HttpJson)
 }
 
+/// Per the OTLP spec, only a base endpoint (generic `OTEL_EXPORTER_OTLP_ENDPOINT` or the default)
+/// gets the signal path appended, and only over HTTP. Signal-specific endpoints are used as-is.
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> String {
+    match protocol {
+        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
+            format!("{}{path}", base.trim_end_matches('/'))
+        }
+        OtlpProtocol::Grpc => base.to_string(),
+    }
+}
+
+/// Parses `key1=value1,key2=value2` (the `OTEL_EXPORTER_OTLP_*HEADERS` format), skipping
+/// malformed pairs. Signal-specific headers take precedence over the generic ones when set.
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+pub(crate) fn get_otlp_headers(
+    signal_headers: &str,
+    generic_headers: &str,
+) -> HashMap<String, String> {
+    let headers = if signal_headers.is_empty() {
+        generic_headers
+    } else {
+        signal_headers
+    };
+    headers
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// Converts headers to gRPC metadata, skipping entries that are not valid HTTP/2 headers.
+#[cfg(any(feature = "metrics-grpc", feature = "logs-grpc"))]
+pub(crate) fn headers_to_metadata(
+    headers: &HashMap<String, String>,
+) -> opentelemetry_otlp::tonic_types::metadata::MetadataMap {
+    let header_map = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                hyper::http::HeaderName::from_bytes(k.as_bytes()).ok()?,
+                hyper::http::HeaderValue::from_str(v).ok()?,
+            ))
+        })
+        .collect();
+    opentelemetry_otlp::tonic_types::metadata::MetadataMap::from_headers(header_map)
+}
+
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
     config
@@ -146,7 +213,7 @@ pub(crate) fn get_otlp_metrics_endpoint(
 
     let endpoint = config.otlp_endpoint();
     if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+        return Ok(append_http_signal_path(endpoint, protocol, "/v1/metrics"));
     }
 
     let agent_url = config.trace_agent_url();
@@ -161,7 +228,11 @@ pub(crate) fn get_otlp_metrics_endpoint(
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
     };
 
-    Ok(format!("http://{host}:{port}"))
+    Ok(append_http_signal_path(
+        &format!("http://{host}:{port}"),
+        protocol,
+        "/v1/metrics",
+    ))
 }
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
@@ -193,7 +264,7 @@ pub(crate) fn get_otlp_logs_endpoint(
 
     let endpoint = config.otlp_endpoint();
     if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+        return Ok(append_http_signal_path(endpoint, protocol, "/v1/logs"));
     }
 
     let agent_url = config.trace_agent_url();
@@ -208,7 +279,11 @@ pub(crate) fn get_otlp_logs_endpoint(
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
     };
 
-    Ok(format!("http://{host}:{port}"))
+    Ok(append_http_signal_path(
+        &format!("http://{host}:{port}"),
+        protocol,
+        "/v1/logs",
+    ))
 }
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
@@ -218,4 +293,130 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
         return timeout;
     }
     config.otlp_timeout()
+}
+
+#[cfg(all(
+    test,
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_otlp_headers() {
+        // (signal, generic, expected)
+        let cases: [(&str, &str, &[(&str, &str)]); 4] = [
+            ("", "", &[]),
+            ("", "a=1, b = 2,bad,=x", &[("a", "1"), ("b", "2")]),
+            ("s=1", "a=1", &[("s", "1")]),
+            ("k=v=w", "", &[("k", "v=w")]),
+        ];
+        for (signal, generic, expected) in cases {
+            let expected: HashMap<String, String> = expected
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(
+                get_otlp_headers(signal, generic),
+                expected,
+                "{signal}|{generic}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_headers_to_metadata() {
+        let headers = HashMap::from([
+            ("api-key".to_string(), "secret".to_string()),
+            ("bad key".to_string(), "x".to_string()),
+        ]);
+        let metadata = headers_to_metadata(&headers);
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata.get("api-key").unwrap(), "secret");
+    }
+
+    #[test]
+    fn test_otlp_endpoint_path() {
+        // (protocol, signal endpoint, generic endpoint, expected metrics, expected logs)
+        let cases = [
+            // Signal-specific endpoints are used as-is.
+            (
+                "http/protobuf",
+                "http://c:1/custom",
+                "",
+                "http://c:1/custom",
+                "http://c:1/custom",
+            ),
+            (
+                "http/protobuf",
+                "http://c:1/custom",
+                "http://g:2",
+                "http://c:1/custom",
+                "http://c:1/custom",
+            ),
+            // The generic endpoint is a base: the path is appended over HTTP only.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/logs",
+            ),
+            ("grpc", "", "http://g:2", "http://g:2", "http://g:2"),
+            // Default endpoint.
+            (
+                "http/protobuf",
+                "",
+                "",
+                "http://localhost:4318/v1/metrics",
+                "http://localhost:4318/v1/logs",
+            ),
+            (
+                "grpc",
+                "",
+                "",
+                "http://localhost:4317",
+                "http://localhost:4317",
+            ),
+        ];
+        for (proto, signal, generic, metrics, logs) in cases {
+            let config = Config::builder()
+                .set_otlp_metrics_endpoint(signal.to_string())
+                .set_otlp_logs_endpoint(signal.to_string())
+                .set_otlp_endpoint(generic.to_string())
+                .build();
+            let protocol = proto.parse().unwrap();
+            assert_eq!(
+                get_otlp_metrics_endpoint(&config, &protocol).unwrap(),
+                metrics
+            );
+            assert_eq!(get_otlp_logs_endpoint(&config, &protocol).unwrap(), logs);
+        }
+    }
+
+    #[test]
+    fn test_otlp_timeout_precedence() {
+        // (signal, generic, expected); 0 means unset
+        let cases = [
+            (0, 0, 10000),
+            (0, 3000, 3000),
+            (5000, 3000, 5000),
+            (5000, 0, 5000),
+        ];
+        for (signal, generic, expected) in cases {
+            let mut builder = Config::builder();
+            builder
+                .set_otlp_metrics_timeout(signal)
+                .set_otlp_logs_timeout(signal);
+            if generic != 0 {
+                builder.set_otlp_timeout(generic);
+            }
+            let config = builder.build();
+            assert_eq!(get_otlp_metrics_timeout(&config), expected);
+            assert_eq!(get_otlp_logs_timeout(&config), expected);
+        }
+    }
 }
