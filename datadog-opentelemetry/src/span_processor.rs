@@ -521,6 +521,19 @@ impl DatadogSpanProcessor {
                 );
             }
         }
+        #[cfg(feature = "feature-flags")]
+        if config.remote_config_enabled() && config.enabled() {
+            if let Err(e) = crate::feature_flags::exposures::ExposureWriterWorker::start(
+                &config,
+                crate::feature_flags::state::FlagsState::global(),
+                span_exporter.shared_runtime(),
+            ) {
+                dd_error!(
+                    "ExposureWriterWorker.start: Failed to start exposure writer: {}",
+                    e
+                );
+            }
+        }
         if config.telemetry_enabled() {
             if let Err(e) = TelemetryMetricsCollector::start(
                 registry.clone(),
