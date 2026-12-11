@@ -23,6 +23,7 @@ mod metrics;
 mod opentelemetry_api;
 mod stats;
 mod telemetry_shutdown;
+mod traces_otlp;
 mod tracing_api;
 
 pub async fn with_test_agent_session(
