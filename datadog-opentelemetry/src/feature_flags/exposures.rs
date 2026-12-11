@@ -4,9 +4,11 @@
 //! Exposure writer: sends recorded exposures through the Agent EVP proxy.
 //!
 //! The provider pushes exposures to the [`FlagsState`] queue. This worker
-//! drains it every [`FLUSH_INTERVAL`], deduplicates, and POSTs the batches to
-//! `{agent}/evp_proxy/v2/api/v2/exposures`. Delivery is fire-and-forget: a
-//! failed request is logged and the batch is dropped.
+//! drains it every [`FLUSH_INTERVAL`] and POSTs the batches to
+//! `{agent}/evp_proxy/v2/api/v2/exposures`. Deduplication happens upstream,
+//! before exposures are queued, so everything drained here is sent. Transient
+//! failures are retried a bounded number of times; after that the batch is
+//! logged and dropped.
 
 use std::fmt;
 use std::sync::Arc;
@@ -15,13 +17,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hyper::body::Bytes;
 use hyper::http::uri::PathAndQuery;
-use hyper::{Method, Request, Uri};
+use hyper::{Method, Request, StatusCode, Uri};
 use libdd_capabilities_impl::{HttpClientCapability, NativeCapabilities};
 use libdd_ffe::telemetry::exposures::{
     encode_exposure_batch, ExposureDeduplicator, FfeExposure, FfeExposureBatch,
 };
 use libdd_ffe::telemetry::FfeTelemetryContext;
 use libdd_shared_runtime::{BasicRuntime, SharedRuntime, Worker};
+use thiserror::Error;
+use tokio::time::{interval, sleep, timeout, Interval, MissedTickBehavior};
 
 use crate::core::configuration::Config;
 use crate::feature_flags::state::FlagsState;
@@ -34,7 +38,10 @@ pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const EVP_PAYLOAD_SIZE_LIMIT: usize = 5 << 20;
 
 /// Timeout for a single request to the Agent.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Delays before each retry of a failed send (so up to 3 attempts in total).
+const RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 
 const EXPOSURES_PATH: &str = "/evp_proxy/v2/api/v2/exposures";
 const SUBDOMAIN_HEADER: &str = "X-Datadog-EVP-Subdomain";
@@ -45,19 +52,23 @@ const USER_AGENT: &str = "dd-trace-rs";
 const EXPOSURE_OVERHEAD_BYTES: usize = 256;
 
 /// Error starting the exposure writer.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub(crate) enum ExposureWriterError {
+    /// The configured agent URL could not be parsed.
+    #[error("invalid agent URI")]
     InvalidAgentUri,
+    /// The worker could not be spawned on the shared runtime.
+    #[error("failed to spawn exposure writer: {0}")]
     SpawnFailed(String),
 }
 
-impl fmt::Display for ExposureWriterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidAgentUri => write!(f, "invalid agent URI"),
-            Self::SpawnFailed(msg) => write!(f, "failed to spawn exposure writer: {msg}"),
-        }
-    }
+/// Result of one send attempt.
+enum SendOutcome {
+    Delivered,
+    /// Worth retrying (network error, timeout, 5xx, 429).
+    Retryable(String),
+    /// Retrying cannot help (other 4xx, unbuildable request).
+    Permanent(String),
 }
 
 /// Periodically flushes feature flag exposures to the Agent.
@@ -69,11 +80,12 @@ pub(crate) struct ExposureWriterWorker {
     context: FfeTelemetryContext,
     endpoint: Uri,
     client: NativeCapabilities,
+    /// Never deduplicates: the producer already did before queueing.
     deduplicator: ExposureDeduplicator,
     interval_period: Duration,
     /// Built lazily: `tokio::time::interval` needs a runtime context, and
     /// `start` runs on the caller's thread.
-    interval: Option<tokio::time::Interval>,
+    interval: Option<Interval>,
 }
 
 impl fmt::Debug for ExposureWriterWorker {
@@ -96,13 +108,16 @@ impl ExposureWriterWorker {
             version: config.version().unwrap_or_default().to_string(),
         };
         let worker = Self::new(state, context, &config.trace_agent_url(), FLUSH_INTERVAL)?;
-        worker.state.exposures().set_consumer_active(true);
-        shared_runtime
+        let state = Arc::clone(&worker.state);
+        // The worker lives until the runtime shuts down, so the handle is not kept.
+        let _handle = shared_runtime
             .spawn_worker(worker, false)
-            .map(|_handle| ())
-            .map_err(|e| ExposureWriterError::SpawnFailed(e.to_string()))
+            .map_err(|e| ExposureWriterError::SpawnFailed(e.to_string()))?;
+        state.exposures().set_consumer_active(true);
+        Ok(())
     }
 
+    /// Creates a writer targeting the exposures endpoint under `agent_url`.
     pub(crate) fn new(
         state: Arc<FlagsState>,
         context: FfeTelemetryContext,
@@ -115,21 +130,23 @@ impl ExposureWriterWorker {
             context,
             endpoint,
             client: NativeCapabilities::new_periodic(),
-            deduplicator: ExposureDeduplicator::default(),
+            deduplicator: ExposureDeduplicator::new(0),
             interval_period,
             interval: None,
         })
     }
 
-    async fn flush(&mut self) {
+    /// Drains the queue and sends it; `retry` enables backoff retries.
+    async fn flush(&mut self, retry: bool) {
         let dropped = self.state.exposures().take_dropped();
         if dropped > 0 {
             crate::dd_debug!("ExposureWriter: dropped {dropped} exposures (queue full)");
         }
         let exposures = self.state.exposures().drain();
         for chunk in chunk_exposures(exposures, EVP_PAYLOAD_SIZE_LIMIT) {
+            let count = chunk.len();
             if let Some(payload) = self.encode(chunk) {
-                self.send(payload).await;
+                self.send(payload, count, retry).await;
             }
         }
     }
@@ -148,24 +165,47 @@ impl ExposureWriterWorker {
         }
     }
 
-    async fn send(&self, payload: String) {
-        let request = match build_request(&self.endpoint, payload) {
+    /// Sends `payload`, retrying transient failures when `retry` is set.
+    async fn send(&self, payload: String, count: usize, retry: bool) {
+        let max_retries = if retry { RETRY_BACKOFFS.len() } else { 0 };
+        let mut attempt = 0;
+        loop {
+            match self.attempt(&payload).await {
+                SendOutcome::Delivered => return,
+                SendOutcome::Retryable(reason) if attempt < max_retries => {
+                    crate::dd_debug!("ExposureWriter: send failed ({reason}), retrying");
+                    sleep(RETRY_BACKOFFS[attempt]).await;
+                    attempt += 1;
+                }
+                SendOutcome::Retryable(reason) | SendOutcome::Permanent(reason) => {
+                    crate::dd_warn!(
+                        "ExposureWriter: dropping {count} exposures after {} attempt(s): {reason}",
+                        attempt + 1
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn attempt(&self, payload: &str) -> SendOutcome {
+        let request = match build_request(&self.endpoint, payload.to_owned()) {
             Ok(request) => request,
-            Err(e) => {
-                crate::dd_debug!("ExposureWriter: failed to build request: {e}");
-                return;
-            }
+            Err(e) => return SendOutcome::Permanent(format!("failed to build request: {e}")),
         };
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.client.request(request)).await {
-            Ok(Ok(response)) if response.status().is_success() => {}
+        match timeout(REQUEST_TIMEOUT, self.client.request(request)).await {
             Ok(Ok(response)) => {
-                crate::dd_warn!(
-                    "ExposureWriter: agent rejected exposures with status {}",
-                    response.status()
-                );
+                let status = response.status();
+                if status.is_success() {
+                    SendOutcome::Delivered
+                } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                    SendOutcome::Retryable(format!("agent returned status {status}"))
+                } else {
+                    SendOutcome::Permanent(format!("agent rejected exposures with status {status}"))
+                }
             }
-            Ok(Err(e)) => crate::dd_debug!("ExposureWriter: sending exposures failed: {e}"),
-            Err(_) => crate::dd_debug!("ExposureWriter: sending exposures timed out"),
+            Ok(Err(e)) => SendOutcome::Retryable(format!("request failed: {e}")),
+            Err(_) => SendOutcome::Retryable("request timed out".to_string()),
         }
     }
 }
@@ -173,21 +213,23 @@ impl ExposureWriterWorker {
 #[async_trait]
 impl Worker for ExposureWriterWorker {
     async fn run(&mut self) {
-        self.flush().await;
+        self.flush(true).await;
     }
 
     async fn trigger(&mut self) {
         let period = self.interval_period;
         let interval = self.interval.get_or_insert_with(|| {
-            let mut interval = tokio::time::interval(period);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut interval = interval(period);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             interval
         });
         interval.tick().await;
     }
 
     async fn shutdown(&mut self) {
-        self.flush().await;
+        // Single attempt: shutdown must stay fast.
+        self.flush(false).await;
+        self.state.exposures().set_consumer_active(false);
     }
 }
 
@@ -196,7 +238,12 @@ impl Worker for ExposureWriterWorker {
 fn exposures_uri(agent_url: &str) -> Option<Uri> {
     let base = libdd_common::parse_uri(agent_url).ok()?;
     let mut parts = base.into_parts();
-    parts.path_and_query = Some(PathAndQuery::from_static(EXPOSURES_PATH));
+    let prefix = parts
+        .path_and_query
+        .as_ref()
+        .map_or("", PathAndQuery::path)
+        .trim_end_matches('/');
+    parts.path_and_query = Some(PathAndQuery::try_from(format!("{prefix}{EXPOSURES_PATH}")).ok()?);
     Uri::from_parts(parts).ok()
 }
 
@@ -276,18 +323,24 @@ mod tests {
 
     /// Serves `count` requests with 202 and reports each one on the channel.
     fn mock_agent(count: usize) -> (String, mpsc::Receiver<Captured>) {
+        mock_agent_with(vec![202; count])
+    }
+
+    /// Serves one request per entry of `statuses`, answering with that status.
+    fn mock_agent_with(statuses: Vec<u16>) -> (String, mpsc::Receiver<Captured>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("addr"));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for _ in 0..count {
+            for status in statuses {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
                 let captured = read_request(&mut stream);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
+                let _ = stream.write_all(response.as_bytes());
                 let _ = tx.send(captured);
             }
         });
@@ -346,11 +399,14 @@ mod tests {
             uri.to_string(),
             "http://localhost:8126/evp_proxy/v2/api/v2/exposures"
         );
+        let uri = exposures_uri("http://host:8126/prefix/").expect("uri");
+        assert_eq!(uri.path(), "/prefix/evp_proxy/v2/api/v2/exposures");
+        assert_eq!(uri.authority().map(|a| a.as_str()), Some("host:8126"));
         assert!(exposures_uri("unix:///var/run/datadog/apm.socket").is_some());
     }
 
     #[tokio::test]
-    async fn flushes_and_deduplicates_across_flushes() {
+    async fn flushes_and_sends_everything_it_is_given() {
         let (url, rx) = mock_agent(2);
         let state = Arc::new(FlagsState::new());
         state.exposures().set_consumer_active(true);
@@ -380,18 +436,60 @@ mod tests {
             "gold"
         );
 
-        // Identical exposure is deduplicated; a different subject is sent.
+        // The writer does not deduplicate: an identical exposure is sent again.
         state.exposures().push(exposure("flag", "user"));
         worker.run().await;
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-        state.exposures().push(exposure("flag", "other"));
-        worker.shutdown().await;
         let second = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("second request");
         let body: serde_json::Value = serde_json::from_str(&second.body).expect("json");
         assert_eq!(body["exposures"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["exposures"][0]["subject"]["id"], "other");
+        assert_eq!(body["exposures"][0]["subject"]["id"], "user");
+    }
+
+    #[tokio::test]
+    async fn retries_server_errors_then_delivers() {
+        let (url, rx) = mock_agent_with(vec![503, 200]);
+        let state = Arc::new(FlagsState::new());
+        state.exposures().set_consumer_active(true);
+        let mut worker =
+            ExposureWriterWorker::new(Arc::clone(&state), context(), &url, FLUSH_INTERVAL)
+                .expect("worker");
+        state.exposures().push(exposure("flag", "user"));
+        worker.run().await;
+        let first = rx.recv_timeout(Duration::from_secs(5)).expect("first");
+        let second = rx.recv_timeout(Duration::from_secs(5)).expect("retry");
+        assert_eq!(first.body, second.body);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_client_errors() {
+        let (url, rx) = mock_agent_with(vec![400, 200]);
+        let state = Arc::new(FlagsState::new());
+        state.exposures().set_consumer_active(true);
+        let mut worker =
+            ExposureWriterWorker::new(Arc::clone(&state), context(), &url, FLUSH_INTERVAL)
+                .expect("worker");
+        state.exposures().push(exposure("flag", "user"));
+        worker.run().await;
+        rx.recv_timeout(Duration::from_secs(5)).expect("first");
+        assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_once_without_retry_and_deactivates_consumer() {
+        let (url, rx) = mock_agent_with(vec![503, 200]);
+        let state = Arc::new(FlagsState::new());
+        state.exposures().set_consumer_active(true);
+        let mut worker =
+            ExposureWriterWorker::new(Arc::clone(&state), context(), &url, FLUSH_INTERVAL)
+                .expect("worker");
+        state.exposures().push(exposure("flag", "user"));
+        worker.shutdown().await;
+        rx.recv_timeout(Duration::from_secs(5)).expect("first");
+        assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err());
+        assert!(!state.exposures().consumer_active());
     }
 
     #[tokio::test]
@@ -406,7 +504,7 @@ mod tests {
         )
         .expect("worker");
         state.exposures().push(exposure("flag", "user"));
-        worker.run().await;
+        worker.shutdown().await;
         assert!(state.exposures().drain().is_empty());
     }
 }
