@@ -14,6 +14,7 @@ use crate::{
         configuration::Config, constants::SAMPLING_DECISION_MAKER_TAG_KEY,
         sampling::SamplingDecision,
     },
+    otlp_utils::traces,
     propagation::tracecontext::{ot_extract_rv, ot_sanitize, ot_set_rv_th},
     sampling::{DatadogSampler, OtelSamplingData, SamplingRule, SamplingRulesCallback},
     span_processor::{RegisterTracePropagationResult, TracePropagationData},
@@ -51,6 +52,7 @@ pub struct Sampler {
     resource: Arc<RwLock<Resource>>,
     trace_registry: Option<TraceRegistry>,
     cfg: Arc<Config>,
+    otel_semantics: bool,
 }
 
 impl Sampler {
@@ -71,6 +73,7 @@ impl Sampler {
         let rules = SamplingRule::from_configs(cfg.effective_initial_rules());
         let sampler = DatadogSampler::new(rules, cfg.trace_rate_limit());
         Self {
+            otel_semantics: traces::otel_semantics(&cfg),
             cfg,
             sampler,
             resource,
@@ -133,7 +136,8 @@ impl ShouldSample for Sampler {
             span_kind.clone(),
             attributes,
             self.resource.as_ref(),
-        );
+        )
+        .with_otel_semantics(self.otel_semantics);
         let result = self.sampler.sample(&data);
         let trace_propagation_data = if let Some(trace_root_info) =
             result.get_trace_root_sampling_info()

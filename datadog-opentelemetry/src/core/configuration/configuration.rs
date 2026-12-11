@@ -2893,6 +2893,13 @@ impl ConfigBuilder {
             }
         }
 
+        // OTel semantics classify client 4xx and 5xx responses as errors; changing the default
+        // keeps any value set by the user.
+        if crate::otlp_utils::traces::otel_semantics(&config) {
+            config.trace_http_client_error_statuses.default_value =
+                HttpErrorStatuses::range(400..=599);
+        }
+
         // resolve dogstatsd_agent_url
         // this will send the the config through telemetry with `calculated` origin.
         if config.dogstatsd_agent_url.value().is_empty() {
