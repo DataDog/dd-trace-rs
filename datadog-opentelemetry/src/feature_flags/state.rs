@@ -1,0 +1,263 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! Process-wide feature flag state shared between the Remote Config client,
+//! the OpenFeature provider and the exposure writer.
+//!
+//! Remote Config writes the current flag configuration, the provider reads it
+//! on every evaluation and pushes exposures, and the exposure writer drains
+//! them. Everything here is cheap to read and never blocks an evaluation on
+//! I/O.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use arc_swap::ArcSwapOption;
+use libdd_ffe::rules_based::Configuration;
+use libdd_ffe::telemetry::exposures::FfeExposure;
+use tokio::sync::watch;
+
+/// Default time the provider waits for a first configuration during
+/// `initialize`. Matches `DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS`
+/// in the other tracers.
+pub(crate) const DEFAULT_INITIALIZATION_TIMEOUT: Duration = Duration::from_millis(10_000);
+
+/// Upper bound on exposures buffered between two writer flushes. Further
+/// exposures are dropped (and counted) rather than growing memory unbounded.
+pub(crate) const EXPOSURE_QUEUE_CAPACITY: usize = 16_384;
+
+static GLOBAL: LazyLock<Arc<FlagsState>> = LazyLock::new(|| Arc::new(FlagsState::new()));
+
+/// A flag configuration applied from one Remote Config file.
+pub(crate) struct FlagsSnapshot {
+    /// The compiled flag configuration used for evaluation.
+    pub(crate) configuration: Configuration,
+    /// Remote Config path the configuration came from. A removal only clears
+    /// the configuration when it names this path (see [`FlagsState::remove`]).
+    pub(crate) path: String,
+}
+
+/// Settings resolved from the tracer configuration when the tracer starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlagsSettings {
+    /// Whether exposures are recorded and sent to Datadog.
+    pub(crate) exposures_enabled: bool,
+    /// How long `initialize` waits for a first configuration.
+    pub(crate) initialization_timeout: Duration,
+}
+
+impl Default for FlagsSettings {
+    fn default() -> Self {
+        Self {
+            exposures_enabled: true,
+            initialization_timeout: DEFAULT_INITIALIZATION_TIMEOUT,
+        }
+    }
+}
+
+/// Shared feature flag state. Use [`FlagsState::global`] outside tests.
+pub(crate) struct FlagsState {
+    snapshot: ArcSwapOption<FlagsSnapshot>,
+    /// Incremented on every apply/remove so waiters can observe changes.
+    generation: watch::Sender<u64>,
+    settings: Mutex<FlagsSettings>,
+    exposures: ExposureQueue,
+}
+
+impl FlagsState {
+    pub(crate) fn new() -> Self {
+        Self {
+            snapshot: ArcSwapOption::empty(),
+            generation: watch::Sender::new(0),
+            settings: Mutex::new(FlagsSettings::default()),
+            exposures: ExposureQueue::new(EXPOSURE_QUEUE_CAPACITY),
+        }
+    }
+
+    /// The process-wide state wired to the tracer.
+    pub(crate) fn global() -> Arc<FlagsState> {
+        Arc::clone(&GLOBAL)
+    }
+
+    /// The configuration currently in effect, if any.
+    pub(crate) fn current(&self) -> Option<Arc<FlagsSnapshot>> {
+        self.snapshot.load_full()
+    }
+
+    /// Installs a configuration received from `path`, replacing any previous one.
+    pub(crate) fn apply(&self, path: &str, configuration: Configuration) {
+        self.snapshot.store(Some(Arc::new(FlagsSnapshot {
+            configuration,
+            path: path.to_string(),
+        })));
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Clears the configuration if it came from `path`, and returns whether it did.
+    ///
+    /// A replacement can be delivered as add(new) followed by remove(old), so
+    /// a removal for any other path must leave the current configuration in place.
+    pub(crate) fn remove(&self, path: &str) -> bool {
+        let previous = self.snapshot.rcu(|current| match current {
+            Some(snapshot) if snapshot.path == path => None,
+            other => other.clone(),
+        });
+        let removed = previous.is_some_and(|snapshot| snapshot.path == path);
+        if removed {
+            self.generation.send_modify(|g| *g = g.wrapping_add(1));
+        }
+        removed
+    }
+
+    /// Waits until a configuration is available, or `timeout` elapses.
+    /// Returns whether a configuration is available.
+    pub(crate) async fn wait_for_configuration(&self, timeout: Duration) -> bool {
+        let mut rx = self.generation.subscribe();
+        let wait = rx.wait_for(|_| self.snapshot.load().is_some());
+        let ready = matches!(tokio::time::timeout(timeout, wait).await, Ok(Ok(_)));
+        ready
+    }
+
+    pub(crate) fn settings(&self) -> FlagsSettings {
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_settings(&self, settings: FlagsSettings) {
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+    }
+
+    /// Queue of exposures waiting to be sent by the exposure writer.
+    pub(crate) fn exposures(&self) -> &ExposureQueue {
+        &self.exposures
+    }
+}
+
+/// Bounded buffer of exposures between the provider and the exposure writer.
+pub(crate) struct ExposureQueue {
+    buffer: Mutex<Vec<FfeExposure>>,
+    capacity: usize,
+    dropped: AtomicU64,
+    /// Set by the exposure writer once it runs. Until then the provider does
+    /// not record exposures, so nothing accumulates without a consumer.
+    consumer_active: AtomicBool,
+}
+
+impl ExposureQueue {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            buffer: Mutex::new(Vec::new()),
+            capacity,
+            dropped: AtomicU64::new(0),
+            consumer_active: AtomicBool::new(false),
+        }
+    }
+
+    /// Adds an exposure, dropping it if the queue is full or no writer runs.
+    pub(crate) fn push(&self, exposure: FfeExposure) {
+        if !self.consumer_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.len() >= self.capacity {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        buffer.push(exposure);
+    }
+
+    /// Takes every buffered exposure.
+    pub(crate) fn drain(&self) -> Vec<FfeExposure> {
+        std::mem::take(&mut *self.buffer.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Returns and resets the number of exposures dropped because the queue was full.
+    pub(crate) fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::Relaxed)
+    }
+
+    /// Marks whether an exposure writer consumes this queue.
+    pub(crate) fn set_consumer_active(&self, active: bool) {
+        self.consumer_active.store(active, Ordering::Relaxed);
+    }
+
+    pub(crate) fn consumer_active(&self) -> bool {
+        self.consumer_active.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libdd_ffe::rules_based::UniversalFlagConfig;
+
+    fn empty_configuration() -> Configuration {
+        let ufc = UniversalFlagConfig::from_json(
+            br#"{"createdAt":"2024-01-01T00:00:00Z","format":"SERVER","environment":{"name":"test"},"flags":{}}"#
+                .to_vec(),
+        )
+        .expect("valid UFC");
+        Configuration::from_server_response(ufc)
+    }
+
+    fn exposure(flag: &str) -> FfeExposure {
+        FfeExposure {
+            timestamp_ms: 1,
+            flag_key: flag.to_string(),
+            subject_id: "user".to_string(),
+            subject_attributes_json: "{}".to_string(),
+            allocation_key: "alloc".to_string(),
+            variant: "on".to_string(),
+            serial_id: None,
+            features_json: String::new(),
+        }
+    }
+
+    #[test]
+    fn apply_then_remove_same_path_clears() {
+        let state = FlagsState::new();
+        state.apply("datadog/2/FFE_FLAGS/a/config", empty_configuration());
+        assert!(state.current().is_some());
+        assert!(state.remove("datadog/2/FFE_FLAGS/a/config"));
+        assert!(state.current().is_none());
+    }
+
+    #[test]
+    fn remove_other_path_keeps_current() {
+        let state = FlagsState::new();
+        state.apply("datadog/2/FFE_FLAGS/new/config", empty_configuration());
+        assert!(!state.remove("datadog/2/FFE_FLAGS/old/config"));
+        assert_eq!(
+            state.current().map(|s| s.path.clone()).as_deref(),
+            Some("datadog/2/FFE_FLAGS/new/config")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_configuration_times_out_then_succeeds() {
+        let state = Arc::new(FlagsState::new());
+        assert!(!state.wait_for_configuration(Duration::from_millis(10)).await);
+
+        let waiter = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { state.wait_for_configuration(Duration::from_secs(5)).await })
+        };
+        state.apply("p", empty_configuration());
+        assert!(waiter.await.expect("join"));
+    }
+
+    #[test]
+    fn exposure_queue_requires_consumer_and_is_bounded() {
+        let queue = ExposureQueue::new(2);
+        queue.push(exposure("ignored"));
+        assert!(queue.drain().is_empty());
+
+        queue.set_consumer_active(true);
+        queue.push(exposure("a"));
+        queue.push(exposure("b"));
+        queue.push(exposure("c"));
+        assert_eq!(queue.drain().len(), 2);
+        assert_eq!(queue.take_dropped(), 1);
+        assert_eq!(queue.take_dropped(), 0);
+    }
+}
