@@ -2055,6 +2055,12 @@ impl Config {
         *self.otlp_metrics_timeout.value()
     }
 
+    /// Whether the OTLP metrics timeout was not set explicitly (so `otlp_timeout` applies).
+    #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+    pub(crate) fn otlp_metrics_timeout_is_default(&self) -> bool {
+        self.otlp_metrics_timeout.is_default_value()
+    }
+
     /// Returns the OTLP timeout in milliseconds (fallback for metrics if metrics timeout is not
     /// set).
     pub fn otlp_timeout(&self) -> u32 {
@@ -2099,6 +2105,12 @@ impl Config {
     /// Returns the OTLP logs timeout in milliseconds.
     pub fn otlp_logs_timeout(&self) -> u32 {
         *self.otlp_logs_timeout.value()
+    }
+
+    /// Whether the OTLP logs timeout was not set explicitly (so `otlp_timeout` applies).
+    #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+    pub(crate) fn otlp_logs_timeout_is_default(&self) -> bool {
+        self.otlp_logs_timeout.is_default_value()
     }
 
     /// Returns whether partial trace flushing is enabled.

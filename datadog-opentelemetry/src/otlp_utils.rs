@@ -166,11 +166,10 @@ pub(crate) fn get_otlp_metrics_endpoint(
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_metrics_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_metrics_timeout();
-    if timeout != 0 {
-        return timeout;
+    if config.otlp_metrics_timeout_is_default() {
+        return config.otlp_timeout();
     }
-    config.otlp_timeout()
+    config.otlp_metrics_timeout()
 }
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
@@ -213,9 +212,46 @@ pub(crate) fn get_otlp_logs_endpoint(
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_logs_timeout();
-    if timeout != 0 {
-        return timeout;
+    if config.otlp_logs_timeout_is_default() {
+        return config.otlp_timeout();
     }
-    config.otlp_timeout()
+    config.otlp_logs_timeout()
+}
+
+#[cfg(all(
+    test,
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_otlp_timeout_precedence() {
+        // (signal, generic, expected); None means unset
+        let cases = [
+            (None, None, 10000),
+            (None, Some(3000), 3000),
+            (Some(5000), Some(3000), 5000),
+            (Some(5000), None, 5000),
+            // An explicit signal value equal to the default still beats the generic one.
+            (Some(10000), Some(3000), 10000),
+        ];
+        for (signal, generic, expected) in cases {
+            let mut builder = Config::builder();
+            if let Some(signal) = signal {
+                builder
+                    .set_otlp_metrics_timeout(signal)
+                    .set_otlp_logs_timeout(signal);
+            }
+            if let Some(generic) = generic {
+                builder.set_otlp_timeout(generic);
+            }
+            let config = builder.build();
+            assert_eq!(get_otlp_metrics_timeout(&config), expected);
+            assert_eq!(get_otlp_logs_timeout(&config), expected);
+        }
+    }
 }
