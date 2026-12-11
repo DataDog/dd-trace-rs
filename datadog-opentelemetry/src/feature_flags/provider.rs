@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libdd_ffe::rules_based::{
-    self as ffe, Assignment, AssignmentReason, AssignmentValue, Attribute, EvaluationOptions,
-    FeatureValue, Str,
+    self as ffe, Assignment, AssignmentReason, AssignmentValue, Attribute,
+    EvaluationError as FfeError, EvaluationOptions, FeatureValue, Str,
 };
 use libdd_ffe::telemetry::exposures::FfeExposure;
 use libdd_ffe::ExpectedFlagType;
@@ -34,13 +34,19 @@ const ALLOCATION_KEY_METADATA: &str = "allocation_key";
 /// Split feature destination that routes a feature to exposure events.
 const EXPOSURE_DESTINATION: &str = "EXPOSURE";
 
-const STATUS_NOT_READY: u8 = 0;
-const STATUS_ERROR: u8 = 2;
+/// `initialize` has not completed.
+const INIT_PENDING: u8 = 0;
+/// `initialize` completed with a configuration.
+const INIT_READY: u8 = 1;
+/// `initialize` completed without a configuration.
+const INIT_FAILED: u8 = 2;
 
 /// OpenFeature provider that evaluates Datadog feature flags.
 ///
 /// Flag configurations come from Remote Config, so the tracer must be
-/// initialized for evaluations to succeed. Before a configuration arrives,
+/// initialized before this provider is registered. If the tracer, Remote
+/// Config or feature flags are disabled, `initialize` fails at once instead
+/// of waiting for a configuration that cannot arrive. Before a configuration arrives,
 /// evaluations fail with `PROVIDER_NOT_READY` and OpenFeature returns the
 /// caller's default.
 ///
@@ -53,7 +59,7 @@ const STATUS_ERROR: u8 = 2;
 pub struct DatadogFlagsProvider {
     state: Arc<FlagsState>,
     metadata: ProviderMetadata,
-    /// Outcome of `initialize` (`STATUS_*`); a present configuration always
+    /// Outcome of `initialize` (`INIT_*`); a present configuration always
     /// wins in [`FeatureProvider::status`].
     init_status: AtomicU8,
 }
@@ -74,8 +80,33 @@ impl DatadogFlagsProvider {
         Self {
             state,
             metadata: ProviderMetadata::new(PROVIDER_NAME),
-            init_status: AtomicU8::new(STATUS_NOT_READY),
+            init_status: AtomicU8::new(INIT_PENDING),
         }
+    }
+
+    /// Waits for a first configuration, unless none can be delivered.
+    async fn wait_for_configuration(&self) -> bool {
+        if self.state.load().is_some() {
+            return true;
+        }
+        let settings = self.state.settings();
+        if !settings.delivery_active {
+            crate::dd_warn!(
+                "Feature flags: no flag configuration can be delivered (tracer not initialized, \
+                 or tracing, Remote Configuration or DD_FEATURE_FLAGS_ENABLED disabled); \
+                 evaluations return their default values"
+            );
+            return false;
+        }
+        let timeout = settings.initialization_timeout;
+        let ready = self.state.wait_for_configuration(timeout).await;
+        if !ready {
+            crate::dd_debug!(
+                "Feature flags: no configuration received within {:?}; provider in error state",
+                timeout
+            );
+        }
+        ready
     }
 
     fn evaluate<T>(
@@ -85,9 +116,9 @@ impl DatadogFlagsProvider {
         expected: ExpectedFlagType,
         convert: fn(&AssignmentValue) -> Option<T>,
     ) -> EvaluationResult<ResolutionDetails<T>> {
-        let snapshot = self
-            .state
-            .current()
+        let guard = self.state.load();
+        let snapshot = guard
+            .as_ref()
             .ok_or_else(|| error(EvaluationErrorCode::ProviderNotReady, "no configuration"))?;
         let subject = Subject::from_context(context);
         let ffe_context = subject.to_ffe();
@@ -98,12 +129,6 @@ impl DatadogFlagsProvider {
             ffe::now(),
             EvaluationOptions::default(),
         );
-        // Prerequisites are reported even when the root evaluation fails.
-        for record in &trace.evaluations {
-            if let (true, Ok(assignment)) = (record.exposure_eligible, &record.result) {
-                self.record_exposure(&record.flag_key, assignment, &subject);
-            }
-        }
         let assignment = trace.result.map_err(|e| map_error(&e))?;
         let value = convert(&assignment.value).ok_or_else(|| {
             error(
@@ -111,17 +136,22 @@ impl DatadogFlagsProvider {
                 "assignment value does not match the requested type",
             )
         })?;
+        // Prerequisites on the served assignment's path are exposed too, but
+        // only once the caller actually receives the value.
+        for record in &trace.evaluations {
+            if let (true, Ok(dependency)) = (record.exposure_eligible, &record.result) {
+                self.record_exposure(&record.flag_key, dependency, &subject);
+            }
+        }
         self.record_exposure(flag_key, &assignment, &subject);
         Ok(resolution(value, &assignment))
     }
 
     /// Queues an exposure when the assignment asks for one and a writer runs.
+    /// The writer only runs when exposures are enabled.
     fn record_exposure(&self, flag_key: &str, assignment: &Assignment, subject: &Subject<'_>) {
         let queue = self.state.exposures();
-        if !assignment.do_log
-            || !self.state.settings().exposures_enabled
-            || !queue.consumer_active()
-        {
+        if !assignment.do_log || !queue.consumer_active() {
             return;
         }
         queue.push(FfeExposure {
@@ -141,29 +171,19 @@ impl DatadogFlagsProvider {
 #[async_trait]
 impl FeatureProvider for DatadogFlagsProvider {
     async fn initialize(&mut self, _context: &EvaluationContext) {
-        let timeout = self.state.settings().initialization_timeout;
-        let status = if self.state.wait_for_configuration(timeout).await {
+        let outcome = if self.wait_for_configuration().await {
             crate::dd_debug!("Feature flags: provider initialized with a configuration");
-            ProviderStatus::Ready
+            INIT_READY
         } else {
-            crate::dd_debug!(
-                "Feature flags: no configuration received within {:?}; provider in error state",
-                timeout
-            );
-            ProviderStatus::Error
+            INIT_FAILED
         };
-        let raw = if status == ProviderStatus::Ready {
-            STATUS_NOT_READY
-        } else {
-            STATUS_ERROR
-        };
-        self.init_status.store(raw, Ordering::Relaxed);
+        self.init_status.store(outcome, Ordering::Relaxed);
     }
 
     fn status(&self) -> ProviderStatus {
-        if self.state.current().is_some() {
+        if self.state.load().is_some() {
             ProviderStatus::Ready
-        } else if self.init_status.load(Ordering::Relaxed) == STATUS_ERROR {
+        } else if self.init_status.load(Ordering::Relaxed) == INIT_FAILED {
             ProviderStatus::Error
         } else {
             ProviderStatus::NotReady
@@ -304,17 +324,18 @@ fn error(code: EvaluationErrorCode, message: impl Into<String>) -> EvaluationErr
     }
 }
 
-fn map_error(err: &ffe::EvaluationError) -> EvaluationError {
-    use ffe::EvaluationError as E;
+fn map_error(err: &FfeError) -> EvaluationError {
     let code = match err {
-        E::TypeMismatch { .. } => EvaluationErrorCode::TypeMismatch,
-        E::ConfigurationParseError | E::FlagConfigurationInvalid => EvaluationErrorCode::ParseError,
-        E::ConfigurationMissing => EvaluationErrorCode::ProviderNotReady,
-        E::FlagUnrecognizedOrDisabled => EvaluationErrorCode::FlagNotFound,
-        E::TargetingKeyMissing => EvaluationErrorCode::TargetingKeyMissing,
-        E::InvalidContext => EvaluationErrorCode::InvalidContext,
-        E::FlagDisabled => EvaluationErrorCode::General("FLAG_DISABLED".to_string()),
-        E::DefaultAllocationNull => {
+        FfeError::TypeMismatch { .. } => EvaluationErrorCode::TypeMismatch,
+        FfeError::ConfigurationParseError | FfeError::FlagConfigurationInvalid => {
+            EvaluationErrorCode::ParseError
+        }
+        FfeError::ConfigurationMissing => EvaluationErrorCode::ProviderNotReady,
+        FfeError::FlagUnrecognizedOrDisabled => EvaluationErrorCode::FlagNotFound,
+        FfeError::TargetingKeyMissing => EvaluationErrorCode::TargetingKeyMissing,
+        FfeError::InvalidContext => EvaluationErrorCode::InvalidContext,
+        FfeError::FlagDisabled => EvaluationErrorCode::General("FLAG_DISABLED".to_string()),
+        FfeError::DefaultAllocationNull => {
             EvaluationErrorCode::General("DEFAULT_ALLOCATION_NULL".to_string())
         }
         _ => EvaluationErrorCode::General("GENERAL".to_string()),
@@ -379,9 +400,9 @@ mod tests {
     const UFC: &str = include_str!("testdata/ufc-config.json");
     const DEPENDENT_UFC: &str = include_str!("testdata/dependent-flags-ufc-config.json");
 
-    fn config(json: &str) -> Configuration {
+    fn config(json: &str) -> Arc<Configuration> {
         let ufc = UniversalFlagConfig::from_json(json.as_bytes().to_vec()).expect("valid UFC");
-        Configuration::from_server_response(ufc)
+        Arc::new(Configuration::from_server_response(ufc))
     }
 
     fn provider_with(json: &str) -> (DatadogFlagsProvider, Arc<FlagsState>) {
@@ -404,7 +425,7 @@ mod tests {
     async fn not_ready_then_ready_then_recovery() {
         let state = Arc::new(FlagsState::new());
         state.set_settings(FlagsSettings {
-            exposures_enabled: true,
+            delivery_active: true,
             initialization_timeout: Duration::from_millis(20),
         });
         let mut p = DatadogFlagsProvider::with_state(Arc::clone(&state));
@@ -423,6 +444,40 @@ mod tests {
         // Removal returns to the error state.
         state.remove("path");
         assert_eq!(p.status(), ProviderStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn initialize_fails_fast_when_delivery_is_inactive() {
+        let state = Arc::new(FlagsState::new());
+        state.set_settings(FlagsSettings {
+            delivery_active: false,
+            initialization_timeout: Duration::from_secs(60),
+        });
+        let mut p = DatadogFlagsProvider::with_state(Arc::clone(&state));
+        let started = std::time::Instant::now();
+        p.initialize(&EvaluationContext::default()).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(p.status(), ProviderStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn initialize_waits_for_late_configuration() {
+        let state = Arc::new(FlagsState::new());
+        state.set_settings(FlagsSettings {
+            delivery_active: true,
+            initialization_timeout: Duration::from_secs(5),
+        });
+        let mut p = DatadogFlagsProvider::with_state(Arc::clone(&state));
+        let apply = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                state.apply("path", config(UFC));
+            })
+        };
+        p.initialize(&EvaluationContext::default()).await;
+        apply.await.unwrap();
+        assert_eq!(p.status(), ProviderStatus::Ready);
     }
 
     #[tokio::test]
@@ -547,14 +602,21 @@ mod tests {
         assert_eq!(e.subject_attributes_json, r#"{"tier":"gold"}"#);
         assert!(e.features_json.is_empty());
 
-        // Exposures disabled by settings.
-        state.set_settings(FlagsSettings {
-            exposures_enabled: false,
-            ..FlagsSettings::default()
-        });
+        // The same exposure is not recorded twice.
         p.resolve_string_value("experiment-flag", &ctx)
             .await
             .unwrap();
+        assert!(state.exposures().drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_mismatch_records_no_exposure() {
+        let (p, state) = provider_with(DEPENDENT_UFC);
+        state.exposures().set_consumer_active(true);
+        let err = p
+            .resolve_bool_value("dependent-direct-root", &ctx("s"))
+            .await;
+        assert!(err.is_err());
         assert!(state.exposures().drain().is_empty());
     }
 

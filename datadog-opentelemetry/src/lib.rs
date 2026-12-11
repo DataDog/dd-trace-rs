@@ -417,12 +417,16 @@ use opentelemetry::{Key, KeyValue, Value};
 use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
 use opentelemetry_semantic_conventions::resource::{DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_NAME};
 
+#[cfg(feature = "feature-flags")]
+use crate::feature_flags::state::{FlagsSettings, FlagsState};
 use crate::{
     core::configuration::{Config, RemoteConfigUpdate},
     sampler::Sampler,
     span_processor::{DatadogSpanProcessor, TraceRegistry},
     text_map_propagator::DatadogPropagator,
 };
+#[cfg(feature = "feature-flags")]
+use std::time::Duration;
 
 /// Datadog telemetry handle
 ///
@@ -706,11 +710,11 @@ pub fn tracing() -> DatadogTracingBuilder {
 /// Publishes the feature flag settings resolved from `config` to the shared flags state.
 #[cfg(feature = "feature-flags")]
 fn configure_feature_flags(config: &Config) {
-    use crate::feature_flags::state::{FlagsSettings, FlagsState};
-
     FlagsState::global().set_settings(FlagsSettings {
-        exposures_enabled: config.feature_flags_exposures_enabled(),
-        initialization_timeout: std::time::Duration::from_millis(u64::from(
+        delivery_active: config.enabled()
+            && config.remote_config_enabled()
+            && config.feature_flags_enabled(),
+        initialization_timeout: Duration::from_millis(u64::from(
             config.feature_flags_initialization_timeout_ms(),
         )),
     });

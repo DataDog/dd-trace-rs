@@ -117,27 +117,16 @@ impl RemoteConfigContent for ApmTracingConfig {
 ///
 /// libdd-ffe is built without its own remote-config integration (its
 /// `libdd-remote-config` is a different crate from ours), so the payload is
-/// parsed here. The validated JSON is kept and compiled into a
-/// [`FfeConfiguration`] on apply, because `Configuration` is not `Clone`.
+/// parsed here, once, into a shared compiled configuration.
 #[cfg(feature = "feature-flags")]
 pub(crate) struct FfeFlagsConfig {
-    json: Vec<u8>,
+    configuration: Arc<FfeConfiguration>,
 }
 
 #[cfg(feature = "feature-flags")]
 impl fmt::Debug for FfeFlagsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FfeFlagsConfig")
-            .field("len", &self.json.len())
-            .finish()
-    }
-}
-
-#[cfg(feature = "feature-flags")]
-impl FfeFlagsConfig {
-    fn compile(&self) -> Result<FfeConfiguration, serde_json::Error> {
-        UniversalFlagConfig::from_json(self.json.clone())
-            .map(FfeConfiguration::from_server_response)
+        f.debug_struct("FfeFlagsConfig").finish_non_exhaustive()
     }
 }
 
@@ -146,10 +135,9 @@ impl RemoteConfigContent for FfeFlagsConfig {
     const PRODUCT: RemoteConfigProduct = RemoteConfigProduct::FfeFlags;
 
     fn parse(data: &[u8]) -> Result<Self, ParseError> {
-        // Validate eagerly so a malformed payload is rejected at parse time
-        UniversalFlagConfig::from_json(data.to_vec())?;
+        let ufc = UniversalFlagConfig::from_json(data.to_vec())?;
         Ok(Self {
-            json: data.to_vec(),
+            configuration: Arc::new(FfeConfiguration::from_server_response(ufc)),
         })
     }
 }
@@ -457,23 +445,34 @@ fn build_registry(
     config: &Config,
 ) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
     let registry = ParserRegistry::new().with::<ApmTracingConfig>()?;
-    #[cfg(feature = "feature-flags")]
-    if config.feature_flags_enabled() {
+    with_feature_flags_parser(registry, config)
+}
+
+#[cfg(feature = "feature-flags")]
+fn with_feature_flags_parser(
+    registry: ParserRegistry,
+    config: &Config,
+) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
+    if feature_flags_subscribed(config) {
         return registry.with::<FfeFlagsConfig>();
     }
-    let _ = config;
+    Ok(registry)
+}
+
+#[cfg(not(feature = "feature-flags"))]
+fn with_feature_flags_parser(
+    registry: ParserRegistry,
+    _config: &Config,
+) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
     Ok(registry)
 }
 
 /// Remote Config products requested from the agent.
 fn products(config: &Config) -> Vec<RemoteConfigProduct> {
-    #[cfg_attr(not(feature = "feature-flags"), allow(unused_mut))]
     let mut products = vec![RemoteConfigProduct::ApmTracing];
-    #[cfg(feature = "feature-flags")]
-    if config.feature_flags_enabled() {
+    if feature_flags_subscribed(config) {
         products.push(RemoteConfigProduct::FfeFlags);
     }
-    let _ = config;
     products
 }
 
@@ -482,18 +481,20 @@ fn products(config: &Config) -> Vec<RemoteConfigProduct> {
 /// `FfeFlagDependentFlagVariantKeyV1` is not advertised: the pinned
 /// `libdd-remote-config` has no such capability.
 fn capabilities(config: &Config) -> Vec<RemoteConfigCapabilities> {
-    #[cfg_attr(not(feature = "feature-flags"), allow(unused_mut))]
     let mut capabilities = vec![
         RemoteConfigCapabilities::ApmTracingSampleRate,
         RemoteConfigCapabilities::ApmTracingSampleRules,
         RemoteConfigCapabilities::ApmTracingEnabled,
     ];
-    #[cfg(feature = "feature-flags")]
-    if config.feature_flags_enabled() {
+    if feature_flags_subscribed(config) {
         capabilities.push(RemoteConfigCapabilities::FfeFlagConfigurationRules);
     }
-    let _ = config;
     capabilities
+}
+
+/// Whether this tracer subscribes to feature flag configurations.
+fn feature_flags_subscribed(config: &Config) -> bool {
+    cfg!(feature = "feature-flags") && config.feature_flags_enabled()
 }
 
 fn build_endpoint(config: &Config) -> Result<Endpoint, RemoteConfigClientError> {
@@ -535,7 +536,7 @@ fn apply_changes(
     config: &Arc<Config>,
     fetcher: &SingleChangesFetcher<ParsedFileStorage, NativeCapabilities>,
 ) {
-    for change in changes {
+    for change in ffe_removals_last(changes) {
         match change {
             Change::Add(file) | Change::Update(file, _) => {
                 apply_add_or_update(&file, config, fetcher)
@@ -543,6 +544,26 @@ fn apply_changes(
             Change::Remove(file) => apply_remove(&file, config),
         }
     }
+}
+
+type StoredChange = Change<Arc<StoredApmFile>, anyhow::Result<Option<RemoteConfigParsed>>>;
+
+/// Moves feature flag removals after every addition and update.
+///
+/// The fetcher reports removals first, so a configuration replaced by one at
+/// a new path would otherwise be cleared before its replacement is applied,
+/// leaving evaluations without flags in between. Removing last is safe
+/// because [`FlagsState::remove`] ignores a path that is no longer applied.
+fn ffe_removals_last(changes: Vec<StoredChange>) -> Vec<StoredChange> {
+    let (mut ordered, removals): (Vec<_>, Vec<_>) = changes
+        .into_iter()
+        .partition(|change| !is_ffe_removal(change));
+    ordered.extend(removals);
+    ordered
+}
+
+fn is_ffe_removal(change: &StoredChange) -> bool {
+    matches!(change, Change::Remove(file) if file.path().product() == RemoteConfigProduct::FfeFlags)
 }
 
 fn apply_add_or_update(
@@ -569,7 +590,7 @@ fn apply_add_or_update(
 /// the payload is not handled (so no state is reported).
 fn apply_parsed(
     parsed: &RemoteConfigParsed,
-    path: &str,
+    #[cfg_attr(not(feature = "feature-flags"), allow(unused_variables))] path: &str,
     config: &Arc<Config>,
 ) -> Option<ConfigApplyState> {
     if let Some(cfg) = parsed.downcast::<ApmTracingConfig>() {
@@ -582,23 +603,18 @@ fn apply_parsed(
     if let Some(cfg) = parsed.downcast::<FfeFlagsConfig>() {
         return Some(apply_ffe(&FlagsState::global(), path, cfg));
     }
-    let _ = path;
     crate::dd_debug!("RemoteConfigClient: parsed file has an unknown type, skipping");
     None
 }
 
-/// Installs a feature flag configuration. On a compile error the previous
-/// configuration is kept and an error state is reported.
+/// Installs a feature flag configuration. A payload that fails to parse
+/// never reaches this point (the fetcher reports its error), so the previous
+/// configuration stays in effect.
 #[cfg(feature = "feature-flags")]
 fn apply_ffe(state: &FlagsState, path: &str, cfg: &FfeFlagsConfig) -> ConfigApplyState {
-    match cfg.compile() {
-        Ok(configuration) => {
-            state.apply(path, configuration);
-            crate::dd_debug!("RemoteConfigClient: applied feature flags config {}", path);
-            ConfigApplyState::Acknowledged
-        }
-        Err(e) => ConfigApplyState::Error(e.to_string()),
-    }
+    state.apply(path, Arc::clone(&cfg.configuration));
+    crate::dd_debug!("RemoteConfigClient: applied feature flags config {}", path);
+    ConfigApplyState::Acknowledged
 }
 
 /// Removes the feature flag configuration if it came from `path`.
@@ -860,16 +876,65 @@ mod tests {
             assert!(state.current().is_some());
         }
 
+        fn stored_file(path: &str, payload: &[u8]) -> Arc<StoredApmFile> {
+            use libdd_remote_config::{fetch::FileStorage, RemoteConfigPath};
+
+            let registry = ParserRegistry::new()
+                .with::<ApmTracingConfig>()
+                .unwrap()
+                .with::<FfeFlagsConfig>()
+                .unwrap();
+            ParsedFileStorage::with_registry(Arc::new(registry))
+                .store(
+                    1,
+                    Arc::new(RemoteConfigPath::try_parse(path).unwrap().into()),
+                    payload.to_vec(),
+                )
+                .unwrap()
+        }
+
+        fn change_paths(changes: &[StoredChange]) -> Vec<String> {
+            changes
+                .iter()
+                .map(|change| match change {
+                    Change::Add(f) | Change::Update(f, _) => format!("+{}", f.path().as_str()),
+                    Change::Remove(f) => format!("-{}", f.path().as_str()),
+                })
+                .collect()
+        }
+
         #[test]
-        fn invalid_payload_keeps_previous_config() {
+        fn invalid_payload_reports_error_and_keeps_previous_config() {
             let state = FlagsState::new();
             apply_ffe(&state, "good", &parsed());
-            let bad = FfeFlagsConfig {
-                json: b"{".to_vec(),
-            };
-            let result = apply_ffe(&state, "bad", &bad);
-            assert!(matches!(result, ConfigApplyState::Error(_)));
+            let bad = stored_file("datadog/2/FFE_FLAGS/bad/config", b"{");
+            assert!(bad.contents().is_err());
             assert_eq!(state.current().unwrap().path, "good");
+        }
+
+        #[test]
+        fn feature_flag_removals_are_applied_last() {
+            let old = "datadog/2/FFE_FLAGS/old/config";
+            let new = "datadog/2/FFE_FLAGS/new/config";
+            let apm = "datadog/2/APM_TRACING/apm/config";
+            let apm_payload = br#"{"id": "apm", "lib_config": {}}"#;
+            let changes = vec![
+                Change::Remove(stored_file(old, UFC)),
+                Change::Remove(stored_file(apm, apm_payload)),
+                Change::Add(stored_file(new, UFC)),
+            ];
+            let ordered = ffe_removals_last(changes);
+            assert_eq!(
+                change_paths(&ordered),
+                [format!("-{apm}"), format!("+{new}"), format!("-{old}")]
+            );
+
+            // Applied in that order, the replacement leaves the new config in place.
+            let state = FlagsState::new();
+            apply_ffe(&state, old, &parsed());
+            apply_ffe(&state, new, &parsed());
+            remove_ffe(&state, old);
+            assert_eq!(state.current().unwrap().path, new);
         }
 
         #[test]

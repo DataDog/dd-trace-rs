@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwapOption, Guard};
 use libdd_ffe::rules_based::Configuration;
-use libdd_ffe::telemetry::exposures::FfeExposure;
+use libdd_ffe::telemetry::exposures::{ExposureDeduplicator, FfeExposure};
+use libdd_ffe::telemetry::FfeTelemetryContext;
 use tokio::sync::watch;
 
 /// Default time the provider waits for a first configuration during
@@ -32,7 +33,7 @@ static GLOBAL: LazyLock<Arc<FlagsState>> = LazyLock::new(|| Arc::new(FlagsState:
 /// A flag configuration applied from one Remote Config file.
 pub(crate) struct FlagsSnapshot {
     /// The compiled flag configuration used for evaluation.
-    pub(crate) configuration: Configuration,
+    pub(crate) configuration: Arc<Configuration>,
     /// Remote Config path the configuration came from. A removal only clears
     /// the configuration when it names this path (see [`FlagsState::remove`]).
     pub(crate) path: String,
@@ -41,16 +42,20 @@ pub(crate) struct FlagsSnapshot {
 /// Settings resolved from the tracer configuration when the tracer starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlagsSettings {
-    /// Whether exposures are recorded and sent to Datadog.
-    pub(crate) exposures_enabled: bool,
+    /// Whether a flag configuration can be delivered at all: the tracer is
+    /// initialized and enabled, with Remote Config and feature flags on.
+    /// When it is not, provider initialization fails immediately instead of
+    /// waiting for a configuration that cannot arrive.
+    pub(crate) delivery_active: bool,
     /// How long `initialize` waits for a first configuration.
     pub(crate) initialization_timeout: Duration,
 }
 
 impl Default for FlagsSettings {
+    /// Settings before the tracer is initialized: nothing can deliver a configuration.
     fn default() -> Self {
         Self {
-            exposures_enabled: true,
+            delivery_active: false,
             initialization_timeout: DEFAULT_INITIALIZATION_TIMEOUT,
         }
     }
@@ -81,12 +86,19 @@ impl FlagsState {
     }
 
     /// The configuration currently in effect, if any.
+    #[cfg(test)]
     pub(crate) fn current(&self) -> Option<Arc<FlagsSnapshot>> {
         self.snapshot.load_full()
     }
 
+    /// The configuration currently in effect, if any, without touching the
+    /// shared reference count. Hold the guard only briefly (not across `.await`).
+    pub(crate) fn load(&self) -> Guard<Option<Arc<FlagsSnapshot>>> {
+        self.snapshot.load()
+    }
+
     /// Installs a configuration received from `path`, replacing any previous one.
-    pub(crate) fn apply(&self, path: &str, configuration: Configuration) {
+    pub(crate) fn apply(&self, path: &str, configuration: Arc<Configuration>) {
         self.snapshot.store(Some(Arc::new(FlagsSnapshot {
             configuration,
             path: path.to_string(),
@@ -96,8 +108,9 @@ impl FlagsState {
 
     /// Clears the configuration if it came from `path`, and returns whether it did.
     ///
-    /// A replacement can be delivered as add(new) followed by remove(old), so
-    /// a removal for any other path must leave the current configuration in place.
+    /// A configuration replaced by one at a new path is removed after the new
+    /// one is applied (the Remote Config client defers feature flag removals),
+    /// so a removal for any other path must leave the current configuration in place.
     pub(crate) fn remove(&self, path: &str) -> bool {
         let previous = self.snapshot.rcu(|current| match current {
             Some(snapshot) if snapshot.path == path => None,
@@ -134,8 +147,12 @@ impl FlagsState {
 }
 
 /// Bounded buffer of exposures between the provider and the exposure writer.
+///
+/// Exposures are deduplicated on the way in, so repeated evaluations of the
+/// same flag for the same subject and variant don't fill the queue.
 pub(crate) struct ExposureQueue {
     buffer: Mutex<Vec<FfeExposure>>,
+    deduplicator: ExposureDeduplicator,
     capacity: usize,
     dropped: AtomicU64,
     /// Set by the exposure writer once it runs. Until then the provider does
@@ -147,13 +164,15 @@ impl ExposureQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             buffer: Mutex::new(Vec::new()),
+            deduplicator: ExposureDeduplicator::default(),
             capacity,
             dropped: AtomicU64::new(0),
             consumer_active: AtomicBool::new(false),
         }
     }
 
-    /// Adds an exposure, dropping it if the queue is full or no writer runs.
+    /// Adds an exposure, unless it duplicates one already recorded, the queue
+    /// is full, or no writer runs.
     pub(crate) fn push(&self, exposure: FfeExposure) {
         if !self.consumer_active.load(Ordering::Relaxed) {
             return;
@@ -163,7 +182,14 @@ impl ExposureQueue {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        buffer.push(exposure);
+        // One process reports for a single service, so the deduplication
+        // scope does not need the service context.
+        if self
+            .deduplicator
+            .should_send(&FfeTelemetryContext::default(), &exposure)
+        {
+            buffer.push(exposure);
+        }
     }
 
     /// Takes every buffered exposure.
@@ -191,13 +217,13 @@ mod tests {
     use super::*;
     use libdd_ffe::rules_based::UniversalFlagConfig;
 
-    fn empty_configuration() -> Configuration {
+    fn empty_configuration() -> Arc<Configuration> {
         let ufc = UniversalFlagConfig::from_json(
             br#"{"createdAt":"2024-01-01T00:00:00Z","format":"SERVER","environment":{"name":"test"},"flags":{}}"#
                 .to_vec(),
         )
         .expect("valid UFC");
-        Configuration::from_server_response(ufc)
+        Arc::new(Configuration::from_server_response(ufc))
     }
 
     fn exposure(flag: &str) -> FfeExposure {
@@ -263,5 +289,21 @@ mod tests {
         assert_eq!(queue.drain().len(), 2);
         assert_eq!(queue.take_dropped(), 1);
         assert_eq!(queue.take_dropped(), 0);
+    }
+
+    #[test]
+    fn exposure_queue_deduplicates() {
+        let queue = ExposureQueue::new(16);
+        queue.set_consumer_active(true);
+        queue.push(exposure("a"));
+        queue.push(exposure("a"));
+        assert_eq!(queue.drain().len(), 1);
+
+        // A new variant for the same subject is a new exposure.
+        let mut changed = exposure("a");
+        changed.variant = "off".to_string();
+        queue.push(changed);
+        queue.push(exposure("a"));
+        assert_eq!(queue.drain().len(), 2);
     }
 }

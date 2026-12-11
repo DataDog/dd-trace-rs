@@ -35,6 +35,9 @@ use opentelemetry::{
     Key, KeyValue, SpanId, TraceFlags, TraceId,
 };
 use opentelemetry_sdk::Resource;
+
+#[cfg(feature = "feature-flags")]
+use crate::feature_flags::{exposures::ExposureWriterWorker, state::FlagsState};
 use opentelemetry_sdk::{error::OTelSdkError, trace::SpanData};
 
 #[derive(Debug)]
@@ -527,9 +530,9 @@ impl DatadogSpanProcessor {
             && config.feature_flags_enabled()
             && config.feature_flags_exposures_enabled()
         {
-            if let Err(e) = crate::feature_flags::exposures::ExposureWriterWorker::start(
+            if let Err(e) = ExposureWriterWorker::start(
                 &config,
-                crate::feature_flags::state::FlagsState::global(),
+                FlagsState::global(),
                 span_exporter.shared_runtime(),
             ) {
                 dd_error!(
@@ -789,10 +792,11 @@ impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
         let drain_left = deadline.saturating_duration_since(std::time::Instant::now());
         let _ = self.span_exporter.flush_and_wait(drain_left);
 
-        // Trigger the runtime teardown. The Remote Config and telemetry-metrics
-        // workers are torn down as part of the exporter's runtime shutdown
-        // (`shutdown_async` stops every worker on the shared runtime), so they
-        // need no separate trigger/wait.
+        // Trigger the runtime teardown. The Remote Config, telemetry-metrics and
+        // feature flag exposure workers are torn down as part of the exporter's
+        // runtime shutdown (`shutdown_async` stops every worker on the shared
+        // runtime, and the exposure writer flushes in its `shutdown` hook), so
+        // they need no separate trigger/wait.
         self.span_exporter.trigger_shutdown();
         let telemetry_last_user = self
             .telemetry_user
