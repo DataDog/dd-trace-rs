@@ -174,6 +174,28 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
 
 /// The setting that keeps SCA, when enabled, from working: it relies on
 /// the dependencies reported through telemetry.
+/// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
+fn apply_otel_sdk_disabled_to_tracing(
+    mut enabled: ConfigItemWithOverride<TracingEnabled>,
+    otel_sdk_disabled: &ConfigItem<bool>,
+) -> ConfigItemWithOverride<TracingEnabled> {
+    if *otel_sdk_disabled.value() && enabled.source() == ConfigSourceOrigin::Default {
+        enabled.set_value_source(TracingEnabled(false), otel_sdk_disabled.source());
+    }
+    enabled
+}
+
+/// OTEL_SDK_DISABLED disables every OTel SDK signal, so unlike other OTEL_* mappings it
+/// overrides an explicit DD opt-in.
+fn warn_if_overridden_by_otel_sdk_disabled(signal_enabled: &ConfigItem<bool>) {
+    if *signal_enabled.value() && !signal_enabled.is_default_value() {
+        dd_warn!(
+            "OTEL_SDK_DISABLED=true overrides {}=true",
+            signal_enabled.name.as_str()
+        );
+    }
+}
+
 fn sca_disabled_by(config: &Config) -> Option<&'static str> {
     if config.appsec_sca_enabled() != Some(true) {
         None
@@ -1272,6 +1294,8 @@ pub struct Config {
 
     /// Disables the library if this is false
     enabled: ConfigItemWithOverride<TracingEnabled>,
+    /// Disables every OpenTelemetry SDK signal: traces, metrics and logs
+    otel_sdk_disabled: ConfigItem<bool>,
     /// The log level filter for the tracer
     log_level_filter: ConfigItem<LevelFilter>,
 
@@ -1490,6 +1514,7 @@ impl Config {
         }
 
         let cisu = ConfigItemSourceUpdater { sources };
+        let otel_sdk_disabled = cisu.update_bool(default.otel_sdk_disabled);
 
         Self {
             runtime_id: default.runtime_id,
@@ -1542,8 +1567,14 @@ impl Config {
             ),
             trace_rate_limit: cisu.update_parsed(default.trace_rate_limit),
 
-            enabled: cisu
-                .update_parsed_with_transform::<BooleanFlag, _>(default.enabled, TracingEnabled),
+            enabled: apply_otel_sdk_disabled_to_tracing(
+                cisu.update_parsed_with_transform::<BooleanFlag, _>(
+                    default.enabled,
+                    TracingEnabled,
+                ),
+                &otel_sdk_disabled,
+            ),
+            otel_sdk_disabled,
             log_level_filter: cisu.update_parsed(default.log_level_filter),
             trace_stats_computation_enabled: cisu
                 .update_bool(default.trace_stats_computation_enabled),
@@ -1677,6 +1708,7 @@ impl Config {
             &self.trace_sample_rate,
             &self.trace_rate_limit,
             &self.enabled,
+            &self.otel_sdk_disabled,
             &self.log_level_filter,
             &self.trace_stats_computation_enabled,
             &self.trace_report_hostname,
@@ -1877,6 +1909,11 @@ impl Config {
         *self.enabled.value()
     }
 
+    /// Returns whether OTEL_SDK_DISABLED=true is set.
+    pub fn otel_sdk_disabled(&self) -> bool {
+        *self.otel_sdk_disabled.value()
+    }
+
     /// Returns the configured log level filter.
     pub fn log_level_filter(&self) -> &LevelFilter {
         self.log_level_filter.value()
@@ -2010,7 +2047,7 @@ impl Config {
 
     /// Returns whether OpenTelemetry metrics export is enabled.
     pub fn metrics_otel_enabled(&self) -> bool {
-        *self.metrics_otel_enabled.value()
+        !self.otel_sdk_disabled() && *self.metrics_otel_enabled.value()
     }
 
     /// Returns the OTLP metrics endpoint URL.
@@ -2066,7 +2103,7 @@ impl Config {
 
     /// Returns whether OpenTelemetry logs export is enabled.
     pub fn logs_otel_enabled(&self) -> bool {
-        *self.logs_otel_enabled.value()
+        !self.otel_sdk_disabled() && *self.logs_otel_enabled.value()
     }
 
     /// Returns the OpenTelemetry logs exporter type.
@@ -2485,6 +2522,7 @@ fn default_config() -> Config {
             SupportedConfigurations::DD_TRACE_ENABLED,
             TracingEnabled(true),
         ),
+        otel_sdk_disabled: ConfigItem::new(SupportedConfigurations::OTEL_SDK_DISABLED, false),
         log_level_filter: ConfigItem::new(
             SupportedConfigurations::DD_LOG_LEVEL,
             LevelFilter::default(),
@@ -2753,6 +2791,11 @@ impl ConfigBuilder {
             config.hostname.default_value = HOSTNAME.clone();
         }
 
+        if config.otel_sdk_disabled() {
+            warn_if_overridden_by_otel_sdk_disabled(&config.metrics_otel_enabled);
+            warn_if_overridden_by_otel_sdk_disabled(&config.logs_otel_enabled);
+        }
+
         // An error rather than a warning, to be seen with the default log level.
         if let Some(disabled) = sca_disabled_by(&config) {
             crate::dd_error!(
@@ -2940,7 +2983,7 @@ impl ConfigBuilder {
     ///
     /// **Default**: `false`
     ///
-    /// Env variable: `DD_METRICS_OTEL_ENABLED`
+    /// Env variable: `DD_METRICS_OTEL_ENABLED`. `OTEL_SDK_DISABLED=true` overrides it.
     pub fn set_metrics_otel_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.metrics_otel_enabled.set_code(enabled);
         self
@@ -3016,7 +3059,7 @@ impl ConfigBuilder {
     ///
     /// **Default**: `true`
     ///
-    /// Env variable: `DD_LOGS_OTEL_ENABLED`
+    /// Env variable: `DD_LOGS_OTEL_ENABLED`. `OTEL_SDK_DISABLED=true` overrides it.
     pub fn set_logs_otel_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.logs_otel_enabled.set_code(enabled);
         self
@@ -3256,7 +3299,8 @@ impl ConfigBuilder {
     ///
     /// **Default**: `true`
     ///
-    /// Env variable: `DD_TRACE_ENABLED`
+    /// Env variable: `DD_TRACE_ENABLED`. `OTEL_SDK_DISABLED=true` also disables tracing, unless
+    /// `DD_TRACE_ENABLED` is set explicitly.
     pub fn set_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.enabled.set_code(TracingEnabled(enabled));
         self
@@ -4943,6 +4987,76 @@ mod tests {
                 ("hello".to_string(), "world".to_string()),
             ])
         );
+    }
+
+    fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            vars.iter().copied(),
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Config::builder_with_sources(&sources).build()
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_disables_all_signals() {
+        let config = config_from_env(&[("OTEL_SDK_DISABLED", "true")]);
+        assert!(config.otel_sdk_disabled());
+        assert!(!config.enabled());
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
+
+        let active_configuration = remote_tracing_enabled_configuration(&config);
+        assert_eq!(active_configuration.value.as_deref(), Some("false"));
+        assert_eq!(active_configuration.origin, ConfigurationOrigin::EnvVar);
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_false_keeps_defaults() {
+        let config = config_from_env(&[("OTEL_SDK_DISABLED", "false")]);
+        assert!(!config.otel_sdk_disabled());
+        assert!(config.enabled());
+        assert!(config.metrics_otel_enabled());
+        assert!(config.logs_otel_enabled());
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_invalid_value_is_ignored() {
+        let config = config_from_env(&[("OTEL_SDK_DISABLED", "yes")]);
+        assert!(!config.otel_sdk_disabled());
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn test_dd_trace_enabled_takes_precedence_over_otel_sdk_disabled() {
+        let config =
+            config_from_env(&[("OTEL_SDK_DISABLED", "true"), ("DD_TRACE_ENABLED", "true")]);
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_overrides_dd_otel_signal_opt_ins() {
+        let config = config_from_env(&[
+            ("OTEL_SDK_DISABLED", "true"),
+            ("DD_METRICS_OTEL_ENABLED", "true"),
+            ("DD_LOGS_OTEL_ENABLED", "true"),
+        ]);
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
+
+        let mut builder = Config::builder_with_sources(&{
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("OTEL_SDK_DISABLED", "true")],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            sources
+        });
+        builder.set_metrics_otel_enabled(true);
+        builder.set_logs_otel_enabled(true);
+        let config = builder.build();
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
     }
 
     #[test]

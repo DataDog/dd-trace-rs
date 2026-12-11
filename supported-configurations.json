@@ -535,6 +535,14 @@
         "propertyKeys": []
       }
     ],
+    "OTEL_SDK_DISABLED": [
+      {
+        "version": "B",
+        "type": "boolean",
+        "default": null,
+        "propertyKeys": []
+      }
+    ],
     "OTEL_SERVICE_NAME": [
       {
         "version": "B",
