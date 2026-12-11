@@ -61,7 +61,7 @@ async fn exposure_payloads(test_agent: &DatadogTestAgent) -> Vec<serde_json::Val
                 .is_some_and(|u| u.ends_with(EXPOSURES_PATH))
         })
         .filter_map(|r| r["body"].as_str())
-        .filter_map(|b| base64_decode(b))
+        .filter_map(base64_decode)
         .filter_map(|b| serde_json::from_slice(&b).ok())
         .collect()
 }
