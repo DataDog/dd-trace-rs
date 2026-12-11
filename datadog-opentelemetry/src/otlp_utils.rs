@@ -176,7 +176,8 @@ pub(crate) fn get_otlp_headers(
         .collect()
 }
 
-/// Converts headers to gRPC metadata, skipping entries that are not valid HTTP/2 headers.
+/// Converts headers to gRPC metadata, percent-decoding values like the HTTP exporter does and
+/// skipping entries that are not valid HTTP/2 headers.
 #[cfg(any(feature = "metrics-grpc", feature = "logs-grpc"))]
 pub(crate) fn headers_to_metadata(
     headers: &HashMap<String, String>,
@@ -186,7 +187,12 @@ pub(crate) fn headers_to_metadata(
         .filter_map(|(k, v)| {
             Some((
                 hyper::http::HeaderName::from_bytes(k.as_bytes()).ok()?,
-                hyper::http::HeaderValue::from_str(v).ok()?,
+                hyper::http::HeaderValue::from_str(
+                    &percent_encoding::percent_decode_str(v)
+                        .decode_utf8()
+                        .map_or_else(|_| v.clone(), |d| d.into_owned()),
+                )
+                .ok()?,
             ))
         })
         .collect();
@@ -330,10 +336,12 @@ mod tests {
         let headers = HashMap::from([
             ("api-key".to_string(), "secret".to_string()),
             ("bad key".to_string(), "x".to_string()),
+            ("encoded".to_string(), "a%20b%2Cc".to_string()),
         ]);
         let metadata = headers_to_metadata(&headers);
-        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata.len(), 2);
         assert_eq!(metadata.get("api-key").unwrap(), "secret");
+        assert_eq!(metadata.get("encoded").unwrap(), "a b,c");
     }
 
     #[test]
@@ -403,6 +411,8 @@ mod tests {
             (None, Some(3000), 3000),
             (Some(5000), Some(3000), 5000),
             (Some(5000), None, 5000),
+            // An explicit signal value equal to the default still beats the generic one.
+            (Some(10000), Some(3000), 10000),
         ];
         for (signal, generic, expected) in cases {
             let mut builder = Config::builder();
