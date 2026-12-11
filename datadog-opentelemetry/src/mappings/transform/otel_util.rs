@@ -551,12 +551,20 @@ fn is_datadog_convention_key(k: &str) -> bool {
 }
 
 /// Maps an otel attribute key to its datadog equivalent.
-pub fn get_dd_key_for_otlp_attribute_in<'a>(k: &'a str, alloc: &'a Bump) -> Cow<'a, str> {
-    if let Some(mapped_key) = http_mappings(k) {
-        return Cow::Borrowed(mapped_key);
-    }
-    if let Some(suffix) = k.strip_prefix("http.request.header.") {
-        return Cow::Borrowed(fmt_in(alloc, format_args!("http.request.headers.{suffix}")));
+///
+/// With `otel_semantics`, the HTTP attributes keep their OpenTelemetry keys.
+pub fn get_dd_key_for_otlp_attribute_in<'a>(
+    k: &'a str,
+    alloc: &'a Bump,
+    otel_semantics: bool,
+) -> Cow<'a, str> {
+    if !otel_semantics {
+        if let Some(mapped_key) = http_mappings(k) {
+            return Cow::Borrowed(mapped_key);
+        }
+        if let Some(suffix) = k.strip_prefix("http.request.header.") {
+            return Cow::Borrowed(fmt_in(alloc, format_args!("http.request.headers.{suffix}")));
+        }
     }
     if is_datadog_convention_key(k) {
         return Cow::Borrowed("");
