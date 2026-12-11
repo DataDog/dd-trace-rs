@@ -28,7 +28,7 @@ async fn test_logs_default_configuration() {
     assert!(config.logs_otel_enabled());
     assert_eq!(config.otlp_logs_endpoint(), "");
     assert_eq!(config.otlp_logs_protocol(), None);
-    assert_eq!(config.otlp_logs_timeout(), 0);
+    assert_eq!(config.otlp_logs_timeout(), 10000);
     assert_eq!(config.otel_resource_attributes().count(), 0);
 }
 

@@ -57,7 +57,7 @@ async fn test_metrics_default_configuration() {
     assert!(config.metrics_otel_enabled());
     assert_eq!(config.otlp_metrics_endpoint(), "");
     assert_eq!(config.otlp_metrics_protocol(), None);
-    assert_eq!(config.otlp_metrics_timeout(), 0);
+    assert_eq!(config.otlp_metrics_timeout(), 10000);
     assert_eq!(
         config.otel_metrics_temporality_preference(),
         Some(opentelemetry_sdk::metrics::Temporality::Delta)

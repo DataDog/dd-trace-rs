@@ -237,11 +237,10 @@ pub(crate) fn get_otlp_metrics_endpoint(
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_metrics_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_metrics_timeout();
-    if timeout != 0 {
-        return timeout;
+    if config.otlp_metrics_timeout_is_default() {
+        return config.otlp_timeout();
     }
-    config.otlp_timeout()
+    config.otlp_metrics_timeout()
 }
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
@@ -288,11 +287,10 @@ pub(crate) fn get_otlp_logs_endpoint(
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_logs_timeout();
-    if timeout != 0 {
-        return timeout;
+    if config.otlp_logs_timeout_is_default() {
+        return config.otlp_timeout();
     }
-    config.otlp_timeout()
+    config.otlp_logs_timeout()
 }
 
 #[cfg(all(
@@ -399,19 +397,21 @@ mod tests {
 
     #[test]
     fn test_otlp_timeout_precedence() {
-        // (signal, generic, expected); 0 means unset
+        // (signal, generic, expected); None means unset
         let cases = [
-            (0, 0, 10000),
-            (0, 3000, 3000),
-            (5000, 3000, 5000),
-            (5000, 0, 5000),
+            (None, None, 10000),
+            (None, Some(3000), 3000),
+            (Some(5000), Some(3000), 5000),
+            (Some(5000), None, 5000),
         ];
         for (signal, generic, expected) in cases {
             let mut builder = Config::builder();
-            builder
-                .set_otlp_metrics_timeout(signal)
-                .set_otlp_logs_timeout(signal);
-            if generic != 0 {
+            if let Some(signal) = signal {
+                builder
+                    .set_otlp_metrics_timeout(signal)
+                    .set_otlp_logs_timeout(signal);
+            }
+            if let Some(generic) = generic {
                 builder.set_otlp_timeout(generic);
             }
             let config = builder.build();

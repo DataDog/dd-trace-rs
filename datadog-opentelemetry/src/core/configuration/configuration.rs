@@ -1397,7 +1397,7 @@ pub struct Config {
     otlp_metrics_headers: ConfigItem<Cow<'static, str>>,
     /// OTLP general protocol (fallback for metrics protocol)
     otlp_protocol: ConfigItem<Option<OtlpProtocol>>,
-    /// OTLP metrics timeout in milliseconds (0 = unset, falls back to `otlp_timeout`)
+    /// OTLP metrics timeout in milliseconds
     otlp_metrics_timeout: ConfigItem<u32>,
     /// OTLP general timeout
     otlp_timeout: ConfigItem<u32>,
@@ -1417,7 +1417,7 @@ pub struct Config {
     otlp_logs_headers: ConfigItem<Cow<'static, str>>,
     /// OTLP logs protocol (grpc, http/protobuf, http/json)
     otlp_logs_protocol: ConfigItem<Option<OtlpProtocol>>,
-    /// OTLP logs timeout in milliseconds (0 = unset, falls back to `otlp_timeout`)
+    /// OTLP logs timeout in milliseconds
     otlp_logs_timeout: ConfigItem<u32>,
 }
 
@@ -2048,6 +2048,12 @@ impl Config {
         *self.otlp_metrics_timeout.value()
     }
 
+    /// Whether the OTLP metrics timeout was not set explicitly (so `otlp_timeout` applies).
+    #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+    pub(crate) fn otlp_metrics_timeout_is_default(&self) -> bool {
+        self.otlp_metrics_timeout.is_default_value()
+    }
+
     /// Returns the OTLP timeout in milliseconds (fallback for metrics if metrics timeout is not
     /// set).
     pub fn otlp_timeout(&self) -> u32 {
@@ -2092,6 +2098,12 @@ impl Config {
     /// Returns the OTLP logs timeout in milliseconds.
     pub fn otlp_logs_timeout(&self) -> u32 {
         *self.otlp_logs_timeout.value()
+    }
+
+    /// Whether the OTLP logs timeout was not set explicitly (so `otlp_timeout` applies).
+    #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+    pub(crate) fn otlp_logs_timeout_is_default(&self) -> bool {
+        self.otlp_logs_timeout.is_default_value()
     }
 
     /// Returns whether partial trace flushing is enabled.
@@ -2641,7 +2653,7 @@ fn default_config() -> Config {
         otlp_protocol: ConfigItem::new(SupportedConfigurations::OTEL_EXPORTER_OTLP_PROTOCOL, None),
         otlp_metrics_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
-            0u32,
+            10000u32,
         ),
         otlp_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TIMEOUT,
@@ -2674,7 +2686,7 @@ fn default_config() -> Config {
         ),
         otlp_logs_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
-            0u32,
+            10000u32,
         ),
     }
 }
