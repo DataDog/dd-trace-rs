@@ -1447,6 +1447,8 @@ pub struct Config {
     otlp_logs_protocol: ConfigItem<Option<OtlpProtocol>>,
     /// OTLP logs timeout in milliseconds
     otlp_logs_timeout: ConfigItem<u32>,
+    /// Whether `OTEL_TRACES_EXPORTER` contains `none`, set by `build`
+    otel_traces_none: bool,
     /// Trace exporters list (`OTEL_TRACES_EXPORTER`), comma separated
     otel_traces_exporter: ConfigItem<Cow<'static, str>>,
     /// OTLP traces endpoint
@@ -1692,6 +1694,7 @@ impl Config {
             otlp_logs_protocol: cisu
                 .update_string(default.otlp_logs_protocol, OtlpProtocol::parse_optional),
             otlp_logs_timeout: cisu.update_parsed(default.otlp_logs_timeout),
+            otel_traces_none: default.otel_traces_none,
             otel_traces_exporter: cisu.update_string(default.otel_traces_exporter, Cow::Owned),
             otlp_traces_endpoint: cisu.update_string(default.otlp_traces_endpoint, Cow::Owned),
             otlp_traces_headers: cisu.update_string(default.otlp_traces_headers, Cow::Owned),
@@ -1936,6 +1939,9 @@ impl Config {
 
     /// Returns whether tracing is enabled.
     pub fn enabled(&self) -> bool {
+        if self.otel_traces_none && self.enabled.source() == ConfigSourceOrigin::Default {
+            return false;
+        }
         *self.enabled.value()
     }
 
@@ -2181,8 +2187,11 @@ impl Config {
         *self.otlp_traces_protocol.value()
     }
 
-    /// Returns the OTLP traces timeout in milliseconds.
+    /// Returns the OTLP traces timeout in milliseconds, the generic one when it is not set.
     pub fn otlp_traces_timeout(&self) -> u32 {
+        if self.otlp_traces_timeout.is_default_value() {
+            return self.otlp_timeout();
+        }
         *self.otlp_traces_timeout.value()
     }
 
@@ -2782,6 +2791,7 @@ fn default_config() -> Config {
             SupportedConfigurations::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
             10000u32,
         ),
+        otel_traces_none: false,
         otel_traces_exporter: ConfigItem::new(
             SupportedConfigurations::OTEL_TRACES_EXPORTER,
             Cow::Borrowed(""),
@@ -2847,6 +2857,12 @@ impl ConfigBuilder {
             };
             config.trace_agent_url.set_calculated(url);
         }
+
+        // `OTEL_TRACES_EXPORTER=none` disables tracing, unless `DD_TRACE_ENABLED` is set.
+        config.otel_traces_none = config
+            .otel_traces_exporter()
+            .split(',')
+            .any(|exporter| exporter.trim().eq_ignore_ascii_case("none"));
 
         // resolve dogstatsd_agent_url
         // this will send the the config through telemetry with `calculated` origin.
@@ -3185,6 +3201,65 @@ impl ConfigBuilder {
     /// Env variable: `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT`
     pub fn set_otlp_logs_timeout(&mut self, timeout: u32) -> &mut Self {
         self.config.otlp_logs_timeout.set_code(timeout);
+        self
+    }
+
+    /// Set the trace exporters list. A list containing `otlp` enables OTLP trace export, `none`
+    /// disables tracing.
+    ///
+    /// **Default**: `""` (native Datadog export)
+    ///
+    /// Env variable: `OTEL_TRACES_EXPORTER`
+    pub fn set_otel_traces_exporter(&mut self, exporter: String) -> &mut Self {
+        self.config
+            .otel_traces_exporter
+            .set_code(Cow::Owned(exporter));
+        self
+    }
+
+    /// Set the OTLP traces endpoint URL, used as-is.
+    ///
+    /// **Default**: `""` (falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, then the agent host)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    pub fn set_otlp_traces_endpoint(&mut self, endpoint: String) -> &mut Self {
+        self.config
+            .otlp_traces_endpoint
+            .set_code(Cow::Owned(endpoint));
+        self
+    }
+
+    /// Set the OTLP traces headers (`key=value` comma-separated).
+    ///
+    /// **Default**: `""` (falls back to `OTEL_EXPORTER_OTLP_HEADERS`)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_HEADERS`
+    pub fn set_otlp_traces_headers(&mut self, headers: String) -> &mut Self {
+        self.config
+            .otlp_traces_headers
+            .set_code(Cow::Owned(headers));
+        self
+    }
+
+    /// Set the OTLP traces protocol (grpc, http/protobuf, http/json).
+    ///
+    /// **Default**: `None` (falls back to `OTEL_EXPORTER_OTLP_PROTOCOL`, then http/protobuf)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+    pub fn set_otlp_traces_protocol(&mut self, protocol: String) -> &mut Self {
+        self.config
+            .otlp_traces_protocol
+            .set_code(OtlpProtocol::parse_optional(protocol));
+        self
+    }
+
+    /// Set the OTLP traces timeout in milliseconds.
+    ///
+    /// **Default**: unset (falls back to `OTEL_EXPORTER_OTLP_TIMEOUT`, then 10000)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`
+    pub fn set_otlp_traces_timeout(&mut self, timeout: u32) -> &mut Self {
+        self.config.otlp_traces_timeout.set_code(timeout);
         self
     }
 
