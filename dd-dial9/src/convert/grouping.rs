@@ -533,7 +533,9 @@ impl CoalescingWake {
     /// same waking task, within the coalescing window of the entry's first sub-wake.
     fn should_coalesce(&self, timestamp_ns: u64, waker_task_id: TaskId, window_ns: u64) -> bool {
         self.waker_task_id == waker_task_id
-            && timestamp_ns.saturating_sub(self.first_timestamp_ns) < window_ns
+            && timestamp_ns
+                .checked_sub(self.first_timestamp_ns)
+                .is_some_and(|dist| dist < window_ns)
     }
 
     fn into_coalesced_wake(self, worker: WorkerId) -> CoalescedWake {
