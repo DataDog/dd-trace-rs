@@ -642,6 +642,8 @@ dependencies = [
  "getrandom 0.4.3",
  "hashbrown 0.15.5",
  "hostname",
+ "http",
+ "http-body-util",
  "hyper",
  "libc",
  "libdd-capabilities-impl",
