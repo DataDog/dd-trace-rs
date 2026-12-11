@@ -721,7 +721,9 @@ fn make_tracer(
             Some(registry.clone()),
         );
 
-        let agent_response_handler = sampler.on_agent_response();
+        // No agent rates are received in OTLP mode: leave the sampler on its `Default` mechanism.
+        let agent_response_handler =
+            (!otlp_utils::traces::enabled(&config)).then(|| sampler.on_agent_response());
 
         let dd_resource =
             create_dd_resource(resource.unwrap_or(Resource::builder().build()), &config);
@@ -750,7 +752,7 @@ fn make_tracer(
                 config.clone(),
                 registry.clone(),
                 resource_slot.clone(),
-                Some(agent_response_handler),
+                agent_response_handler,
             ) {
                 Ok(span_processor) => {
                     tracer_provider_builder =
