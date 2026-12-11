@@ -1,0 +1,14 @@
+schema-version: v1
+kind: mergegate
+rules:
+  - require: pull-request-freshness
+    max_age: 10d
+  - require: all-files-are-owned
+  - require: commit-signatures
+allowed_overrides:
+  - description: Codeowner approval bypass for system tests
+    #teams: [my-github-team]
+    users: [dd-octo-sts]
+    rules: [reviewers-approval]
+    paths: [".github/workflows/test.yaml"]
+    max_risk_level: low
