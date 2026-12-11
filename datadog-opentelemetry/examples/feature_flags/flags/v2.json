@@ -1,0 +1,93 @@
+{
+  "createdAt": "2026-01-02T00:00:00Z",
+  "format": "SERVER",
+  "environment": {
+    "name": "local-sample"
+  },
+  "flags": {
+    "new-checkout": {
+      "key": "new-checkout",
+      "enabled": true,
+      "variationType": "BOOLEAN",
+      "variations": {
+        "on": {
+          "key": "on",
+          "value": true
+        },
+        "off": {
+          "key": "off",
+          "value": false
+        }
+      },
+      "allocations": [
+        {
+          "key": "general-availability",
+          "rules": [],
+          "splits": [
+            {
+              "variationKey": "on",
+              "shards": []
+            }
+          ],
+          "doLog": true
+        }
+      ]
+    },
+    "button-color": {
+      "key": "button-color",
+      "enabled": true,
+      "variationType": "STRING",
+      "variations": {
+        "blue": {
+          "key": "blue",
+          "value": "blue"
+        },
+        "green": {
+          "key": "green",
+          "value": "green"
+        }
+      },
+      "allocations": [
+        {
+          "key": "button-color-experiment",
+          "rules": [],
+          "splits": [
+            {
+              "variationKey": "blue",
+              "shards": [
+                {
+                  "salt": "button-color",
+                  "totalShards": 10000,
+                  "ranges": [
+                    {
+                      "start": 0,
+                      "end": 5000
+                    }
+                  ]
+                }
+              ],
+              "serialId": 1
+            },
+            {
+              "variationKey": "green",
+              "shards": [
+                {
+                  "salt": "button-color",
+                  "totalShards": 10000,
+                  "ranges": [
+                    {
+                      "start": 5000,
+                      "end": 10000
+                    }
+                  ]
+                }
+              ],
+              "serialId": 2
+            }
+          ],
+          "doLog": true
+        }
+      ]
+    }
+  }
+}
