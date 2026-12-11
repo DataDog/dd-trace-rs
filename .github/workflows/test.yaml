@@ -206,7 +206,7 @@ jobs:
     concurrency:
       group: ci-${{ github.ref }}-${{ github.event_name }}-system-tests
       cancel-in-progress: true
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@e1a80b63d4e0e4b06b7a1f20c1391f01d6aeb926  # main
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@3b4c5af8885e7bbdc47db24e968c615a23ac914a  # main
     permissions:
       contents: read
       id-token: write
@@ -216,6 +216,6 @@ jobs:
       scenarios_groups: tracer_release
       desired_execution_time: 600
       parametric_job_count: 2
-      ref: e1a80b63d4e0e4b06b7a1f20c1391f01d6aeb926 # main
+      ref: 3b4c5af8885e7bbdc47db24e968c615a23ac914a # main
       push_to_test_optimization: true
       skip_empty_scenarios: ${{ github.ref != 'refs/heads/main' && github.event_name != 'schedule' }}
