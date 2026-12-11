@@ -898,7 +898,7 @@ impl Display for TracePropagationBehaviorExtract {
 pub(crate) struct HttpErrorStatuses(Vec<RangeInclusive<u16>>);
 
 impl HttpErrorStatuses {
-    fn range(range: RangeInclusive<u16>) -> Self {
+    pub(crate) fn range(range: RangeInclusive<u16>) -> Self {
         Self(vec![range])
     }
 
@@ -2192,6 +2192,11 @@ impl Config {
     /// Returns the HTTP status codes that mark client spans as errors.
     pub(crate) fn trace_http_client_error_statuses(&self) -> &HttpErrorStatuses {
         self.trace_http_client_error_statuses.value()
+    }
+
+    /// Returns whether `DD_TRACE_HTTP_CLIENT_ERROR_STATUSES` is left to its default.
+    pub(crate) fn trace_http_client_error_statuses_is_default(&self) -> bool {
+        self.trace_http_client_error_statuses.is_default_value()
     }
 
     /// Returns the trace propagation behavior when extracting trace context.

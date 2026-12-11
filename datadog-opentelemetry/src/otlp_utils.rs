@@ -217,6 +217,11 @@ pub(crate) mod traces {
         has("otlp") && !has("none") && !config.trace_agent_protocol_version_is_set()
     }
 
+    /// Whether traces are exported over OTLP with OTel semantics.
+    pub(crate) fn otel_semantics(config: &Config) -> bool {
+        config.trace_otel_semantics_enabled() && enabled(config)
+    }
+
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
         config
             .otlp_traces_protocol()

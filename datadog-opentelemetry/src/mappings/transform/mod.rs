@@ -390,6 +390,24 @@ fn status_to_error<'a>(
     1
 }
 
+/// Replaces an unknown `http.request.method` by `_OTHER`, keeping it in
+/// `http.request.method_original`.
+fn normalize_http_method(dd_span: &mut DdSpan) {
+    let key = SpanStr::from_static_str("http.request.method");
+    let Some(method) = dd_span.meta.get(&key) else {
+        return;
+    };
+    if is_known_http_method(method.as_str()) || method.as_str() == "_OTHER" {
+        return;
+    }
+    let original = method.clone();
+    dd_span.meta.insert(key, SpanStr::from_static_str("_OTHER"));
+    dd_span.meta.insert(
+        SpanStr::from_static_str("http.request.method_original"),
+        original,
+    );
+}
+
 /// https://github.com/DataDog/datadog-agent/blob/a4dea246effb49f2781b451a5b60aa2524fbef75/pkg/trace/transform/transform.go#L328
 fn tag_span_if_contains_exception(dd_span: &mut DdSpan) {
     if dd_span
@@ -547,16 +565,23 @@ struct SpanExtractArgs<'a, 'b> {
     resource: &'a Resource,
     alloc: &'a Bump,
     span_attrs: AttributeIndices,
+    otel_semantics: bool,
 }
 
 impl<'a, 'b> SpanExtractArgs<'a, 'b> {
-    pub fn new(span: &'b SdkSpan<'a>, resource: &'a Resource, alloc: &'a Bump) -> Self {
+    pub fn new(
+        span: &'b SdkSpan<'a>,
+        resource: &'a Resource,
+        alloc: &'a Bump,
+        otel_semantics: bool,
+    ) -> Self {
         let span_attrs = AttributeIndices::from_attribute_slice(span.attributes);
         Self {
             span,
             span_attrs,
             resource,
             alloc,
+            otel_semantics,
         }
     }
 }
@@ -605,6 +630,10 @@ impl<'a> OtelSpan<'a> for SpanExtractArgs<'a, '_> {
 
     fn otel_resource(&self) -> &'a Resource {
         self.resource
+    }
+
+    fn otel_semantics(&self) -> bool {
+        self.otel_semantics
     }
 }
 
@@ -728,7 +757,7 @@ pub fn otel_span_to_dd_span<'a>(
     // If we use CSS we could probably do only 1. if we know the span is going to be dropped before
     // being sent...
 
-    let span_extracted = SpanExtractArgs::new(otel_span, otel_resource, alloc);
+    let span_extracted = SpanExtractArgs::new(otel_span, otel_resource, alloc, otel_semantics);
 
     // Top level spans are computed later
     let is_top_level = false;
@@ -812,6 +841,10 @@ pub fn otel_span_to_dd_span<'a>(
                 set_meta_otlp_with_semconv_mappings(key, value, dd_span, alloc, otel_semantics);
             }
         }
+    }
+
+    if otel_semantics {
+        normalize_http_method(dd_span);
     }
 
     // `otel_span_to_dd_span_minimal` cleared the collections above; extend reuses the
@@ -1225,6 +1258,68 @@ mod tests {
         );
         assert!(!meta.contains_key("http.request.method"));
         assert!(!metrics.contains_key("http.response.status_code"));
+    }
+
+    #[test]
+    fn otel_semantics_drops_datadog_http_keys() {
+        let attrs = || {
+            vec![
+                kv("http.request.method", "GET"),
+                kv("http.method", "GET"),
+                kv("http.url", "http://weblog:7777/"),
+                kv("http.useragent", "curl"),
+                kv("http.client_ip", "203.0.113.42"),
+                kv("out.host", "weblog"),
+                kv("http.endpoint", "/users/{param:int}"),
+            ]
+        };
+        let (meta, _) = exported_attributes(SpanKind::Client, attrs(), true);
+        for key in [
+            "http.method",
+            "http.url",
+            "http.useragent",
+            "http.client_ip",
+            "out.host",
+        ] {
+            assert!(!meta.contains_key(key), "unexpected {key}: {meta:?}");
+        }
+        // Datadog-only attributes are retained
+        assert!(meta.contains_key("http.endpoint"));
+
+        let (meta, _) = exported_attributes(SpanKind::Client, attrs(), false);
+        assert!(meta.contains_key("http.url") && meta.contains_key("out.host"));
+    }
+
+    #[test]
+    fn otel_semantics_normalizes_unknown_http_method() {
+        let attrs = || vec![kv("http.request.method", "PROPFIND"), kv("http.route", "/")];
+
+        let (meta, _) = exported_attributes(SpanKind::Server, attrs(), true);
+        assert_eq!(
+            meta.get("http.request.method").map(String::as_str),
+            Some("_OTHER")
+        );
+        assert_eq!(
+            meta.get("http.request.method_original").map(String::as_str),
+            Some("PROPFIND")
+        );
+
+        let (meta, _) = exported_attributes(SpanKind::Server, attrs(), false);
+        assert_eq!(
+            meta.get("http.method").map(String::as_str),
+            Some("PROPFIND")
+        );
+        assert!(!meta.contains_key("http.request.method_original"));
+
+        let (meta, _) = exported_attributes(
+            SpanKind::Server,
+            vec![kv("http.request.method", "PATCH")],
+            true,
+        );
+        assert_eq!(
+            meta.get("http.request.method").map(String::as_str),
+            Some("PATCH")
+        );
     }
 
     #[test]
