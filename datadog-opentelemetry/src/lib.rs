@@ -721,14 +721,9 @@ fn make_tracer(
             Some(registry.clone()),
         );
 
-        // OTLP mode: no agent rates are ever received (the OTLP send path returns
-        // `AgentResponse::Unchanged`). Don't wire them, so that when no sampling rule matches the
-        // sampler explicitly keeps every trace at rate 1.0 with the `Default` mechanism
-        // (`_dd.p.dm=-0`), as the Go, Java and .NET SDKs do in OTLP mode.
-        let agent_response_handler = (!config
-            .otlp_signal_config(core::configuration::otlp::Signal::Traces)
-            .enabled)
-            .then(|| sampler.on_agent_response());
+        // No agent rates are received in OTLP mode: leave the sampler on its `Default` mechanism.
+        let agent_response_handler =
+            (!otlp_utils::traces::enabled(&config)).then(|| sampler.on_agent_response());
 
         let dd_resource =
             create_dd_resource(resource.unwrap_or(Resource::builder().build()), &config);

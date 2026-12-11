@@ -644,8 +644,8 @@ dependencies = [
  "hyper",
  "libc",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-data-pipeline",
+ "libdd-host-identity",
  "libdd-library-config",
  "libdd-otel-thread-ctx",
  "libdd-profiling-heap-allocator",
@@ -656,6 +656,7 @@ dependencies = [
  "libdd-tinybytes",
  "libdd-trace-model",
  "libdd-trace-utils",
+ "libdd-types",
  "log",
  "opentelemetry",
  "opentelemetry-appender-log",
@@ -684,16 +685,6 @@ version = "0.7.0"
 dependencies = [
  "arc-swap",
  "opentelemetry",
-]
-
-[[package]]
-name = "deranged"
-version = "0.5.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
-dependencies = [
- "powerfmt",
- "serde_core",
 ]
 
 [[package]]
@@ -1015,17 +1006,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -1523,8 +1503,7 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "libdd-capabilities"
 version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebd351a5b324c0dc9eaca9a78a6c86660e01154fc1bfbd3f8995365342a13861"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1537,55 +1516,23 @@ dependencies = [
 [[package]]
 name = "libdd-capabilities-impl"
 version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e8eca6041d5a63754d507f8ac5583a2c1be9bb1a79aaf0bf5b3843c7c65c410"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "bytes",
  "http",
  "http-body-util",
  "libdd-capabilities",
- "libdd-common",
+ "libdd-networking",
+ "libdd-process-utils",
+ "libdd-types",
  "tokio",
-]
-
-[[package]]
-name = "libdd-common"
-version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03efb40c494f1fbbea365f94f82bfd6d15a92a342914372e873cc4724a1269e0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "bytes",
- "const_format",
- "futures",
- "hex",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "libc",
- "nix",
- "pin-project",
- "regex",
- "rustls",
- "rustls-platform-verifier 0.6.2",
- "serde",
- "static_assertions",
- "thiserror 2.0.19",
- "tokio",
- "tower-service",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "libdd-data-pipeline"
 version = "14.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9e45d08f743601ecba1990c52ab6511d85a866a25145c4b78a5b27618823f81"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1600,10 +1547,12 @@ dependencies = [
  "hyper-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-data-pipeline-core",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
+ "libdd-host-identity",
+ "libdd-networking",
+ "libdd-regex",
  "libdd-shared-runtime",
  "libdd-telemetry",
  "libdd-tinybytes",
@@ -1611,6 +1560,7 @@ dependencies = [
  "libdd-trace-protobuf",
  "libdd-trace-stats",
  "libdd-trace-utils",
+ "libdd-types",
  "prost",
  "rand 0.8.7",
  "rmp-serde",
@@ -1628,25 +1578,26 @@ dependencies = [
 [[package]]
 name = "libdd-data-pipeline-core"
 version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99c74647e52b55794232aa36734cc511b955f8765f6fc7f2507a091af71822bb"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "http",
  "libdd-capabilities",
- "libdd-common",
+ "libdd-host-identity",
+ "libdd-regex",
  "libdd-trace-obfuscation",
+ "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
+ "libdd-types",
  "serde_json",
  "thiserror 2.0.19",
 ]
 
 [[package]]
 name = "libdd-ddsketch"
-version = "1.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dd02b4bd64a7fe7871c85fc1a00b37971da6ec248499d08a1daed59de810ff6"
+version = "1.2.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "prost",
 ]
@@ -1654,25 +1605,42 @@ dependencies = [
 [[package]]
 name = "libdd-dogstatsd-client"
 version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80aa498ae7f9e4c3f76348660d2a617a5ff13490c353566995497a1dcd69d5de"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "async-trait",
  "cadence",
  "http",
- "libdd-common",
+ "libdd-networking",
+ "libdd-process-utils",
  "libdd-shared-runtime",
+ "libdd-types",
  "serde",
  "tokio",
  "tracing",
 ]
 
 [[package]]
+name = "libdd-env"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+
+[[package]]
+name = "libdd-host-identity"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "http",
+ "libc",
+ "libdd-env",
+ "libdd-regex",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "libdd-library-config"
 version = "5.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "acd8d640c921896ba2e93e250323de2891709d66b037578e9b95e613a127651e"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "libc",
@@ -1686,39 +1654,80 @@ dependencies = [
 ]
 
 [[package]]
+name = "libdd-networking"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libdd-process-utils",
+ "libdd-types",
+ "libdd-weak-waker",
+ "pin-project",
+ "rustls",
+ "rustls-platform-verifier 0.6.2",
+ "thiserror 2.0.19",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
 name = "libdd-otel-thread-ctx"
 version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a799f6a524470c665146bc7fee80c0c65d591ceb9d599def7a859394fae807f"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "elf",
 ]
 
 [[package]]
+name = "libdd-process-utils"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "libc",
+ "nix",
+ "thiserror 2.0.19",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "libdd-profiling-heap-allocator"
 version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "596970a6daeeecd1e7b4034e443eea5249a07681490bfb2d6488ad71d98ee714"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "libdd-profiling-heap-sampler",
 ]
 
 [[package]]
 name = "libdd-profiling-heap-sampler"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8faacabf9d7568527593ad6b3adf94d6c93dc951e0e7d9dfaa1c83a6797850d"
+version = "1.1.3"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "bindgen",
  "cc",
 ]
 
 [[package]]
+name = "libdd-regex"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "regex",
+]
+
+[[package]]
 name = "libdd-remote-config"
 version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a1efafad36c617717f1306a302f1d8e87c9146152680148a5af086ab99b371c"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "base64",
@@ -1731,8 +1740,11 @@ dependencies = [
  "http-body-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
+ "libdd-host-identity",
+ "libdd-networking",
+ "libdd-regex",
  "libdd-trace-protobuf",
+ "libdd-types",
  "manual_future",
  "serde",
  "serde_json",
@@ -1740,7 +1752,6 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.19",
- "time",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1750,10 +1761,9 @@ dependencies = [
 [[package]]
 name = "libdd-sampling"
 version = "10.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e52b94dd62af71cfb8ed62926462e5274b85f7707ddae414dac47a8ef86d6d8"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
- "libdd-common",
+ "libdd-types",
  "lru",
  "serde",
  "serde_json",
@@ -1762,17 +1772,17 @@ dependencies = [
 [[package]]
 name = "libdd-shared-runtime"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e243e75cd2ceb2840c3c44d0f35b65662a8cf65d1c478badf67a0e42572fe177"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "async-trait",
  "futures",
  "futures-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
+ "libdd-regex",
+ "libdd-types",
+ "libdd-weak-waker",
  "tokio",
- "tokio-util",
  "tracing",
  "wasm-bindgen-futures",
 ]
@@ -1780,8 +1790,7 @@ dependencies = [
 [[package]]
 name = "libdd-telemetry"
 version = "12.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a4ddc50d66693bce21132dc117b256039a8e6fd81f30e5fec0d99942a55ea69"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1792,14 +1801,19 @@ dependencies = [
  "http",
  "libc",
  "libdd-capabilities",
- "libdd-common",
  "libdd-ddsketch",
+ "libdd-env",
+ "libdd-host-identity",
+ "libdd-networking",
  "libdd-shared-runtime",
+ "libdd-types",
  "serde",
+ "serde-json-core",
  "serde_json",
  "strum",
  "strum_macros",
  "sys-info",
+ "thiserror 2.0.19",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1811,8 +1825,7 @@ dependencies = [
 [[package]]
 name = "libdd-tinybytes"
 version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13cc057099a83139204f195f8af629c82b1aa6f89fef18de449d767901e79fa6"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "libdd-trace-model",
  "serde",
@@ -1821,28 +1834,27 @@ dependencies = [
 [[package]]
 name = "libdd-trace-model"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5f9e207fa4eb1f2b8dbedf2b687706968341addd7092b57d8ad5b6d6c51d15a"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 
 [[package]]
 name = "libdd-trace-normalization"
 version = "4.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31ceafaba82e03add2e5b95a101c13c6a212b5712fe22d87b19b1e5e297610c8"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
+ "libdd-trace-model",
  "libdd-trace-protobuf",
 ]
 
 [[package]]
 name = "libdd-trace-obfuscation"
 version = "12.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d16ec4123b5a147ff54a40188a6dea72252f009c1a1339a5970753946efcb53d"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "fluent-uri",
- "libdd-common",
+ "libdd-env",
+ "libdd-regex",
  "libdd-trace-model",
  "libdd-trace-protobuf",
  "libdd-trace-utils",
@@ -1856,19 +1868,30 @@ dependencies = [
 [[package]]
 name = "libdd-trace-protobuf"
 version = "5.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "393dffe95ff0982bcd5fb6a92fbf245791483115ea7ce1e49004c5b3e52ce75c"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
+ "libdd-trace-model",
  "prost",
  "serde",
  "serde_bytes",
 ]
 
 [[package]]
+name = "libdd-trace-semantics"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "libdd-trace-model",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libdd-trace-stats"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "864a9475628e3b1dbccaf69b1a1249a6c9f502227aae12b828c11a0c27add7e5"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1878,14 +1901,16 @@ dependencies = [
  "http",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
  "libdd-shared-runtime",
  "libdd-telemetry",
+ "libdd-trace-model",
  "libdd-trace-obfuscation",
  "libdd-trace-protobuf",
+ "libdd-trace-semantics",
  "libdd-trace-utils",
+ "libdd-types",
  "rmp-serde",
  "serde",
  "tokio",
@@ -1896,8 +1921,7 @@ dependencies = [
 [[package]]
 name = "libdd-trace-utils"
 version = "16.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a247012a16d7d04c1a132cb7f7e91e52154bbb9f9eb63c3f50fc5de1243ff13c"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -1918,12 +1942,14 @@ dependencies = [
  "indexmap",
  "itoa",
  "libdd-capabilities",
- "libdd-capabilities-impl",
- "libdd-common",
+ "libdd-host-identity",
+ "libdd-networking",
+ "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-model",
  "libdd-trace-normalization",
  "libdd-trace-protobuf",
+ "libdd-types",
  "prost",
  "rand 0.8.7",
  "rmp",
@@ -1938,6 +1964,28 @@ dependencies = [
  "tokio",
  "tracing",
  "urlencoding",
+]
+
+[[package]]
+name = "libdd-types"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "const_format",
+ "hex",
+ "http",
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
+name = "libdd-weak-waker"
+version = "0.1.0"
+source = "git+https://github.com/DataDog/libdatadog?rev=aa64fb4bc89c97f626a133c2fce4e12279941dfd#aa64fb4bc89c97f626a133c2fce4e12279941dfd"
+dependencies = [
+ "futures-util",
 ]
 
 [[package]]
@@ -1985,11 +2033,11 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "lru"
-version = "0.16.4"
+version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -2084,12 +2132,6 @@ checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "num-conv"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d515d32fb182ee37cda2ccdcb92950d6a3c2893aa280e540671c2cd0f3b1d9"
 
 [[package]]
 name = "num-traits"
@@ -2357,12 +2399,6 @@ checksum = "0103b1cef7ec0cf76490e969665504990193874ea05c85ff9bab8b911d0a0564"
 dependencies = [
  "zerovec",
 ]
-
-[[package]]
-name = "powerfmt"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "ppv-lite86"
@@ -3023,6 +3059,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-json-core"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b81787e655bd59cecadc91f7b6b8651330b2be6c33246039a65e5cd6f4e0828"
+dependencies = [
+ "ryu",
+ "serde",
+]
+
+[[package]]
 name = "serde-transcode"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3406,37 +3452,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "time"
-version = "0.3.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9e442fc33d7fdb45aa9bfeb312c095964abdf596f7567261062b2a7107aaabd"
-dependencies = [
- "deranged",
- "itoa",
- "num-conv",
- "powerfmt",
- "serde_core",
- "time-core",
- "time-macros",
-]
-
-[[package]]
-name = "time-core"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b36ee98fd31ec7426d599183e8fe26932a8dc1fb76ddb6214d05493377d34ca"
-
-[[package]]
-name = "time-macros"
-version = "0.2.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e552d1249bf61ac2a52db88179fd0673def1e1ad8243a00d9ec9ed71fee3dd"
-dependencies = [
- "num-conv",
- "time-core",
 ]
 
 [[package]]
