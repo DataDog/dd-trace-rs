@@ -342,8 +342,10 @@ impl Dial9Profiler {
         ];
 
         let locations = synthetic_location(poll.spawn_loc.as_deref().unwrap_or(FRAME_POLLING));
+        self.add_sample(end_ns, locations, &values(duration), labels)?;
         self.counters.poll_samples += 1;
-        self.add_sample(end_ns, locations, &values(duration), labels)
+
+        Ok(())
     }
 
     /// Closes a park interval, emitting a sample positioned at the interval end. Ignored if no
@@ -385,13 +387,13 @@ impl Dial9Profiler {
                 str_label(LABEL_STATE, STATE_PARKED),
             ];
 
-            self.counters.park_samples += 1;
             self.add_sample(
                 park_end_ns,
                 synthetic_location(FRAME_PARKED),
                 &values(duration),
                 labels,
             )?;
+            self.counters.park_samples += 1;
         }
 
         let Some(sched_wait) = sched_wait else {
@@ -404,13 +406,15 @@ impl Dial9Profiler {
             str_label(LABEL_STATE, STATE_SCHED_DELAY),
         ];
 
-        self.counters.sched_delay_samples += 1;
         self.add_sample(
             end_ns,
             synthetic_location(FRAME_SCHED_DELAY),
             &values(sched_wait_i64),
             labels,
-        )
+        )?;
+        self.counters.sched_delay_samples += 1;
+
+        Ok(())
     }
 
     /// Emits one discrete sample for a wake event.
@@ -431,13 +435,15 @@ impl Dial9Profiler {
     ) -> anyhow::Result<()> {
         let locations = synthetic_location(wake_leaf_frame(waker_task_id));
 
-        self.counters.wake_samples += 1;
         self.add_sample(
             timestamp_ns,
             locations,
             &values(1),
             wake_labels(woken_task_id, waker_task_id, worker),
-        )
+        )?;
+        self.counters.wake_samples += 1;
+
+        Ok(())
     }
 
     /// Adds one pprof sample with the given locations, values, and labels. Attaches the timeline
@@ -453,6 +459,14 @@ impl Dial9Profiler {
             .clock
             .and_then(|clock| NonZeroI64::new(clock.to_epoch_ns(monotonic_ns)));
 
+        let sample = api::Sample {
+            locations,
+            values,
+            labels: labels.into_iter().collect(),
+        };
+
+        self.profile.try_add_sample(sample, timestamp)?;
+
         match timestamp {
             Some(ts) => {
                 let ts = ts.get();
@@ -464,14 +478,6 @@ impl Dial9Profiler {
             }
             None => self.counters.untimestamped_samples += 1,
         }
-
-        let sample = api::Sample {
-            locations,
-            values,
-            labels: labels.into_iter().collect(),
-        };
-
-        self.profile.try_add_sample(sample, timestamp)?;
         self.counters.samples += 1;
 
         Ok(())
