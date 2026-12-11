@@ -136,12 +136,19 @@ fn add_config_metadata<'a>(
     obfuscate_query_strings(dd_span, cached_config);
 }
 
-/// Redacts the sensitive values in the query string of the `http.url` and `url.query` tags, see
-/// `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`.
+/// Redacts the sensitive values in the query string of the `http.url`, `http.target` and
+/// `url.query` tags, see `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`.
 fn obfuscate_query_strings(dd_span: &mut DdSpan, cached_config: &CachedConfig) {
     obfuscate_tag(
         dd_span,
         "http.url",
+        &cached_config.query_string_obfuscation,
+        QueryStringObfuscation::obfuscate_url,
+    );
+    // From the deprecated `http.target` attribute, a path with its query string
+    obfuscate_tag(
+        dd_span,
+        "http.target",
         &cached_config.query_string_obfuscation,
         QueryStringObfuscation::obfuscate_url,
     );
@@ -399,6 +406,7 @@ mod tests {
         span_data.attributes = vec![
             opentelemetry::KeyValue::new("url.full", "http://localhost:7777/?token=value#section"),
             opentelemetry::KeyValue::new("url.query", "token=value&key1=val1"),
+            opentelemetry::KeyValue::new("http.target", "/login?token=value"),
         ];
 
         // Declared last: the pooled spans borrow from everything above
@@ -422,6 +430,7 @@ mod tests {
             Some("http://localhost:7777/?<redacted>#section")
         );
         assert_eq!(meta("url.query"), Some("<redacted>&key1=val1"));
+        assert_eq!(meta("http.target"), Some("/login?<redacted>"));
     }
 
     #[test]
