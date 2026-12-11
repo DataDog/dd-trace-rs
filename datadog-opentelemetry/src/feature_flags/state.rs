@@ -115,8 +115,8 @@ impl FlagsState {
     pub(crate) async fn wait_for_configuration(&self, timeout: Duration) -> bool {
         let mut rx = self.generation.subscribe();
         let wait = rx.wait_for(|_| self.snapshot.load().is_some());
-        let ready = matches!(tokio::time::timeout(timeout, wait).await, Ok(Ok(_)));
-        ready
+        let result = tokio::time::timeout(timeout, wait).await;
+        matches!(result, Ok(Ok(_)))
     }
 
     pub(crate) fn settings(&self) -> FlagsSettings {
@@ -236,7 +236,11 @@ mod tests {
     #[tokio::test]
     async fn wait_for_configuration_times_out_then_succeeds() {
         let state = Arc::new(FlagsState::new());
-        assert!(!state.wait_for_configuration(Duration::from_millis(10)).await);
+        assert!(
+            !state
+                .wait_for_configuration(Duration::from_millis(10))
+                .await
+        );
 
         let waiter = {
             let state = Arc::clone(&state);

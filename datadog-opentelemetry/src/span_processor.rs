@@ -522,7 +522,11 @@ impl DatadogSpanProcessor {
             }
         }
         #[cfg(feature = "feature-flags")]
-        if config.remote_config_enabled() && config.enabled() {
+        if config.remote_config_enabled()
+            && config.enabled()
+            && config.feature_flags_enabled()
+            && config.feature_flags_exposures_enabled()
+        {
             if let Err(e) = crate::feature_flags::exposures::ExposureWriterWorker::start(
                 &config,
                 crate::feature_flags::state::FlagsState::global(),

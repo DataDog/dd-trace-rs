@@ -8,16 +8,16 @@
 //! exposures are pushed to an in-memory queue drained by the exposure writer.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libdd_ffe::ExpectedFlagType;
 use libdd_ffe::rules_based::{
     self as ffe, Assignment, AssignmentReason, AssignmentValue, Attribute, EvaluationOptions,
     FeatureValue, Str,
 };
 use libdd_ffe::telemetry::exposures::FfeExposure;
+use libdd_ffe::ExpectedFlagType;
 use open_feature::async_trait;
 use open_feature::provider::{
     FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails,
@@ -609,8 +609,10 @@ mod tests {
     }
 
     fn case_context(case: &Case) -> EvaluationContext {
-        let mut ctx = EvaluationContext::default();
-        ctx.targeting_key = case.targeting_key.clone();
+        let mut ctx = EvaluationContext {
+            targeting_key: case.targeting_key.clone(),
+            ..Default::default()
+        };
         for (key, value) in &case.attributes {
             let field = match value {
                 serde_json::Value::Bool(b) => EvaluationContextFieldValue::Bool(*b),
