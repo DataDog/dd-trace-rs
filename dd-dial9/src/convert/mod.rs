@@ -327,7 +327,11 @@ impl Dial9Profiler {
             return Ok(());
         };
 
-        let duration = i64::try_from(end_ns.saturating_sub(poll.start_ns)).unwrap_or(i64::MAX);
+        if end_ns <= poll.start_ns {
+            return Ok(());
+        }
+
+        let duration = i64::try_from(end_ns - poll.start_ns).unwrap_or(i64::MAX);
         let mut lane_buf = WorkerLaneBuf::default();
         let labels = [
             num_label(
@@ -874,6 +878,25 @@ mod tests {
         profiler.finish_poll(WorkerId::from(3u64), 500).unwrap();
         assert!(profiler.pending_polls.is_empty());
         assert_eq!(profiler.counters().samples, 0);
+    }
+
+    #[test]
+    fn zero_or_negative_duration_poll_is_dropped() {
+        for end_ns in [100, 50] {
+            let mut profiler = anchored_profiler();
+            let worker = WorkerId::from(1u64);
+            profiler.pending_polls.insert(
+                worker,
+                PendingPoll {
+                    start_ns: 100,
+                    task_id: TaskId::from(7),
+                    spawn_loc: None,
+                },
+            );
+            profiler.finish_poll(worker, end_ns).unwrap();
+            assert!(profiler.pending_polls.is_empty());
+            assert_eq!(*profiler.counters(), Counters::default());
+        }
     }
 
     #[test]
