@@ -22,6 +22,7 @@ use rustc_version_runtime::version;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
+    OtelBooleanFlag,
 };
 use crate::core::configuration::supported_configurations::SupportedConfigurations;
 use crate::core::log::LevelFilter;
@@ -1514,7 +1515,8 @@ impl Config {
         }
 
         let cisu = ConfigItemSourceUpdater { sources };
-        let otel_sdk_disabled = cisu.update_bool(default.otel_sdk_disabled);
+        let otel_sdk_disabled =
+            cisu.update_parse_custom::<OtelBooleanFlag, _>(default.otel_sdk_disabled);
 
         Self {
             runtime_id: default.runtime_id,
@@ -5021,10 +5023,17 @@ mod tests {
     }
 
     #[test]
-    fn test_otel_sdk_disabled_invalid_value_is_ignored() {
-        let config = config_from_env(&[("OTEL_SDK_DISABLED", "yes")]);
-        assert!(!config.otel_sdk_disabled());
-        assert!(config.enabled());
+    fn test_otel_sdk_disabled_parses_otel_booleans() {
+        for value in ["true", "TRUE", "True"] {
+            let config = config_from_env(&[("OTEL_SDK_DISABLED", value)]);
+            assert!(config.otel_sdk_disabled(), "{value}");
+            assert!(!config.enabled(), "{value}");
+        }
+        for value in ["", "false", "FALSE", "1", "0", "yes"] {
+            let config = config_from_env(&[("OTEL_SDK_DISABLED", value)]);
+            assert!(!config.otel_sdk_disabled(), "{value}");
+            assert!(config.enabled(), "{value}");
+        }
     }
 
     #[test]
