@@ -2,6 +2,15 @@ include:
   - local: ".gitlab/one-pipeline.locked.yml"
   - project: 'DataDog/apm-reliability/apm-sdks-benchmarks'
     file: '.gitlab/ci-rust-axum-realworld-parallel.yml'
+  # Speedlab macrobenchmarks measuring this pipeline's build; allowed to fail, started per
+  # the workflow:rules below.
+  # See .gitlab/BENCHMARKS.md.
+  - project: 'DataDog/apm-reliability/speedlab'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+    file: '.gitlab/ci-sdk-rust-axum-realworld.yml'
+    inputs:
+      stage: rust-axum-realworld-parallel
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
 
 stages:
   - shared-pipeline-build
@@ -14,6 +23,24 @@ variables:
   REPO_LANG: rust
   REPO_NOTIFICATION_CHANNEL: "#dd-trace-rs-alerts"
   SKIP_SHARED_PIPELINE: "true"
+
+# Every pipeline is still created: the rules below only set the Speedlab run
+# variable. Speedlab macrobenchmark cadence:
+# - main (pushes and schedules) and X.Y.x maintenance branches:
+#   speedlab-rust-axum-realworld starts.
+# - anything else (PRs, mq-working-branch-main-*, tags, the
+#   performance/flaky-benchmarks-monitoring pipelines): manual.
+# A pipeline run with the pipeline variable SPEEDLAB_RUN=true starts it on any
+# branch. See .gitlab/BENCHMARKS.md.
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH =~ /^[0-9]+\.[0-9]+\.x$/
+      variables:
+        SPEEDLAB_RUN: "true"
+    - when: always
 
 default:
   tags: ["arch:amd64"]
