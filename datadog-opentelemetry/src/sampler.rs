@@ -491,6 +491,33 @@ mod tests {
         );
     }
 
+    /// Without agent rates (never delivered in OTLP mode) and without a matching rule, the root
+    /// is kept with the `Default` mechanism (`-0`), not `AGENT_RATE_BY_SERVICE` (`-1`).
+    #[test]
+    fn test_default_mechanism_without_agent_rates() {
+        let config = Arc::new(Config::builder().build());
+        let registry = TraceRegistry::new(config.clone());
+        let sampler = Sampler::new(
+            config,
+            Arc::new(RwLock::new(Resource::builder_empty().build())),
+            Some(registry.clone()),
+        );
+        let decision_maker = |trace_id: TraceId| {
+            sampler.should_sample(None, trace_id, "test", &SpanKind::Server, &[], &[]);
+            let data = registry
+                .get_trace_propagation_data(trace_id.to_bytes())
+                .unwrap();
+            (
+                data.sampling_decision.priority,
+                data.tags.unwrap()[SAMPLING_DECISION_MAKER_TAG_KEY].clone(),
+            )
+        };
+
+        let (priority, dm) = decision_maker(TraceId::from_bytes([3; 16]));
+        assert_eq!(priority, Some(libdd_sampling::priority::AUTO_KEEP));
+        assert_eq!(dm, "-0");
+    }
+
     #[test]
     fn test_trace_state_propagation() {
         let config = Arc::new(Config::builder().build());
