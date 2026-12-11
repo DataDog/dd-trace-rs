@@ -98,25 +98,45 @@ docker rm -f dd-test-agent
 
 ## Option 2: real Datadog Agent
 
-1. Run a Datadog Agent (7.x, recent) on `localhost:8126` with Remote
-   Configuration enabled, which is the default for new installs
-   (`DD_REMOTE_CONFIGURATION_ENABLED=true`). Your organization needs Feature
-   Flags.
+1. Run a Datadog Agent on `localhost:8126` with Remote Configuration enabled.
+   Your organization needs Feature Flags, and the API key needs Remote
+   Configuration (Organization Settings, API Keys). In Docker:
+
+   ```sh
+   docker run -d --name dd-agent \
+     -e DD_API_KEY=<your-api-key> \
+     -e DD_SITE=datadoghq.com \
+     -e DD_HOSTNAME=local-dev \
+     -e DD_APM_ENABLED=true \
+     -e DD_APM_NON_LOCAL_TRAFFIC=true \
+     -e DD_REMOTE_CONFIGURATION_ENABLED=true \
+     -p 8126:8126 \
+     gcr.io/datadoghq/agent:7
+   ```
+
+   Set `DD_SITE` to your organization's site. `DD_HOSTNAME` is required on
+   Docker Desktop, where the Agent cannot detect a hostname and exits. The
+   Agent is ready when its logs show `Remote Configuration is enabled for this
+   organization and agent`.
 2. In Datadog, create the flags for the `feature-flags-sample` service and
    your environment:
    - `new-checkout`: boolean, with a targeting rule on the `country` attribute;
    - `button-color`: string, with variants `blue` and `green`.
 
    You can use any flags: change the keys in `src/main.rs`.
-3. Run the sample with your environment:
+3. Run the sample with your environment. The longer initialization timeout
+   lets the first configuration arrive before the first evaluation:
 
    ```sh
-   DD_ENV=dev cargo run -p feature_flags
+   DD_ENV=dev DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS=60000 \
+     cargo run -p feature_flags
    ```
 
-4. Change the flags in Datadog and watch the output follow (Remote
-   Configuration polls every 5 seconds by default). Exposures show up on each
-   flag's page in Datadog.
+4. Change the flags in Datadog and watch the output follow. Expect up to about
+   a minute: the Agent fetches Remote Configuration from Datadog roughly every
+   50 seconds, and the tracer polls the Agent every 5 seconds. Exposures show
+   up on each flag's page in Datadog.
+5. Clean up with `docker rm -f dd-agent`.
 
 ## Troubleshooting
 
