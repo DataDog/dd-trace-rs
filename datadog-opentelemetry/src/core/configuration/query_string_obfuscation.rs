@@ -65,6 +65,9 @@ impl QueryStringObfuscation {
         let Some((before_query, query)) = before_fragment.split_once('?') else {
             return Cow::Borrowed(url);
         };
+        if query.is_empty() {
+            return Cow::Borrowed(url);
+        }
         if let Self::DropQueryString { .. } = self {
             return Cow::Owned(format!("{before_query}{fragment}"));
         }
@@ -256,7 +259,13 @@ mod tests {
             "/waf#section"
         );
         assert_eq!(obfuscation.obfuscate_query("key1=val1"), "");
-        for url in ["/waf", "/waf#section?ssn=123-45-6789"] {
+        for url in [
+            "/waf",
+            "/waf#section?ssn=123-45-6789",
+            "?",
+            "/waf?",
+            "/waf?#section",
+        ] {
             assert!(
                 matches!(obfuscation.obfuscate_url(url), Cow::Borrowed(u) if u == url),
                 "{url}"

@@ -391,6 +391,40 @@ mod tests {
     }
 
     #[test]
+    fn test_obfuscate_query_strings_of_exported_spans() {
+        let cached_config = CachedConfig::new(&Config::builder().build());
+        let resource = Resource::builder_empty().build();
+        let alloc = Bump::new();
+        let mut span_data = span_data(1, 0, false);
+        span_data.attributes = vec![
+            opentelemetry::KeyValue::new("url.full", "http://localhost:7777/?token=value#section"),
+            opentelemetry::KeyValue::new("url.query", "token=value&key1=val1"),
+        ];
+
+        // Declared last: the pooled spans borrow from everything above
+        let span_pool = SpanPool::with_capacity(1);
+        let chunk = otel_trace_chunk_to_dd_trace_chunk(
+            &cached_config,
+            [&span_data],
+            &resource,
+            &span_pool,
+            &alloc,
+        );
+
+        let meta = |key| {
+            chunk[0]
+                .meta
+                .get(&SpanStr::from_static_str(key))
+                .map(SpanStr::as_str)
+        };
+        assert_eq!(
+            meta("http.url"),
+            Some("http://localhost:7777/?<redacted>#section")
+        );
+        assert_eq!(meta("url.query"), Some("<redacted>&key1=val1"));
+    }
+
+    #[test]
     fn test_drop_query_strings() {
         let mut cached_config = CachedConfig::new(&Config::builder().build());
         cached_config.query_string_obfuscation = QueryStringObfuscation::parse("(").unwrap();
