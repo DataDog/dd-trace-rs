@@ -126,6 +126,28 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
     matches!(protocol, OtlpProtocol::HttpJson)
 }
 
+/// Per the OTLP spec, only a base endpoint (generic `OTEL_EXPORTER_OTLP_ENDPOINT` or the default)
+/// gets the signal path appended, and only over HTTP. Signal-specific endpoints are used as-is.
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> String {
+    match protocol {
+        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
+            let base = base.trim_end_matches('/');
+            if base.ends_with(path) {
+                base.to_string()
+            } else {
+                format!("{base}{path}")
+            }
+        }
+        OtlpProtocol::Grpc => base.to_string(),
+    }
+}
+
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
     config
@@ -146,7 +168,7 @@ pub(crate) fn get_otlp_metrics_endpoint(
 
     let endpoint = config.otlp_endpoint();
     if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+        return Ok(append_http_signal_path(endpoint, protocol, "/v1/metrics"));
     }
 
     let agent_url = config.trace_agent_url();
@@ -161,7 +183,11 @@ pub(crate) fn get_otlp_metrics_endpoint(
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
     };
 
-    Ok(format!("http://{host}:{port}"))
+    Ok(append_http_signal_path(
+        &format!("http://{host}:{port}"),
+        protocol,
+        "/v1/metrics",
+    ))
 }
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
@@ -193,7 +219,7 @@ pub(crate) fn get_otlp_logs_endpoint(
 
     let endpoint = config.otlp_endpoint();
     if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
+        return Ok(append_http_signal_path(endpoint, protocol, "/v1/logs"));
     }
 
     let agent_url = config.trace_agent_url();
@@ -208,7 +234,11 @@ pub(crate) fn get_otlp_logs_endpoint(
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
     };
 
-    Ok(format!("http://{host}:{port}"))
+    Ok(append_http_signal_path(
+        &format!("http://{host}:{port}"),
+        protocol,
+        "/v1/logs",
+    ))
 }
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
@@ -218,4 +248,89 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
         return timeout;
     }
     config.otlp_timeout()
+}
+
+#[cfg(all(
+    test,
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_otlp_endpoint_path() {
+        // (protocol, signal endpoint, generic endpoint, expected metrics, expected logs)
+        let cases = [
+            // Signal-specific endpoints are used as-is.
+            (
+                "http/protobuf",
+                "http://c:1/custom",
+                "",
+                "http://c:1/custom",
+                "http://c:1/custom",
+            ),
+            (
+                "http/protobuf",
+                "http://c:1/custom",
+                "http://g:2",
+                "http://c:1/custom",
+                "http://c:1/custom",
+            ),
+            // The generic endpoint is a base: the path is appended over HTTP only.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/logs",
+            ),
+            // A generic endpoint already ending in the signal path is not duplicated.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/metrics/v1/logs",
+            ),
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/logs/",
+                "http://g:2/v1/logs/v1/metrics",
+                "http://g:2/v1/logs",
+            ),
+            ("grpc", "", "http://g:2", "http://g:2", "http://g:2"),
+            // Default endpoint.
+            (
+                "http/protobuf",
+                "",
+                "",
+                "http://localhost:4318/v1/metrics",
+                "http://localhost:4318/v1/logs",
+            ),
+            (
+                "grpc",
+                "",
+                "",
+                "http://localhost:4317",
+                "http://localhost:4317",
+            ),
+        ];
+        for (proto, signal, generic, metrics, logs) in cases {
+            let config = Config::builder()
+                .set_otlp_metrics_endpoint(signal.to_string())
+                .set_otlp_logs_endpoint(signal.to_string())
+                .set_otlp_endpoint(generic.to_string())
+                .build();
+            let protocol = proto.parse().unwrap();
+            assert_eq!(
+                get_otlp_metrics_endpoint(&config, &protocol).unwrap(),
+                metrics
+            );
+            assert_eq!(get_otlp_logs_endpoint(&config, &protocol).unwrap(), logs);
+        }
+    }
 }

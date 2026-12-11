@@ -60,7 +60,7 @@ pub fn create_logger_provider(
         return SdkLoggerProvider::builder().build();
     }
 
-    let mut endpoint = match get_otlp_logs_endpoint(&config, &protocol) {
+    let endpoint = match get_otlp_logs_endpoint(&config, &protocol) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             dd_warn!(
@@ -71,16 +71,9 @@ pub fn create_logger_provider(
         }
     };
 
-    if matches!(protocol, OtlpProtocol::HttpProtobuf) && !endpoint.ends_with("/v1/logs") {
-        endpoint = endpoint.trim_end_matches('/').to_string();
-        if !endpoint.is_empty() {
-            endpoint.push_str("/v1/logs");
-        }
-    }
-
     let timeout = Duration::from_millis(get_otlp_logs_timeout(&config) as u64);
 
-    let exporter = match build_logs_exporter(protocol, endpoint.clone(), timeout) {
+    let exporter = match build_logs_exporter(protocol, endpoint, timeout) {
         Ok(exporter) => exporter,
         Err(err) => {
             dd_warn!(
