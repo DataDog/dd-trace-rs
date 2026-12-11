@@ -644,8 +644,8 @@ pub(super) struct GroupingState {
     /// budget-driven grouping is disabled. Negative values are how
     /// [`should_group`](Self::should_group) stays engaged without a separate mode flag.
     remaining_bytes: Option<i64>,
-    /// The trace timestamp (monotonic ns) at which the budget reloads. Anchored the first time the
-    /// budget is exhausted in a window, and cleared on [`reset_window`](Self::reset_window).
+    /// The trace timestamp (monotonic ns) at which the budget reloads. Anchored on the window's
+    /// first event, and cleared on [`reset_window`](Self::reset_window).
     next_budget_rollover_ns: Option<u64>,
     /// Open buckets, keyed by (worker, state).
     buckets: HashMap<(WorkerId, GroupState), Bucket>,
@@ -674,13 +674,13 @@ impl GroupingState {
 
     /// Returns whether an event at `now_ns` should be grouped.
     ///
-    /// Fast path: when grouping is disabled or budget remains, returns `false` without touching
-    /// the reload schedule. Once exhausted, checks whether the current budget period has elapsed:
-    /// if so, reloads the budget and returns `false` (avoiding entering grouping); otherwise
-    /// returns `true`.
+    /// The reload schedule is advanced first, so a partially spent budget period never leaks
+    /// its remainder into the next one: crossing a period boundary reloads the budget before
+    /// the balance is consulted. When budget-driven grouping is disabled, returns `false`
+    /// without touching the schedule.
     pub(super) fn should_group(&mut self, now_ns: u64) -> bool {
-        if self.remaining_bytes.is_none_or(|r| r > 0) {
-            return false;
+        if self.remaining_bytes.is_none() {
+            return false; // budget-driven grouping disabled
         }
         self.roll_budget_if_due(now_ns);
         self.remaining_bytes.is_some_and(|r| r <= 0)
@@ -879,10 +879,10 @@ impl GroupingState {
     /// Open buckets are deliberately left open: they close on their key's next push,
     /// or at the upload window's drain, so no absorbed sub-event is lost.
     ///
-    /// The first call only anchors the schedule and deliberately does not reload: the budget is
-    /// typically already spent when it runs (that is why the first grouped push happens), and
-    /// undoing that engagement would keep grouping from ever engaging for more than one event
-    /// per period.
+    /// The first call of a window only anchors the schedule (on the window's first event) and
+    /// does not reload: the budget is fresh then (see [`GroupingState::new`] and
+    /// [`reset_window`](Self::reset_window)), so there is nothing to reload before the first
+    /// period ends.
     fn roll_budget_if_due(&mut self, now_ns: u64) {
         let Some(rollover_ns) = self.next_budget_rollover_ns else {
             self.next_budget_rollover_ns =
@@ -1122,12 +1122,12 @@ mod tests {
         });
 
         state.charge_sample(cost);
+        // The window's first event anchors the reload schedule at 100 + 1_000 = 1_100.
         assert!(!state.should_group(100), "within budget");
         state.charge_sample(cost);
         // One sample more than the budget: the overshoot keeps the state negative.
         state.charge_sample(cost);
-        // First exhausted check anchors the reload schedule at 100 + 1_000 = 1_100.
-        assert!(state.should_group(100), "budget consumed, anchors deadline");
+        assert!(state.should_group(100), "budget consumed");
 
         // Before the period end: still grouped.
         assert!(state.should_group(500));
@@ -1148,6 +1148,38 @@ mod tests {
             "not due yet (next reload at 3_000)"
         );
         assert!(!state.should_group(3_100), "second period reloaded");
+    }
+
+    #[test]
+    fn a_partially_spent_period_reloads_at_the_boundary() {
+        // A two-sample allowance over a 1 µs budget period: spending one sample in each of two
+        // trace-time periods must not pool into a single balance. The second period starts with
+        // a fresh budget, so its second event is still emitted individually.
+        let cost = estimate_sample_cost(0, 0);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(2 * cost),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Period 1 (t in [0, 1_000)): one sample spent, one remains. The first event anchors
+        // the reload schedule at 100 + 1_000 = 1_100.
+        assert!(!state.should_group(100));
+        state.charge_sample(cost);
+        assert_eq!(state.remaining_budget_bytes(), Some(u64::from(cost)));
+
+        // Past the period end (1_100): the rollover check runs while bytes remain, so the
+        // boundary reloads the budget before the second sample is spent.
+        assert!(!state.should_group(1_500), "reloaded at the boundary");
+        assert_eq!(
+            state.remaining_budget_bytes(),
+            Some(u64::from(2 * cost)),
+            "the unspent period-1 remainder must not leak into period 2"
+        );
+        state.charge_sample(cost);
+
+        // One sample — half the allowance — spent in period 2: still emitted individually.
+        assert!(!state.should_group(1_600));
     }
 
     #[test]
