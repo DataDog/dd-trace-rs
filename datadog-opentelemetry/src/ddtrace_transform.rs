@@ -62,12 +62,24 @@ where
         let sdk_span = SdkSpan::from_sdk_span_data(s);
 
         let mut dd_span = span_pool.get_span();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, otel_resource, alloc);
+        otel_span_to_dd_span(
+            &mut dd_span,
+            &sdk_span,
+            otel_resource,
+            alloc,
+            cached_config.otel_semantics,
+        );
         otel_sampling_to_dd_sampling(trace_flags, &mut dd_span);
 
         add_config_metadata(&mut dd_span, cached_config, otel_resource);
         if s.parent_span_id == SpanId::INVALID || s.parent_span_is_remote {
             add_local_root_metadata(&mut dd_span, cached_config);
+        }
+        // The Datadog status code tag only served the error status logic above.
+        if cached_config.otel_semantics {
+            dd_span
+                .meta
+                .remove(&SpanStr::from_static_str("http.status_code"));
         }
 
         dd_span
@@ -156,10 +168,36 @@ fn apply_http_error_statuses(dd_span: &mut DdSpan, cached_config: &CachedConfig)
     };
     let was_error = dd_span.error != 0;
     dd_span.error = i32::from(error_statuses.contains(status_code));
+    if cached_config.otel_semantics && dd_span.error != 0 {
+        set_status_code_error_type(dd_span);
+    }
     if was_error && dd_span.error == 0 {
         // The error tags describe the error that was just cleared. Any exception details are
         // still in the span events.
         for key in ["error.message", "error.type", "error.stack"] {
+            dd_span.meta.remove_slow(&SpanStr::from_static_str(key));
+        }
+    }
+}
+
+/// Under OTel semantics, `error.type` is the status code when it made the span an error, and the
+/// status code is then the only description of the error, unless there is an exception.
+fn set_status_code_error_type(dd_span: &mut DdSpan) {
+    let Some(status_code) = dd_span
+        .meta
+        .get(&SpanStr::from_static_str("http.status_code"))
+        .cloned()
+    else {
+        return;
+    };
+    dd_span
+        .meta
+        .insert(SpanStr::from_static_str("error.type"), status_code);
+    if !dd_span
+        .meta
+        .contains_key(&SpanStr::from_static_str("error.stack"))
+    {
+        for key in ["error.message", "error.msg"] {
             dd_span.meta.remove_slow(&SpanStr::from_static_str(key));
         }
     }
@@ -359,6 +397,72 @@ mod tests {
             error_after(&cached_config, span("client", Some("500"), 1)),
             0
         );
+    }
+
+    fn otel_semantics_config() -> CachedConfig {
+        let mut builder = Config::builder();
+        builder
+            .set_otel_traces_exporter("otlp".to_string())
+            .set_trace_otel_semantics_enabled(true);
+        CachedConfig::new(&builder.build())
+    }
+
+    #[test]
+    fn test_otel_semantics_error_statuses() {
+        let cached_config = otel_semantics_config();
+
+        // Client 4xx and 5xx are errors, and the status code is the error type
+        for code in ["400", "500"] {
+            let mut input = span("client", Some(code), 0);
+            input.meta.insert(
+                SpanStr::from_static_str("error.message"),
+                SpanStr::from_static_str("HTTP status"),
+            );
+            apply_http_error_statuses(&mut input, &cached_config);
+            assert_eq!(input.error, 1, "client {code}");
+            assert_eq!(
+                input.meta.get(&SpanStr::from_static_str("error.type")),
+                Some(&SpanStr::from_str(code))
+            );
+            assert!(input
+                .meta
+                .get(&SpanStr::from_static_str("error.message"))
+                .is_none());
+        }
+        let mut input = span("server", Some("500"), 1);
+        input.meta.insert(
+            SpanStr::from_static_str("error.type"),
+            SpanStr::from_static_str("HTTP Error"),
+        );
+        apply_http_error_statuses(&mut input, &cached_config);
+        assert_eq!(
+            input.meta.get(&SpanStr::from_static_str("error.type")),
+            Some(&SpanStr::from_static_str("500"))
+        );
+        assert_eq!(
+            error_after(&cached_config, span("client", Some("399"), 0)),
+            0
+        );
+        assert_eq!(
+            error_after(&cached_config, span("server", Some("404"), 1)),
+            0
+        );
+
+        // A configured range replaces the default, and drives the error type
+        let mut configured = otel_semantics_config();
+        configured.http_client_error_statuses = HttpErrorStatuses::parse("200").unwrap();
+        let mut input = span("client", Some("200"), 0);
+        apply_http_error_statuses(&mut input, &configured);
+        assert_eq!(input.error, 1);
+        assert_eq!(
+            input.meta.get(&SpanStr::from_static_str("error.type")),
+            Some(&SpanStr::from_static_str("200"))
+        );
+        assert_eq!(error_after(&configured, span("client", Some("500"), 1)), 0);
+
+        // Without the flag the default client range stays 400-499
+        let native = CachedConfig::new(&Config::builder().build());
+        assert_eq!(error_after(&native, span("client", Some("500"), 1)), 0);
     }
 
     #[test]

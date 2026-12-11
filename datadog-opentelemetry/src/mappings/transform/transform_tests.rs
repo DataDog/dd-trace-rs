@@ -1096,6 +1096,7 @@ mod tests {
                 &test_span_to_sdk_span(&test.input_span),
                 &input_resource,
                 &alloc,
+                false,
             );
             hashmap_diff(&output.meta, &test.expected_out.meta);
             hashmap_diff(&output.metrics, &test.expected_out.metrics);
@@ -1189,6 +1190,7 @@ mod tests {
             &SdkSpan::from_sdk_span_data(data),
             resource,
             alloc,
+            false,
         );
         output
     }

@@ -389,6 +389,9 @@ fn build_trace_exporter(
             .set_otlp_headers(traces::headers(config))
             .set_connection_timeout(Some(traces::timeout(config).as_millis() as u64))
             .set_otlp_instrumentation_scope("dd-trace-rs", config.tracer_version());
+        if config.trace_otel_semantics_enabled() {
+            builder.enable_otel_trace_semantics();
+        }
     } else if config.trace_stats_computation_enabled() {
         builder.enable_stats(Duration::from_secs(10));
     }

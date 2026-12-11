@@ -34,6 +34,21 @@ pub(crate) trait OtelSpan<'a> {
     fn get_res_attribute_opt(&self, attr_key: AttributeKey) -> Option<&'a Value>;
     fn span_attributes(&self) -> &'a [KeyValue];
     fn otel_resource(&self) -> &'a Resource;
+
+    /// Whether the span is exported over OTLP with OTel semantics.
+    fn otel_semantics(&self) -> bool {
+        false
+    }
+}
+
+/// HTTP methods that `http.request.method` keeps as is under OTel semantics, any other is
+/// replaced by `_OTHER`.
+const KNOWN_HTTP_METHODS: [&str; 10] = [
+    "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY",
+];
+
+pub(super) fn is_known_http_method(method: &str) -> bool {
+    KNOWN_HTTP_METHODS.contains(&method)
 }
 
 /// `Display` wrapper that formats a string lowercased without going through
@@ -232,7 +247,7 @@ pub fn get_otel_resource_v2<'a>(span: &impl OtelSpan<'a>) -> &'a str {
 
     let mut m = get_res_span_attributes(span, &[HTTP_REQUEST_METHOD, HTTP_METHOD]);
     if !m.is_empty() {
-        if m == "_OTHER" {
+        if m == "_OTHER" || (span.otel_semantics() && !is_known_http_method(m)) {
             m = "HTTP";
         }
         if matches!(span.span_kind(), SpanKind::Server) {
@@ -543,6 +558,25 @@ fn http_mappings(k: &str) -> Option<&'static str> {
     }
 }
 
+/// Datadog HTTP keys that have an OpenTelemetry equivalent, and so are dropped under OTel
+/// semantics.
+fn is_replaced_datadog_key(k: &str) -> bool {
+    matches!(
+        k,
+        "http.method"
+            | "http.url"
+            | "http.status_code"
+            | "http.useragent"
+            | "http.client_ip"
+            | "http.hostname"
+            | "network.client.ip"
+            | "http.query.string"
+            | "out.host"
+            | "peer.hostname"
+            | "network.destination.name"
+    )
+}
+
 fn is_datadog_convention_key(k: &str) -> bool {
     matches!(
         k,
@@ -551,12 +585,24 @@ fn is_datadog_convention_key(k: &str) -> bool {
 }
 
 /// Maps an otel attribute key to its datadog equivalent.
-pub fn get_dd_key_for_otlp_attribute_in<'a>(k: &'a str, alloc: &'a Bump) -> Cow<'a, str> {
-    if let Some(mapped_key) = http_mappings(k) {
-        return Cow::Borrowed(mapped_key);
-    }
-    if let Some(suffix) = k.strip_prefix("http.request.header.") {
-        return Cow::Borrowed(fmt_in(alloc, format_args!("http.request.headers.{suffix}")));
+///
+/// With `otel_semantics`, the HTTP attributes keep their OpenTelemetry keys.
+pub fn get_dd_key_for_otlp_attribute_in<'a>(
+    k: &'a str,
+    alloc: &'a Bump,
+    otel_semantics: bool,
+) -> Cow<'a, str> {
+    if otel_semantics {
+        if is_replaced_datadog_key(k) {
+            return Cow::Borrowed("");
+        }
+    } else {
+        if let Some(mapped_key) = http_mappings(k) {
+            return Cow::Borrowed(mapped_key);
+        }
+        if let Some(suffix) = k.strip_prefix("http.request.header.") {
+            return Cow::Borrowed(fmt_in(alloc, format_args!("http.request.headers.{suffix}")));
+        }
     }
     if is_datadog_convention_key(k) {
         return Cow::Borrowed("");
