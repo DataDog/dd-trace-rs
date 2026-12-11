@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::core::configuration::{Config, HttpErrorStatuses};
+use crate::core::configuration::{Config, HttpErrorStatuses, QueryStringObfuscation};
 
 pub(crate) const VERSION_KEY: &str = "version";
 
@@ -13,6 +13,7 @@ pub(crate) struct CachedConfig {
     pub version: Option<String>,
     pub http_server_error_statuses: HttpErrorStatuses,
     pub http_client_error_statuses: HttpErrorStatuses,
+    pub query_string_obfuscation: QueryStringObfuscation,
     pub language: String,
     pub runtime_id: String,
     pub process_id: f64,
@@ -36,6 +37,7 @@ impl CachedConfig {
             version,
             http_server_error_statuses: cfg.trace_http_server_error_statuses().clone(),
             http_client_error_statuses: cfg.trace_http_client_error_statuses().clone(),
+            query_string_obfuscation: cfg.trace_obfuscation_query_string_regexp().clone(),
             language: cfg.language().to_string(),
             runtime_id: cfg.runtime_id().to_string(),
             process_id: f64::from(std::process::id()),

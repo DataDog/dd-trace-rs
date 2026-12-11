@@ -19,6 +19,7 @@ use libdd_library_config::tracer_metadata::TracerMetadata;
 
 use rustc_version_runtime::version;
 
+use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
@@ -1198,7 +1199,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses);
+impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
 impl_config_value_provider!(option: String, f64, bool);
 
 #[derive(Clone)]
@@ -1353,6 +1354,9 @@ pub struct Config {
     /// HTTP status codes that mark server and client spans as errors
     trace_http_server_error_statuses: ConfigItem<HttpErrorStatuses>,
     trace_http_client_error_statuses: ConfigItem<HttpErrorStatuses>,
+
+    /// Obfuscation of the query string of the `http.url` and `url.query` tags
+    trace_obfuscation_query_string_regexp: ConfigItem<QueryStringObfuscation>,
 
     /// Trace propagation configuration
     trace_propagation_style: ConfigItem<Option<Vec<TracePropagationStyle>>>,
@@ -1533,6 +1537,8 @@ impl Config {
                 .update_parsed(default.trace_http_server_error_statuses),
             trace_http_client_error_statuses: cisu
                 .update_parsed(default.trace_http_client_error_statuses),
+            trace_obfuscation_query_string_regexp: cisu
+                .update_parsed(default.trace_obfuscation_query_string_regexp),
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
@@ -1697,6 +1703,7 @@ impl Config {
             &self.trace_propagation_behavior_extract,
             &self.trace_http_server_error_statuses,
             &self.trace_http_client_error_statuses,
+            &self.trace_obfuscation_query_string_regexp,
             &self.trace_propagation_style,
             &self.trace_propagation_style_extract,
             &self.trace_propagation_style_inject,
@@ -2114,6 +2121,11 @@ impl Config {
         self.trace_http_client_error_statuses.value()
     }
 
+    /// Returns the obfuscation of the query string of the `http.url` and `url.query` tags.
+    pub(crate) fn trace_obfuscation_query_string_regexp(&self) -> &QueryStringObfuscation {
+        self.trace_obfuscation_query_string_regexp.value()
+    }
+
     /// Returns the trace propagation behavior when extracting trace context.
     pub fn trace_propagation_behavior_extract(&self) -> TracePropagationBehaviorExtract {
         *self.trace_propagation_behavior_extract.value()
@@ -2395,6 +2407,10 @@ impl std::fmt::Debug for Config {
                 "trace_http_client_error_statuses",
                 &self.trace_http_client_error_statuses,
             )
+            .field(
+                "trace_obfuscation_query_string_regexp",
+                &self.trace_obfuscation_query_string_regexp,
+            )
             .field("trace_propagation_style", &self.trace_propagation_style)
             .field(
                 "trace_propagation_style_extract",
@@ -2571,6 +2587,10 @@ fn default_config() -> Config {
         trace_http_client_error_statuses: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
             HttpErrorStatuses::range(400..=499),
+        ),
+        trace_obfuscation_query_string_regexp: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
+            QueryStringObfuscation::default(),
         ),
         trace_propagation_style: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PROPAGATION_STYLE,
@@ -3509,6 +3529,7 @@ mod tests {
 
     use super::Config;
     use super::*;
+    use crate::core::configuration::query_string_obfuscation::DEFAULT_QUERY_STRING_PATTERN;
     use crate::core::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
     use crate::propagation::config::{get_extractors, get_injectors};
 
@@ -4020,6 +4041,33 @@ mod tests {
             config.trace_http_client_error_statuses().to_string(),
             "400-499"
         );
+    }
+
+    #[test]
+    fn test_query_string_obfuscation_from_source() {
+        let config = Config::builder().build();
+        assert_eq!(
+            config.trace_obfuscation_query_string_regexp().to_string(),
+            DEFAULT_QUERY_STRING_PATTERN
+        );
+
+        let config_with = |value| {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP", value)],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            Config::builder_with_sources(&sources).build()
+        };
+        assert!(matches!(
+            config_with("").trace_obfuscation_query_string_regexp(),
+            QueryStringObfuscation::Disabled
+        ));
+        // An invalid regex drops the query strings
+        assert!(matches!(
+            config_with("(").trace_obfuscation_query_string_regexp(),
+            QueryStringObfuscation::DropQueryString { .. }
+        ));
     }
 
     #[test]

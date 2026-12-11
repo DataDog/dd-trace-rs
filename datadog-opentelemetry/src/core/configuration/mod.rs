@@ -33,5 +33,8 @@ pub(crate) use configuration::{
     ConfigParser, ConfigurationProvider, HttpErrorStatuses, RemoteConfigUpdate,
 };
 
+mod query_string_obfuscation;
+pub(crate) use query_string_obfuscation::QueryStringObfuscation;
+
 mod sampling_rule_config;
 pub use sampling_rule_config::{ParsedSamplingRules, SamplingRuleConfig};
