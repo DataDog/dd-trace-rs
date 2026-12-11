@@ -137,7 +137,12 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
 fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> String {
     match protocol {
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
-            format!("{}{path}", base.trim_end_matches('/'))
+            let base = base.trim_end_matches('/');
+            if base.ends_with(path) {
+                base.to_string()
+            } else {
+                format!("{base}{path}")
+            }
         }
         OtlpProtocol::Grpc => base.to_string(),
     }
@@ -280,6 +285,21 @@ mod tests {
                 "",
                 "http://g:2/",
                 "http://g:2/v1/metrics",
+                "http://g:2/v1/logs",
+            ),
+            // A generic endpoint already ending in the signal path is not duplicated.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/metrics/v1/logs",
+            ),
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/logs/",
+                "http://g:2/v1/logs/v1/metrics",
                 "http://g:2/v1/logs",
             ),
             ("grpc", "", "http://g:2", "http://g:2", "http://g:2"),
