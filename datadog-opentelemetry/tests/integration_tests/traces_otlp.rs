@@ -174,11 +174,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The default Datadog sampler keeps all root spans (rate 1.0), so a normally-started span is
 /// sampled — and therefore exported — without forcing a sampling decision on the span builder.
 fn emit_one_sampled_span(cfg: ConfigBuilder) {
+    emit_one_sampled_span_with_attributes(cfg, vec![]);
+}
+
+fn emit_one_sampled_span_with_attributes(
+    cfg: ConfigBuilder,
+    attributes: Vec<opentelemetry::KeyValue>,
+) {
     let cfg = Arc::new(cfg.build());
     let tracer_provider = make_test_tracer(cfg).tracer_provider;
     let tracer = tracer_provider.tracer("otlp-trace-export-test");
     let span = SpanBuilder::from_name("otlp.test.span")
         .with_kind(opentelemetry::trace::SpanKind::Server)
+        .with_attributes(attributes)
         .start_with_context(&tracer, &Context::new());
     drop(span);
     tracer_provider.force_flush().expect("force_flush failed");
@@ -382,4 +390,61 @@ async fn test_otlp_otel_semantics_mode_drops_datadog_attributes() {
         "missing semantics resource attribute: {body}"
     );
     assert!(body.contains("\"otel\""), "semantics is not otel: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_otlp_otel_semantics_mode_keeps_http_attribute_keys_and_types() {
+    let mut collector = MockCollector::start().await;
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-http-svc".to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_otlp_traces_protocol("http/json".to_string())
+        .set_trace_otel_semantics_enabled(true);
+    let attributes = vec![
+        opentelemetry::KeyValue::new("http.request.method", "GET"),
+        opentelemetry::KeyValue::new("http.response.status_code", 200_i64),
+        opentelemetry::KeyValue::new("server.address", "weblog"),
+        opentelemetry::KeyValue::new("url.full", "http://weblog:7777/"),
+        opentelemetry::KeyValue::new("user_agent.original", "curl"),
+    ];
+
+    std::thread::spawn(move || emit_one_sampled_span_with_attributes(cfg, attributes));
+
+    let body = collector
+        .next_trace_request()
+        .await
+        .expect("did not receive an OTLP /v1/traces request")
+        .body;
+    let json: serde_json::Value = serde_json::from_str(&body).expect("invalid JSON");
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    let attr = |key: &str| {
+        span["attributes"]
+            .as_array()
+            .expect("no attributes")
+            .iter()
+            .find(|kv| kv["key"] == key)
+            .map(|kv| kv["value"].clone())
+    };
+
+    assert_eq!(attr("http.request.method").unwrap()["stringValue"], "GET");
+    assert_eq!(attr("server.address").unwrap()["stringValue"], "weblog");
+    assert_eq!(
+        attr("url.full").unwrap()["stringValue"],
+        "http://weblog:7777/"
+    );
+    assert_eq!(attr("user_agent.original").unwrap()["stringValue"], "curl");
+    // Integers stay integers (OTLP JSON encodes int64 as a string).
+    let status = attr("http.response.status_code").expect("missing status code");
+    assert!(status.get("intValue").is_some(), "not an int: {status}");
+    for legacy in [
+        "http.method",
+        "http.status_code",
+        "http.server_name",
+        "http.url",
+        "http.useragent",
+    ] {
+        assert!(attr(legacy).is_none(), "unexpected {legacy}: {body}");
+    }
 }

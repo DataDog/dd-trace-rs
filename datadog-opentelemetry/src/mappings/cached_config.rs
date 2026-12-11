@@ -1,7 +1,10 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::core::configuration::{Config, HttpErrorStatuses};
+use crate::{
+    core::configuration::{Config, HttpErrorStatuses},
+    otlp_utils::traces,
+};
 
 pub(crate) const VERSION_KEY: &str = "version";
 
@@ -16,6 +19,9 @@ pub(crate) struct CachedConfig {
     pub language: String,
     pub runtime_id: String,
     pub process_id: f64,
+    /// Keep the OpenTelemetry attribute keys, instead of renaming HTTP ones to Datadog keys.
+    /// Only set when traces are exported over OTLP.
+    pub otel_semantics: bool,
 }
 
 impl CachedConfig {
@@ -39,6 +45,7 @@ impl CachedConfig {
             language: cfg.language().to_string(),
             runtime_id: cfg.runtime_id().to_string(),
             process_id: f64::from(std::process::id()),
+            otel_semantics: cfg.trace_otel_semantics_enabled() && traces::enabled(cfg),
         }
     }
 }

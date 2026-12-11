@@ -62,12 +62,30 @@ where
         let sdk_span = SdkSpan::from_sdk_span_data(s);
 
         let mut dd_span = span_pool.get_span();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, otel_resource, alloc);
+        otel_span_to_dd_span(
+            &mut dd_span,
+            &sdk_span,
+            otel_resource,
+            alloc,
+            cached_config.otel_semantics,
+        );
         otel_sampling_to_dd_sampling(trace_flags, &mut dd_span);
 
         add_config_metadata(&mut dd_span, cached_config, otel_resource);
         if s.parent_span_id == SpanId::INVALID || s.parent_span_is_remote {
             add_local_root_metadata(&mut dd_span, cached_config);
+        }
+        // The Datadog status code tag only served the error status logic above: with OTel
+        // semantics, only the span's own attributes are exported.
+        if cached_config.otel_semantics
+            && !s
+                .attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "http.status_code")
+        {
+            dd_span
+                .meta
+                .remove(&SpanStr::from_static_str("http.status_code"));
         }
 
         dd_span

@@ -116,8 +116,9 @@ fn set_meta_otlp_with_semconv_mappings<'a>(
     value: &'a opentelemetry::Value,
     dd_span: &mut DdSpan<'a>,
     alloc: &'a Bump,
+    otel_semantics: bool,
 ) {
-    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc);
+    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc, otel_semantics);
     if mapped_key.is_empty() {
         return;
     }
@@ -155,8 +156,9 @@ fn set_metric_otlp_with_semconv_mappings<'a>(
     value: f64,
     dd_span: &mut DdSpan<'a>,
     alloc: &'a Bump,
+    otel_semantics: bool,
 ) {
-    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc);
+    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc, otel_semantics);
     let mapped_key = SpanStr::from_cow(mapped_key);
 
     if !mapped_key.as_str().is_empty() {
@@ -175,8 +177,9 @@ fn set_array_otlp_with_semconv_mappings<'a>(
     array: &'a opentelemetry::Array,
     dd_span: &mut DdSpan<'a>,
     alloc: &'a Bump,
+    otel_semantics: bool,
 ) {
-    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc);
+    let mapped_key = get_dd_key_for_otlp_attribute_in(k, alloc, otel_semantics);
     if mapped_key.is_empty() {
         return;
     }
@@ -208,7 +211,7 @@ fn set_array_otlp_with_semconv_mappings<'a>(
             }
         }
         // Array is #[non_exhaustive]
-        _ => set_meta_otlp_with_semconv_mappings(k, value, dd_span, alloc),
+        _ => set_meta_otlp_with_semconv_mappings(k, value, dd_span, alloc, otel_semantics),
     }
 }
 
@@ -706,11 +709,16 @@ impl<'a> libdd_trace_utils::span::TraceData for CowStr<'a> {}
 ///
 /// `alloc` is the arena backing every string formatted during the conversion; it must
 /// outlive the strings stored in `dd_span`.
+///
+/// With `otel_semantics`, the OpenTelemetry HTTP attribute keys (`http.request.method`,
+/// `http.response.status_code`, `server.address`, ...) are kept instead of being renamed to their
+/// Datadog equivalents.
 pub fn otel_span_to_dd_span<'a>(
     dd_span: &mut DdSpan<'a>,
     otel_span: &SdkSpan<'a>,
     otel_resource: &'a Resource,
     alloc: &'a Bump,
+    otel_semantics: bool,
 ) {
     // There is a performance optimization possible here:
     // The otlp receiver splits span conversion into two steps
@@ -742,7 +750,7 @@ pub fn otel_span_to_dd_span<'a>(
     }
 
     for (key, value) in otel_resource.iter() {
-        set_meta_otlp_with_semconv_mappings(key.as_str(), value, dd_span, alloc);
+        set_meta_otlp_with_semconv_mappings(key.as_str(), value, dd_span, alloc, otel_semantics);
     }
 
     for opentelemetry::KeyValue { key, value, .. } in otel_span.instrumentation_scope.attributes() {
@@ -779,16 +787,29 @@ pub fn otel_span_to_dd_span<'a>(
         }
         match value {
             opentelemetry::Value::I64(v) => {
-                set_metric_otlp_with_semconv_mappings(key, *v as f64, dd_span, alloc);
+                set_metric_otlp_with_semconv_mappings(
+                    key,
+                    *v as f64,
+                    dd_span,
+                    alloc,
+                    otel_semantics,
+                );
             }
             opentelemetry::Value::F64(v) => {
-                set_metric_otlp_with_semconv_mappings(key, *v, dd_span, alloc);
+                set_metric_otlp_with_semconv_mappings(key, *v, dd_span, alloc, otel_semantics);
             }
             opentelemetry::Value::Array(array) => {
-                set_array_otlp_with_semconv_mappings(key, value, array, dd_span, alloc);
+                set_array_otlp_with_semconv_mappings(
+                    key,
+                    value,
+                    array,
+                    dd_span,
+                    alloc,
+                    otel_semantics,
+                );
             }
             _ => {
-                set_meta_otlp_with_semconv_mappings(key, value, dd_span, alloc);
+                set_meta_otlp_with_semconv_mappings(key, value, dd_span, alloc, otel_semantics);
             }
         }
     }
@@ -905,7 +926,7 @@ pub fn otel_span_to_dd_span<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::{collections::HashMap, time::SystemTime};
 
     use bumpalo::Bump;
     use opentelemetry::{
@@ -956,7 +977,7 @@ mod tests {
         let alloc = Bump::new();
         let resource = Resource::builder_empty().build();
         let mut dd_span = DdSpan::default();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc);
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc, false);
         assert_eq!(dd_span.trace_id, 0x0123456789abcdef_fedcba9876543210_u128);
     }
 
@@ -1003,7 +1024,7 @@ mod tests {
         };
         let alloc = Bump::new();
         let mut dd_span = DdSpan::default();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc);
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc, false);
         dd_span
             .meta
             .get(&SpanStr::from_str(key))
@@ -1114,6 +1135,127 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// Converts a span of `kind` with `attrs`, and returns the exported meta and metrics.
+    fn exported_attributes(
+        kind: SpanKind,
+        attrs: Vec<KeyValue>,
+        otel_semantics: bool,
+    ) -> (HashMap<String, String>, HashMap<String, f64>) {
+        let resource = Resource::builder_empty().build();
+        let scope = InstrumentationScope::builder("").build();
+        let span_context = SpanContext::empty_context();
+        let status = Status::Unset;
+        let sdk_span = SdkSpan {
+            span_context: &span_context,
+            parent_span_id: SpanId::INVALID,
+            span_kind: kind,
+            name: "test",
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            attributes: &attrs,
+            dropped_attributes_count: 0,
+            events: &[],
+            dropped_event_count: 0,
+            links: &[],
+            dropped_links_count: 0,
+            status: &status,
+            instrumentation_scope: &scope,
+        };
+        let alloc = Bump::new();
+        let mut dd_span = DdSpan::default();
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc, otel_semantics);
+        let meta = dd_span
+            .meta
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+            .collect();
+        let metrics = dd_span
+            .metrics
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), *v))
+            .collect();
+        (meta, metrics)
+    }
+
+    #[test]
+    fn otel_semantics_keeps_http_server_attribute_keys() {
+        let attrs = || {
+            vec![
+                kv("http.request.method", "GET"),
+                kv("http.response.status_code", 200),
+                kv("server.address", "weblog"),
+                kv("url.full", "http://weblog:7777/"),
+                kv("user_agent.original", "curl"),
+            ]
+        };
+
+        let (meta, metrics) = exported_attributes(SpanKind::Server, attrs(), true);
+        for key in [
+            "http.request.method",
+            "server.address",
+            "url.full",
+            "user_agent.original",
+        ] {
+            assert!(meta.contains_key(key), "missing {key}: {meta:?}");
+        }
+        // Integers stay numeric
+        assert_eq!(metrics.get("http.response.status_code"), Some(&200.0));
+        // `http.status_code` is dropped later, once the error statuses are applied
+        for key in [
+            "http.method",
+            "http.server_name",
+            "http.url",
+            "http.useragent",
+        ] {
+            assert!(!meta.contains_key(key), "unexpected {key}: {meta:?}");
+        }
+
+        // Datadog mode is unchanged
+        let (meta, metrics) = exported_attributes(SpanKind::Server, attrs(), false);
+        assert_eq!(meta.get("http.method").map(String::as_str), Some("GET"));
+        assert_eq!(
+            meta.get("http.status_code").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(
+            meta.get("http.url").map(String::as_str),
+            Some("http://weblog:7777/")
+        );
+        assert!(!meta.contains_key("http.request.method"));
+        assert!(!metrics.contains_key("http.response.status_code"));
+    }
+
+    #[test]
+    fn otel_semantics_keeps_http_client_attribute_keys() {
+        let attrs = vec![
+            kv("http.request.method", "POST"),
+            kv("http.response.status_code", 201),
+            kv("server.address", "weblog"),
+            kv("url.full", "http://weblog:7777/x"),
+            kv("http.request.header.x-test", "1"),
+        ];
+        let (meta, metrics) = exported_attributes(SpanKind::Client, attrs, true);
+        assert_eq!(
+            meta.get("server.address").map(String::as_str),
+            Some("weblog")
+        );
+        assert_eq!(
+            meta.get("url.full").map(String::as_str),
+            Some("http://weblog:7777/x")
+        );
+        assert_eq!(
+            meta.get("http.request.method").map(String::as_str),
+            Some("POST")
+        );
+        assert_eq!(
+            meta.get("http.request.header.x-test").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(metrics.get("http.response.status_code"), Some(&201.0));
+        assert!(!meta.contains_key("http.server_name"));
+        assert!(!meta.contains_key("http.request.headers.x-test"));
     }
 
     #[test]

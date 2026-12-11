@@ -539,7 +539,7 @@ mod tests {
         };
         let alloc = Bump::new();
         let mut dd_span = DdSpan::default();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, resource, &alloc);
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, resource, &alloc, false);
         dd_span
             .meta
             .get(&SpanStr::from_str(key))
