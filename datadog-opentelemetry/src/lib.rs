@@ -703,6 +703,19 @@ pub fn tracing() -> DatadogTracingBuilder {
     }
 }
 
+/// Publishes the feature flag settings resolved from `config` to the shared flags state.
+#[cfg(feature = "feature-flags")]
+fn configure_feature_flags(config: &Config) {
+    use crate::feature_flags::state::{FlagsSettings, FlagsState};
+
+    FlagsState::global().set_settings(FlagsSettings {
+        exposures_enabled: config.feature_flags_exposures_enabled(),
+        initialization_timeout: std::time::Duration::from_millis(u64::from(
+            config.feature_flags_initialization_timeout_ms(),
+        )),
+    });
+}
+
 /// Create an instance of the tracer provider
 ///
 /// Returns a no-op tracer provider if initialization fails.
@@ -732,6 +745,8 @@ fn make_tracer(
         // disabled. The processor resolves the same service name from the provider's resource.
         resolve_service_name(&config, &dd_resource);
         core::startup_log::log_startup_configuration(&config);
+        #[cfg(feature = "feature-flags")]
+        configure_feature_flags(&config);
         tracer_provider_builder = tracer_provider_builder.with_resource(dd_resource);
         let propagator = DatadogPropagator::new(config.clone(), registry.clone());
 

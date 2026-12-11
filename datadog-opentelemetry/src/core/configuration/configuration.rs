@@ -1369,6 +1369,9 @@ pub struct Config {
 
     /// Whether remote configuration is enabled
     remote_config_enabled: ConfigItem<bool>,
+    feature_flags_enabled: ConfigItem<bool>,
+    feature_flags_exposures_enabled: ConfigItem<bool>,
+    feature_flags_initialization_timeout_ms: ConfigItem<u32>,
 
     /// Interval by with remote configuration is polled (seconds)
     /// 5 seconds is the highest interval allowed by the spec
@@ -1622,6 +1625,11 @@ impl Config {
             wait_agent_info_ready: default.wait_agent_info_ready,
             extra_services_tracker: ExtraServicesTracker::new(),
             remote_config_enabled: cisu.update_bool(default.remote_config_enabled),
+            feature_flags_enabled: cisu.update_bool(default.feature_flags_enabled),
+            feature_flags_exposures_enabled: cisu
+                .update_bool(default.feature_flags_exposures_enabled),
+            feature_flags_initialization_timeout_ms: cisu
+                .update_parsed(default.feature_flags_initialization_timeout_ms),
             remote_config_poll_interval: cisu.update_parsed_with_transform::<f64, _>(
                 default.remote_config_poll_interval,
                 |interval: f64| interval.abs().min(RC_DEFAULT_POLL_INTERVAL),
@@ -1710,6 +1718,9 @@ impl Config {
             &self.trace_propagation_extract_first,
             &self.trace_baggage_tag_keys,
             &self.remote_config_enabled,
+            &self.feature_flags_enabled,
+            &self.feature_flags_exposures_enabled,
+            &self.feature_flags_initialization_timeout_ms,
             &self.remote_config_poll_interval,
             &self.datadog_tags_max_length,
             &self.otlp_endpoint,
@@ -2328,6 +2339,21 @@ impl Config {
         *self.remote_config_enabled.value()
     }
 
+    /// Whether Datadog feature flags are enabled
+    pub fn feature_flags_enabled(&self) -> bool {
+        *self.feature_flags_enabled.value()
+    }
+
+    /// Whether feature flag exposures are reported to Datadog
+    pub fn feature_flags_exposures_enabled(&self) -> bool {
+        *self.feature_flags_exposures_enabled.value()
+    }
+
+    /// How long (ms) the feature flag provider waits for its first configuration
+    pub fn feature_flags_initialization_timeout_ms(&self) -> u32 {
+        *self.feature_flags_initialization_timeout_ms.value()
+    }
+
     /// Get RC poll interval (seconds)
     pub fn remote_config_poll_interval(&self) -> f64 {
         *self.remote_config_poll_interval.value()
@@ -2427,6 +2453,15 @@ impl std::fmt::Debug for Config {
             .field("trace_baggage_tag_keys", &self.trace_baggage_tag_keys)
             .field("extra_services_tracker", &self.extra_services_tracker)
             .field("remote_config_enabled", &self.remote_config_enabled)
+            .field("feature_flags_enabled", &self.feature_flags_enabled)
+            .field(
+                "feature_flags_exposures_enabled",
+                &self.feature_flags_exposures_enabled,
+            )
+            .field(
+                "feature_flags_initialization_timeout_ms",
+                &self.feature_flags_initialization_timeout_ms,
+            )
             .field(
                 "remote_config_poll_interval",
                 &self.remote_config_poll_interval,
@@ -2621,6 +2656,18 @@ fn default_config() -> Config {
             ]),
         ),
         extra_services_tracker: ExtraServicesTracker::new(),
+        feature_flags_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_ENABLED,
+            true,
+        ),
+        feature_flags_exposures_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED,
+            true,
+        ),
+        feature_flags_initialization_timeout_ms: ConfigItem::new(
+            SupportedConfigurations::DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS,
+            10_000,
+        ),
         remote_config_enabled: ConfigItem::new(
             SupportedConfigurations::DD_REMOTE_CONFIGURATION_ENABLED,
             true,
@@ -3372,6 +3419,42 @@ impl ConfigBuilder {
         self.config
             .trace_stats_additional_tags_cardinality_limit
             .set_code(limit);
+        self
+    }
+
+    /// Enable or disable Datadog feature flags (Remote Config subscription).
+    ///
+    /// **Default**: `true`
+    ///
+    /// Env variable: `DD_FEATURE_FLAGS_ENABLED`
+    pub fn set_feature_flags_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.config.feature_flags_enabled.set_code(enabled);
+        self
+    }
+
+    /// Enable or disable reporting of feature flag exposures to Datadog.
+    ///
+    /// **Default**: `true`
+    ///
+    /// Env variable: `DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED`
+    /// (alias `DD_FFE_INTAKE_ENABLED`)
+    pub fn set_feature_flags_exposures_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.config
+            .feature_flags_exposures_enabled
+            .set_code(enabled);
+        self
+    }
+
+    /// Time in milliseconds the feature flag provider waits for its first
+    /// configuration during initialization.
+    ///
+    /// **Default**: `10000`
+    ///
+    /// Env variable: `DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS`
+    pub fn set_feature_flags_initialization_timeout_ms(&mut self, timeout_ms: u32) -> &mut Self {
+        self.config
+            .feature_flags_initialization_timeout_ms
+            .set_code(timeout_ms);
         self
     }
 
@@ -4257,6 +4340,66 @@ mod tests {
         // Should be limited to 64
         let services = config.get_extra_services();
         assert_eq!(services.len(), 64);
+    }
+
+    fn config_from_env<const N: usize>(vars: [(&str, &str); N]) -> Config {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(vars, ConfigSourceOrigin::EnvVar));
+        Config::builder_with_sources(&sources).build()
+    }
+
+    #[test]
+    fn test_feature_flags_defaults() {
+        let config = Config::builder().build();
+        assert!(config.feature_flags_enabled());
+        assert!(config.feature_flags_exposures_enabled());
+        assert_eq!(config.feature_flags_initialization_timeout_ms(), 10_000);
+    }
+
+    #[test]
+    fn test_feature_flags_enabled_from_env() {
+        let config = config_from_env([("DD_FEATURE_FLAGS_ENABLED", "false")]);
+        assert!(!config.feature_flags_enabled());
+        let config = config_from_env([("DD_FEATURE_FLAGS_ENABLED", "invalid")]);
+        assert!(config.feature_flags_enabled());
+    }
+
+    #[test]
+    fn test_feature_flags_exposures_enabled_from_env_and_alias() {
+        let config = config_from_env([(
+            "DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED",
+            "false",
+        )]);
+        assert!(!config.feature_flags_exposures_enabled());
+        let config = config_from_env([("DD_FFE_INTAKE_ENABLED", "false")]);
+        assert!(!config.feature_flags_exposures_enabled());
+    }
+
+    #[test]
+    fn test_feature_flags_initialization_timeout_from_env() {
+        let config = config_from_env([(
+            "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS",
+            "2500",
+        )]);
+        assert_eq!(config.feature_flags_initialization_timeout_ms(), 2500);
+        let config = config_from_env([(
+            "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS",
+            "abc",
+        )]);
+        assert_eq!(config.feature_flags_initialization_timeout_ms(), 10_000);
+    }
+
+    #[test]
+    fn test_feature_flags_builder_setters() {
+        let mut builder = Config::builder();
+        builder
+            .set_feature_flags_enabled(false)
+            .set_feature_flags_exposures_enabled(false)
+            .set_feature_flags_initialization_timeout_ms(5);
+        let config = builder.build();
+        assert!(!config.feature_flags_enabled());
+        assert!(!config.feature_flags_exposures_enabled());
+        assert_eq!(config.feature_flags_initialization_timeout_ms(), 5);
     }
 
     #[test]

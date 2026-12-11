@@ -30,6 +30,11 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "feature-flags")]
+use crate::feature_flags::state::FlagsState;
+#[cfg(feature = "feature-flags")]
+use libdd_ffe::rules_based::{Configuration as FfeConfiguration, UniversalFlagConfig};
+
 /// HTTP timeout for a single RC fetch
 const FETCH_TIMEOUT_MS: u64 = 3_000;
 
@@ -105,6 +110,47 @@ impl RemoteConfigContent for ApmTracingConfig {
 
     fn parse(data: &[u8]) -> Result<Self, ParseError> {
         Ok(serde_json::from_slice(data)?)
+    }
+}
+
+/// Feature flag configuration payload (`FFE_FLAGS` product).
+///
+/// libdd-ffe is built without its own remote-config integration (its
+/// `libdd-remote-config` is a different crate from ours), so the payload is
+/// parsed here. The validated JSON is kept and compiled into a
+/// [`FfeConfiguration`] on apply, because `Configuration` is not `Clone`.
+#[cfg(feature = "feature-flags")]
+pub(crate) struct FfeFlagsConfig {
+    json: Vec<u8>,
+}
+
+#[cfg(feature = "feature-flags")]
+impl fmt::Debug for FfeFlagsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfeFlagsConfig")
+            .field("len", &self.json.len())
+            .finish()
+    }
+}
+
+#[cfg(feature = "feature-flags")]
+impl FfeFlagsConfig {
+    fn compile(&self) -> Result<FfeConfiguration, serde_json::Error> {
+        UniversalFlagConfig::from_json(self.json.clone())
+            .map(FfeConfiguration::from_server_response)
+    }
+}
+
+#[cfg(feature = "feature-flags")]
+impl RemoteConfigContent for FfeFlagsConfig {
+    const PRODUCT: RemoteConfigProduct = RemoteConfigProduct::FfeFlags;
+
+    fn parse(data: &[u8]) -> Result<Self, ParseError> {
+        // Validate eagerly so a malformed payload is rejected at parse time
+        UniversalFlagConfig::from_json(data.to_vec())?;
+        Ok(Self {
+            json: data.to_vec(),
+        })
     }
 }
 
@@ -340,8 +386,7 @@ impl RemoteConfigClientWorker {
     ) -> Result<(), RemoteConfigClientError> {
         let endpoint = build_endpoint(&config)?;
 
-        let registry = ParserRegistry::new()
-            .with::<ApmTracingConfig>()
+        let registry = build_registry(&config)
             .map_err(|e| RemoteConfigClientError::SpawnFailed(format!("parser registry: {e}")))?;
         let storage = ParsedFileStorage::with_registry(Arc::new(registry));
 
@@ -355,12 +400,8 @@ impl RemoteConfigClientWorker {
                 endpoint,
                 agentless: None,
             },
-            products: vec![RemoteConfigProduct::ApmTracing],
-            capabilities: vec![
-                RemoteConfigCapabilities::ApmTracingSampleRate,
-                RemoteConfigCapabilities::ApmTracingSampleRules,
-                RemoteConfigCapabilities::ApmTracingEnabled,
-            ],
+            products: products(&config),
+            capabilities: capabilities(&config),
         };
 
         let fetcher = SingleChangesFetcher::new_no_agentless(
@@ -409,6 +450,50 @@ impl Worker for RemoteConfigClientWorker {
         });
         interval.tick().await;
     }
+}
+
+/// Builds the parser registry for the products this tracer subscribes to.
+fn build_registry(
+    config: &Config,
+) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
+    let registry = ParserRegistry::new().with::<ApmTracingConfig>()?;
+    #[cfg(feature = "feature-flags")]
+    if config.feature_flags_enabled() {
+        return registry.with::<FfeFlagsConfig>();
+    }
+    let _ = config;
+    Ok(registry)
+}
+
+/// Remote Config products requested from the agent.
+fn products(config: &Config) -> Vec<RemoteConfigProduct> {
+    #[cfg_attr(not(feature = "feature-flags"), allow(unused_mut))]
+    let mut products = vec![RemoteConfigProduct::ApmTracing];
+    #[cfg(feature = "feature-flags")]
+    if config.feature_flags_enabled() {
+        products.push(RemoteConfigProduct::FfeFlags);
+    }
+    let _ = config;
+    products
+}
+
+/// Remote Config capabilities advertised to the agent.
+///
+/// `FfeFlagDependentFlagVariantKeyV1` is not advertised: the pinned
+/// `libdd-remote-config` has no such capability.
+fn capabilities(config: &Config) -> Vec<RemoteConfigCapabilities> {
+    #[cfg_attr(not(feature = "feature-flags"), allow(unused_mut))]
+    let mut capabilities = vec![
+        RemoteConfigCapabilities::ApmTracingSampleRate,
+        RemoteConfigCapabilities::ApmTracingSampleRules,
+        RemoteConfigCapabilities::ApmTracingEnabled,
+    ];
+    #[cfg(feature = "feature-flags")]
+    if config.feature_flags_enabled() {
+        capabilities.push(RemoteConfigCapabilities::FfeFlagConfigurationRules);
+    }
+    let _ = config;
+    capabilities
 }
 
 fn build_endpoint(config: &Config) -> Result<Endpoint, RemoteConfigClientError> {
@@ -467,29 +552,73 @@ fn apply_add_or_update(
 ) {
     let contents = file.contents();
     let state = match &*contents {
-        Ok(Some(parsed)) => match parsed.downcast::<ApmTracingConfig>() {
-            Some(cfg) => match apply_apm_tracing(cfg, config) {
-                Ok(()) => ConfigApplyState::Acknowledged,
-                Err(e) => ConfigApplyState::Error(e.to_string()),
-            },
-            None => {
-                crate::dd_debug!(
-                    "RemoteConfigClient: parsed file is not ApmTracingConfig, skipping"
-                );
-                return;
-            }
-        },
+        Ok(Some(parsed)) => apply_parsed(parsed, file.path().as_str(), config),
         Ok(None) => {
             crate::dd_debug!("RemoteConfigClient: file has no parsed contents, skipping");
-            return;
+            None
         }
-        Err(e) => ConfigApplyState::Error(e.to_string()),
+        Err(e) => Some(ConfigApplyState::Error(e.to_string())),
     };
     drop(contents);
-    fetcher.set_config_state(file, state);
+    if let Some(state) = state {
+        fetcher.set_config_state(file, state);
+    }
+}
+
+/// Dispatches a parsed payload to its product handler. Returns `None` when
+/// the payload is not handled (so no state is reported).
+fn apply_parsed(
+    parsed: &RemoteConfigParsed,
+    path: &str,
+    config: &Arc<Config>,
+) -> Option<ConfigApplyState> {
+    if let Some(cfg) = parsed.downcast::<ApmTracingConfig>() {
+        return Some(match apply_apm_tracing(cfg, config) {
+            Ok(()) => ConfigApplyState::Acknowledged,
+            Err(e) => ConfigApplyState::Error(e.to_string()),
+        });
+    }
+    #[cfg(feature = "feature-flags")]
+    if let Some(cfg) = parsed.downcast::<FfeFlagsConfig>() {
+        return Some(apply_ffe(&FlagsState::global(), path, cfg));
+    }
+    let _ = path;
+    crate::dd_debug!("RemoteConfigClient: parsed file has an unknown type, skipping");
+    None
+}
+
+/// Installs a feature flag configuration. On a compile error the previous
+/// configuration is kept and an error state is reported.
+#[cfg(feature = "feature-flags")]
+fn apply_ffe(state: &FlagsState, path: &str, cfg: &FfeFlagsConfig) -> ConfigApplyState {
+    match cfg.compile() {
+        Ok(configuration) => {
+            state.apply(path, configuration);
+            crate::dd_debug!("RemoteConfigClient: applied feature flags config {}", path);
+            ConfigApplyState::Acknowledged
+        }
+        Err(e) => ConfigApplyState::Error(e.to_string()),
+    }
+}
+
+/// Removes the feature flag configuration if it came from `path`.
+#[cfg(feature = "feature-flags")]
+fn remove_ffe(state: &FlagsState, path: &str) {
+    if state.remove(path) {
+        crate::dd_debug!("RemoteConfigClient: removed feature flags config {}", path);
+    }
 }
 
 fn apply_remove(file: &Arc<StoredApmFile>, config: &Arc<Config>) {
+    #[cfg(feature = "feature-flags")]
+    if file.path().product() == RemoteConfigProduct::FfeFlags {
+        remove_ffe(&FlagsState::global(), file.path().as_str());
+        return;
+    }
+    remove_apm_tracing(file, config);
+}
+
+fn remove_apm_tracing(file: &Arc<StoredApmFile>, config: &Arc<Config>) {
     let config_id = file.path().config_id().to_string();
     crate::dd_debug!(
         "RemoteConfigClient: removing APM_TRACING config {}",
@@ -676,6 +805,101 @@ mod tests {
             cfg.lib_config.tracing_sampling_rate,
             Some(serde_json::json!(0.25))
         );
+    }
+
+    // ── Feature flags (FFE_FLAGS) ────────────────────────────────────────
+
+    #[cfg(feature = "feature-flags")]
+    mod ffe {
+        use super::*;
+        use pretty_assertions::assert_eq;
+
+        const UFC: &[u8] = br#"{
+            "createdAt": "2024-04-17T19:40:53.716Z",
+            "format": "SERVER",
+            "environment": {"name": "Test"},
+            "flags": {}
+        }"#;
+
+        fn parsed() -> FfeFlagsConfig {
+            FfeFlagsConfig::parse(UFC).expect("valid UFC")
+        }
+
+        #[test]
+        fn parses_minimal_ufc() {
+            assert!(FfeFlagsConfig::parse(UFC).is_ok());
+            assert!(FfeFlagsConfig::parse(b"not json").is_err());
+        }
+
+        #[test]
+        fn registry_round_trip() {
+            let registry = ParserRegistry::new().with::<FfeFlagsConfig>().unwrap();
+            let parsed = registry
+                .parse(RemoteConfigProduct::FfeFlags, UFC)
+                .expect("registry parse")
+                .expect("FfeFlags parser registered");
+            assert!(parsed.downcast::<FfeFlagsConfig>().is_some());
+            assert!(registry.parse(RemoteConfigProduct::FfeFlags, b"{").is_err());
+        }
+
+        #[test]
+        fn apply_then_remove() {
+            let state = FlagsState::new();
+            let result = apply_ffe(&state, "p/FFE_FLAGS/a/config", &parsed());
+            assert!(matches!(result, ConfigApplyState::Acknowledged));
+            assert_eq!(state.current().unwrap().path, "p/FFE_FLAGS/a/config");
+            remove_ffe(&state, "p/FFE_FLAGS/a/config");
+            assert!(state.current().is_none());
+        }
+
+        #[test]
+        fn remove_of_other_path_keeps_config() {
+            let state = FlagsState::new();
+            apply_ffe(&state, "new", &parsed());
+            remove_ffe(&state, "old");
+            assert!(state.current().is_some());
+        }
+
+        #[test]
+        fn invalid_payload_keeps_previous_config() {
+            let state = FlagsState::new();
+            apply_ffe(&state, "good", &parsed());
+            let bad = FfeFlagsConfig {
+                json: b"{".to_vec(),
+            };
+            let result = apply_ffe(&state, "bad", &bad);
+            assert!(matches!(result, ConfigApplyState::Error(_)));
+            assert_eq!(state.current().unwrap().path, "good");
+        }
+
+        #[test]
+        fn product_and_capability_requested_only_when_enabled() {
+            let mut builder = Config::builder();
+            builder.set_feature_flags_enabled(true);
+            let on = builder.build();
+            assert!(products(&on).contains(&RemoteConfigProduct::FfeFlags));
+            assert!(
+                capabilities(&on).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules)
+            );
+            let registry = build_registry(&on).unwrap();
+            assert!(registry
+                .parse(RemoteConfigProduct::FfeFlags, UFC)
+                .unwrap()
+                .is_some());
+
+            let mut builder = Config::builder();
+            builder.set_feature_flags_enabled(false);
+            let off = builder.build();
+            assert!(!products(&off).contains(&RemoteConfigProduct::FfeFlags));
+            assert!(
+                !capabilities(&off).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules)
+            );
+            let registry = build_registry(&off).unwrap();
+            assert!(registry
+                .parse(RemoteConfigProduct::FfeFlags, UFC)
+                .unwrap()
+                .is_none());
+        }
     }
 
     // ── apply_apm_tracing tests (formerly handler tests) ─────────────────

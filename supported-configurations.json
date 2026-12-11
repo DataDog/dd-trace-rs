@@ -50,6 +50,31 @@
         "propertyKeys": ["env"]
       }
     ],
+    "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS": [
+      {
+        "version": "B",
+        "type": "integer",
+        "default": "10000",
+        "propertyKeys": ["feature_flags_initialization_timeout_ms"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_ENABLED": [
+      {
+        "version": "A",
+        "type": "boolean",
+        "default": "true",
+        "propertyKeys": ["feature_flags_enabled"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED": [
+      {
+        "version": "B",
+        "type": "boolean",
+        "default": "true",
+        "propertyKeys": ["feature_flags_exposures_enabled"],
+        "aliases": ["DD_FFE_INTAKE_ENABLED"]
+      }
+    ],
     "DD_HOSTNAME": [
       {
         "version": "A",
