@@ -832,6 +832,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature_flags"
+version = "0.7.0"
+dependencies = [
+ "datadog-opentelemetry",
+ "open-feature",
+ "tokio",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

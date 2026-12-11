@@ -1,0 +1,17 @@
+[package]
+name = "feature_flags"
+version.workspace = true
+edition = "2021"
+publish = false
+autobenches = false
+
+[[bin]]
+name = "feature_flags"
+path = "src/main.rs"
+doc = false
+bench = false
+
+[dependencies]
+datadog-opentelemetry = { path = "../../../datadog-opentelemetry", features = ["feature-flags"] }
+open-feature = "0.3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
