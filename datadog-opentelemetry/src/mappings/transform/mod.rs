@@ -218,7 +218,8 @@ fn otel_span_to_dd_span_minimal<'a>(
     span: &SpanExtractArgs<'a, '_>,
     is_top_level: bool,
 ) {
-    let (trace_id_lower_half, _) = otel_trace_id_to_dd_id(span.span.span_context.trace_id());
+    let (trace_id_lower_half, trace_id_upper_half) =
+        otel_trace_id_to_dd_id(span.span.span_context.trace_id());
     let span_id = otel_span_id_to_dd_id(span.span.span_context.span_id());
     let parent_id = otel_span_id_to_dd_id(span.span.parent_span_id);
     let start = time_as_unix_nanos(span.span.start_time);
@@ -238,7 +239,9 @@ fn otel_span_to_dd_span_minimal<'a>(
     dd_span.name = SpanStr::from_str(get_otel_operation_name_v2(span));
     dd_span.resource = SpanStr::from_str(get_otel_resource_v2(span));
     dd_span.r#type = SpanStr::from_str(span.get_attr_str(DATADOG_TYPE));
-    dd_span.trace_id = trace_id_lower_half.into();
+    // Keep the full 128-bit ID: the OTLP mapper reads the high bits from here, while the
+    // v0.4 encoder only writes the low 64 bits.
+    dd_span.trace_id = (u128::from(trace_id_upper_half) << 64) | u128::from(trace_id_lower_half);
     dd_span.span_id = span_id;
     dd_span.parent_id = parent_id;
     dd_span.start = start;
@@ -920,6 +923,41 @@ mod tests {
         let (low, up) = otel_trace_id_to_dd_id(TraceId::from_bytes([1; 16]));
         assert_eq!(low, 0x0101010101010101);
         assert_eq!(up, 0x0101010101010101);
+    }
+
+    #[test]
+    fn dd_span_keeps_128_bit_trace_id() {
+        let trace_id = TraceId::from_bytes(0x0123456789abcdef_fedcba9876543210_u128.to_be_bytes());
+        let span_context = SpanContext::new(
+            trace_id,
+            SpanId::from_bytes([1; 8]),
+            opentelemetry::trace::TraceFlags::SAMPLED,
+            false,
+            Default::default(),
+        );
+        let status = Status::Unset;
+        let scope = InstrumentationScope::builder("").build();
+        let sdk_span = SdkSpan {
+            span_context: &span_context,
+            parent_span_id: SpanId::INVALID,
+            span_kind: SpanKind::Server,
+            name: "test",
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            attributes: &[],
+            dropped_attributes_count: 0,
+            events: &[],
+            dropped_event_count: 0,
+            links: &[],
+            dropped_links_count: 0,
+            status: &status,
+            instrumentation_scope: &scope,
+        };
+        let alloc = Bump::new();
+        let resource = Resource::builder_empty().build();
+        let mut dd_span = DdSpan::default();
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc);
+        assert_eq!(dd_span.trace_id, 0x0123456789abcdef_fedcba9876543210_u128);
     }
 
     #[test]
