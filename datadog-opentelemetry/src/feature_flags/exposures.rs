@@ -436,15 +436,17 @@ mod tests {
             "gold"
         );
 
-        // The writer does not deduplicate: an identical exposure is sent again.
+        // Deduplication happens when exposures are queued, not in the writer:
+        // a new subject is sent in the next flush.
         state.exposures().push(exposure("flag", "user"));
+        state.exposures().push(exposure("flag", "other"));
         worker.run().await;
         let second = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("second request");
         let body: serde_json::Value = serde_json::from_str(&second.body).expect("json");
         assert_eq!(body["exposures"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["exposures"][0]["subject"]["id"], "user");
+        assert_eq!(body["exposures"][0]["subject"]["id"], "other");
     }
 
     #[tokio::test]
