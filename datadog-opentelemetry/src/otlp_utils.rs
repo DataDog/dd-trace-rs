@@ -267,8 +267,9 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> Duration {
 }
 
 /// OTLP trace export settings, resolved by the shared `OtlpSignal` resolver with the same
-/// signal > generic > default precedence as metrics and logs.
-#[allow(dead_code)] // used by the trace export, not wired yet
+/// signal > generic > default precedence as metrics and logs. Unlike metrics and logs, the
+/// signal endpoint is used as-is (spec): only a generic or default endpoint is a base to
+/// which `/v1/traces` is appended.
 pub(crate) mod traces {
     use std::time::Duration;
 
@@ -400,6 +401,40 @@ mod traces_tests {
             let env = format!("OTEL_TRACES_EXPORTER={value}");
             assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
         }
+    }
+
+    #[test]
+    fn otel_env_vars_disable_tracing_and_native_export_override() {
+        for (env, tracing, otlp) in [
+            ("", true, false),
+            ("OTEL_TRACES_EXPORTER=otlp", true, true),
+            ("OTEL_TRACES_EXPORTER=none", false, false),
+            (
+                "OTEL_SDK_DISABLED=true OTEL_TRACES_EXPORTER=otlp",
+                false,
+                true,
+            ),
+            (
+                "OTEL_SDK_DISABLED=false OTEL_TRACES_EXPORTER=otlp",
+                true,
+                true,
+            ),
+            // `DD_TRACE_ENABLED` takes precedence.
+            ("OTEL_SDK_DISABLED=true DD_TRACE_ENABLED=true", true, false),
+        ] {
+            let config = config(env);
+            assert_eq!(config.enabled(), tracing, "{env}");
+            assert_eq!(traces::enabled(&config), otlp, "{env}");
+        }
+    }
+
+    #[test]
+    fn reported_traces_timeout() {
+        for (value, expected) in [("500", 500), ("0", 0), ("-1", 10000), ("", 10000)] {
+            let config = config(&format!("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT={value}"));
+            assert_eq!(config.otlp_traces_timeout(), expected, "{value:?}");
+        }
+        assert_eq!(config("").otlp_traces_timeout(), 10000);
     }
 }
 
