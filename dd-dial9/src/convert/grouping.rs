@@ -23,11 +23,18 @@
 //! expected to be low, so the number of open buckets stays small.
 //! The size bound is carried by the budget itself: grouped samples are charged to it like any
 //! other sample.
+//!
+//! ## Wake events grouping
+//!
+//! Even while the budget has room, task wakes are coalesced in small bursts. Consecutive wakes
+//! issued by the same waking task on the same worker, within the fixed coalescing period, collapse
+//! into one aggregated wake sample.
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use hashbrown::HashMap;
 
 use super::decode::{TaskId, WorkerId};
 
@@ -94,7 +101,7 @@ pub struct GroupingConfig {
     /// Events longer than this are never grouped and get their own sample.
     pub(crate) grouping_duration_threshold_ns: NonZeroU64,
     /// The window within which consecutive wakes issued by the same waking task on the same
-    /// worker coalesce into one aggregated wake sample.
+    /// worker coalesce into one aggregated wake sample (see [`WakeCoalescer`]).
     /// Wake coalescing is orthogonal to the budget, and is on even while the budget still has
     /// room. One task's poll often wakes several other tasks at once, and one point sample per
     /// wake clutters the timeline view and the profile in general.
@@ -136,8 +143,9 @@ impl GroupingConfig {
         Ok(self)
     }
 
-    /// Disables grouping. Every event will be registered individually, whatever the profile size.
-    /// Use when the application's event rate is known to be tame and full fidelity is wanted.
+    /// Disables budget-driven grouping. Polls, parks, and scheduling delays are registered
+    /// individually regardless of profile size. Wake coalescing is orthogonal to the budget and
+    /// remains active.
     pub fn disabled() -> Self {
         Self {
             budget_bytes: None,
@@ -459,6 +467,444 @@ impl Bucket {
     }
 }
 
+/// The flush of one worker's coalesced wake (see [`WakeCoalescer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoalescedWake {
+    /// A lone wake, never aggregated with another.
+    Single {
+        /// The worker the wake was issued from (255 = off any worker thread).
+        worker: WorkerId,
+        timestamp_ns: u64,
+        waker_task_id: TaskId,
+        woken_task_id: TaskId,
+    },
+    /// Several wakes issued by one worker, all by the same waking task within the
+    /// coalescing window of the first sub-wake.
+    Aggregated {
+        /// The worker the wakes were issued from (255 = off any worker thread).
+        worker: WorkerId,
+        /// Timestamp of the *first* sub-wake: the sample's timeline position.
+        timestamp_ns: u64,
+        waker_task_id: TaskId,
+        /// How many sub-wakes the bag absorbed.
+        count: u64,
+    },
+}
+
+impl CoalescedWake {
+    fn timestamp(&self) -> u64 {
+        match self {
+            CoalescedWake::Single { timestamp_ns, .. }
+            | CoalescedWake::Aggregated { timestamp_ns, .. } => *timestamp_ns,
+        }
+    }
+
+    fn worker(&self) -> WorkerId {
+        match self {
+            CoalescedWake::Single { worker, .. } | CoalescedWake::Aggregated { worker, .. } => {
+                *worker
+            }
+        }
+    }
+}
+
+/// One entry of the coalesced wake cache, per worker: the last wake seen on that worker, or the
+/// coalescing bag it has grown into. The bag keeps the first sub-wake's timestamp (the coalescing
+/// window is anchored there) and that sub-wake's woken task.
+#[derive(Debug)]
+struct CoalescingWake {
+    first_timestamp_ns: u64,
+    waker_task_id: TaskId,
+    first_woken_task_id: TaskId,
+    count: u64,
+}
+
+impl CoalescingWake {
+    fn new(timestamp_ns: u64, waker_task_id: TaskId, woken_task_id: TaskId) -> Self {
+        Self {
+            first_timestamp_ns: timestamp_ns,
+            waker_task_id,
+            first_woken_task_id: woken_task_id,
+            count: 1,
+        }
+    }
+
+    /// Whether a wake issued at `timestamp_ns` by `waker_task_id` should coalesce with this entry:
+    /// same waking task, within the coalescing window of the entry's first sub-wake.
+    fn should_coalesce(&self, timestamp_ns: u64, waker_task_id: TaskId, window_ns: u64) -> bool {
+        self.waker_task_id == waker_task_id
+            && timestamp_ns
+                .checked_sub(self.first_timestamp_ns)
+                .is_some_and(|dist| dist < window_ns)
+    }
+
+    fn into_coalesced_wake(self, worker: WorkerId) -> CoalescedWake {
+        if self.count == 1 {
+            CoalescedWake::Single {
+                worker,
+                timestamp_ns: self.first_timestamp_ns,
+                waker_task_id: self.waker_task_id,
+                woken_task_id: self.first_woken_task_id,
+            }
+        } else {
+            CoalescedWake::Aggregated {
+                worker,
+                timestamp_ns: self.first_timestamp_ns,
+                waker_task_id: self.waker_task_id,
+                count: self.count,
+            }
+        }
+    }
+}
+
+/// Wake coalescing (see [the module doc][self]). It's a per-worker cache slot.
+///
+/// Deliberately minimal: no timers and no eviction. A stale entry simply sits in the cache until a
+/// later wake on that worker displaces it or the window's serialization drains it.
+#[derive(Debug)]
+struct WakeCoalescer {
+    window_ns: NonZeroU64,
+    entries: HashMap<WorkerId, CoalescingWake>,
+}
+
+impl WakeCoalescer {
+    fn new(window_ns: NonZeroU64) -> Self {
+        Self {
+            window_ns,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Absorbs one wake into the worker's cache entry. If the new entry is from the same waking
+    /// task within the coalescing window, it is coalesced. Otherwise, the previous entry is
+    /// returned to be flushed and replaced by the new one.
+    #[must_use]
+    fn push(
+        &mut self,
+        worker: WorkerId,
+        timestamp_ns: u64,
+        waker_task_id: TaskId,
+        woken_task_id: TaskId,
+    ) -> Option<CoalescedWake> {
+        use hashbrown::hash_map::Entry;
+
+        let window_ns = self.window_ns.get();
+        let entry = CoalescingWake::new(timestamp_ns, waker_task_id, woken_task_id);
+
+        match self.entries.entry(worker) {
+            Entry::Occupied(mut occupied)
+                if occupied
+                    .get()
+                    .should_coalesce(timestamp_ns, waker_task_id, window_ns) =>
+            {
+                // Same waking task, close enough: extend the bag. Nothing to emit.
+                occupied.get_mut().count += 1;
+                None
+            }
+            Entry::Occupied(mut occupied) => {
+                // Different waking task, or past the window: flush the previous entry and
+                // replace it, reusing the slot.
+                Some(occupied.insert(entry).into_coalesced_wake(worker))
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+                None
+            }
+        }
+    }
+
+    /// Flushes every open entry, in a deterministic `(timestamp, worker)` order, for the upload
+    /// window.
+    #[must_use]
+    fn drain(&mut self) -> Vec<CoalescedWake> {
+        let mut drained: Vec<_> = self
+            .entries
+            .drain()
+            .map(|(worker, entry)| entry.into_coalesced_wake(worker))
+            .collect();
+
+        drained.sort_unstable_by_key(|w| (w.timestamp(), w.worker()));
+        drained
+    }
+}
+
+/// The per-window grouping state. One instance per profiler.
+#[derive(Debug)]
+pub(super) struct GroupingState {
+    config: GroupingConfig,
+    /// Remaining estimated uncompressed bytes for the current budget period, or `None` when
+    /// budget-driven grouping is disabled. Negative values are how
+    /// [`should_group`](Self::should_group) stays engaged without a separate mode flag.
+    remaining_bytes: Option<i64>,
+    /// The trace timestamp (monotonic ns) at which the budget reloads. Anchored on the window's
+    /// first event, and cleared on [`reset_window`](Self::reset_window).
+    next_budget_rollover_ns: Option<u64>,
+    /// Open buckets, keyed by (worker, state).
+    buckets: HashMap<(WorkerId, GroupState), Bucket>,
+    /// Wake coalescing state (see [`WakeCoalescer`]).
+    wake_coalescer: WakeCoalescer,
+}
+
+impl GroupingState {
+    /// Creates the grouping state for a window. The config is always valid by construction
+    /// (see [`GroupingConfig`]).
+    pub(super) fn new(config: GroupingConfig) -> Self {
+        Self {
+            next_budget_rollover_ns: None,
+            remaining_bytes: config.budget_bytes.map(|b| i64::from(b.get())),
+            config,
+            buckets: HashMap::new(),
+            wake_coalescer: WakeCoalescer::new(config.wake_coalescing_window_ns),
+        }
+    }
+
+    /// Whether grouping is currently engaged (without advancing the reload clock).
+    #[cfg(test)]
+    pub(super) fn grouping_engaged(&self) -> bool {
+        self.remaining_bytes.is_some_and(|r| r <= 0)
+    }
+
+    /// Returns whether an event at `now_ns` should be grouped.
+    ///
+    /// The reload schedule is advanced first, so a partially spent budget period never leaks
+    /// its remainder into the next one: crossing a period boundary reloads the budget before
+    /// the balance is consulted. When budget-driven grouping is disabled, returns `false`
+    /// without touching the schedule.
+    pub(super) fn should_group(&mut self, now_ns: u64) -> bool {
+        if self.remaining_bytes.is_none() {
+            return false; // budget-driven grouping disabled
+        }
+        self.roll_budget_if_due(now_ns);
+        self.remaining_bytes.is_some_and(|r| r <= 0)
+    }
+
+    pub(super) fn config(&self) -> &GroupingConfig {
+        &self.config
+    }
+
+    /// The remaining budget. `0` once consumed (or `None` when disabled). Test observability only.
+    #[cfg(test)]
+    pub(super) fn remaining_budget_bytes(&self) -> Option<u64> {
+        self.remaining_bytes.map(|r| u64::try_from(r).unwrap_or(0))
+    }
+
+    /// Charges one emitted sample's estimated size to the budget. A sample's cost fits `u32`
+    /// (a few hundred to a few thousand bytes), so the conversion is infallible.
+    pub(super) fn charge_sample(&mut self, cost: u32) {
+        if let Some(remaining) = &mut self.remaining_bytes {
+            *remaining -= i64::from(cost);
+        }
+    }
+
+    /// Resets the budget, reload schedule, and bucket/wake bookkeeping for a new upload window.
+    pub(super) fn reset_window(&mut self) {
+        self.remaining_bytes = self.config.budget_bytes.map(|b| i64::from(b.get()));
+        self.next_budget_rollover_ns = None;
+        self.buckets.clear();
+        self.wake_coalescer.clear();
+    }
+
+    /// Whether any grouping bucket is still open (pending data for the current window).
+    pub(super) fn has_open_buckets(&self) -> bool {
+        !self.buckets.is_empty()
+    }
+
+    /// Whether any under-budget wake-coalescing entry is still open (pending data for the
+    /// current window).
+    pub(super) fn has_coalesced_wakes(&self) -> bool {
+        !self.wake_coalescer.is_empty()
+    }
+
+    /// Absorbs one wake while the budget still has room (see [the module doc][self]). The
+    /// worker's cache entry aggregates consecutive wakes of the same waking task within the
+    /// coalescing window. The flushed previous entry is returned for the profiler to emit.
+    #[must_use]
+    pub(super) fn push_wake_under_budget(
+        &mut self,
+        worker: WorkerId,
+        timestamp_ns: u64,
+        waker_task_id: TaskId,
+        woken_task_id: TaskId,
+    ) -> Option<CoalescedWake> {
+        self.wake_coalescer
+            .push(worker, timestamp_ns, waker_task_id, woken_task_id)
+    }
+
+    /// Flushes every open coalescing wake entry, in a deterministic `(timestamp, worker)` order,
+    /// for the upload window.
+    #[must_use]
+    pub(super) fn drain_coalesced_wakes(&mut self) -> Vec<CoalescedWake> {
+        self.wake_coalescer.drain()
+    }
+
+    /// Absorbs one task wake into the bucket. The closed bucket, if any, is returned for the
+    /// profiler to emit.
+    #[must_use]
+    pub(super) fn push_wake(
+        &mut self,
+        issuing_worker: WorkerId,
+        timestamp_ns: u64,
+    ) -> Option<GroupedSample> {
+        self.push(issuing_worker, GroupState::Wake, timestamp_ns, 1)
+    }
+
+    /// Absorbs one finished short poll into the bucket. The closed bucket, if any, is returned for
+    /// the profiler to emit.
+    #[must_use]
+    pub(super) fn push_poll(&mut self, worker: WorkerId, sub: SubPoll) -> Option<GroupedSample> {
+        let emission = self.push(worker, GroupState::Polling, sub.end_ns, sub.duration());
+
+        if let Some(bucket) = self.buckets.get_mut(&(worker, GroupState::Polling)) {
+            bucket.retain_if_longest(sub);
+        }
+
+        emission
+    }
+
+    /// Absorbs one park event. The closed bucket, if any, is returned for the profiler to emit.
+    #[must_use]
+    pub(super) fn push_parked(
+        &mut self,
+        worker: WorkerId,
+        end_ns: u64,
+        duration_ns: u64,
+    ) -> Option<GroupedSample> {
+        self.push(worker, GroupState::Parked, end_ns, duration_ns)
+    }
+
+    /// Absorbs one scheduling delay event. The closed bucket, if any, is returned for the profiler
+    /// to emit.
+    #[must_use]
+    pub(super) fn push_sched_delay(
+        &mut self,
+        worker: WorkerId,
+        end_ns: u64,
+        duration_ns: u64,
+    ) -> Option<GroupedSample> {
+        self.push(worker, GroupState::SchedDelay, end_ns, duration_ns)
+    }
+
+    /// Absorbs one generic event into the bucket, closing that key's previous bucket first if the
+    /// sub-event falls into a later period. The closed bucket, if any, is returned for the profiler
+    /// to emit.
+    ///
+    /// A bucket is emitted exactly once when it closes. A finished park only closes a bucket when
+    /// it falls into a new period. Within the same period it is silently absorbed.
+    fn push(
+        &mut self,
+        worker: WorkerId,
+        state: GroupState,
+        end_ns: u64,
+        duration_ns: u64,
+    ) -> Option<GroupedSample> {
+        use hashbrown::hash_map::Entry;
+
+        let bucket_period_ns = self.config.bucket_period_ns.get();
+        let key = (worker, state);
+        let period_start = period_start(end_ns, bucket_period_ns);
+        let mut closed = None;
+
+        match self.buckets.entry(key) {
+            Entry::Occupied(mut occupied) if occupied.get().period_start_ns >= period_start => {
+                // Same period (or a late out-of-order event from an earlier period, e.g. on
+                // shared worker id 255): absorb into the open bucket rather than closing a newer
+                // bucket and thrashing between periods.
+                occupied.get_mut().absorb(duration_ns);
+                return None;
+            }
+            Entry::Occupied(mut occupied) => {
+                // Later period: close the previous bucket and reuse its slot for the new period.
+                closed = occupied
+                    .insert(Bucket::new(
+                        period_start,
+                        period_start.saturating_add(bucket_period_ns),
+                        duration_ns,
+                    ))
+                    .into();
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(Bucket::new(
+                    period_start,
+                    period_start.saturating_add(bucket_period_ns),
+                    duration_ns,
+                ));
+            }
+        }
+
+        closed.map(|bucket| bucket.into_sample(worker, state))
+    }
+
+    /// Attaches a stack trace to the longest retained candidate of an open polling bucket: the
+    /// candidate of any worker whose interval contains the capture timestamp and whose task
+    /// matches, and which carries no chain yet. Returns whether a new chain was attached; when
+    /// it returns `false`, the caller may try its next attachment rule.
+    pub(super) fn attach_dump_to_bucket(
+        &mut self,
+        timestamp_ns: u64,
+        task_id: TaskId,
+        callchain: &[u64],
+    ) -> bool {
+        for (key, bucket) in self.buckets.iter_mut() {
+            if key.1 == GroupState::Polling && bucket.attach_dump(timestamp_ns, task_id, callchain)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Closes every open bucket, in a deterministic (timestamp, key) order, for the upload window.
+    #[must_use]
+    pub(super) fn drain_buckets(&mut self) -> Vec<GroupedSample> {
+        let mut drained: Vec<_> = self
+            .buckets
+            .drain()
+            .map(|((worker, state), bucket)| bucket.into_sample(worker, state))
+            .collect();
+        drained.sort_unstable_by_key(|s| (s.end_ns, s.worker, s.state));
+        drained
+    }
+
+    /// Reloads the budget when the current budget period has elapsed (see
+    /// [`GroupingConfig::budget_period`]).
+    ///
+    /// Open buckets are deliberately left open: they close on their key's next push,
+    /// or at the upload window's drain, so no absorbed sub-event is lost.
+    ///
+    /// The first call of a window only anchors the schedule (on the window's first event) and
+    /// does not reload: the budget is fresh then (see [`GroupingState::new`] and
+    /// [`reset_window`](Self::reset_window)), so there is nothing to reload before the first
+    /// period ends.
+    fn roll_budget_if_due(&mut self, now_ns: u64) {
+        let Some(rollover_ns) = self.next_budget_rollover_ns else {
+            self.next_budget_rollover_ns =
+                Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
+            return;
+        };
+
+        if now_ns < rollover_ns {
+            return;
+        }
+
+        self.remaining_bytes = self.config.budget_bytes.map(|b| i64::from(b.get()));
+        self.next_budget_rollover_ns =
+            Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
+    }
+}
+
+/// The start of the period interval containing `timestamp_ns`.
+fn period_start(timestamp_ns: u64, period_ns: u64) -> u64 {
+    timestamp_ns - timestamp_ns % period_ns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +1050,316 @@ mod tests {
 
         let sample = bucket.into_sample(WorkerId::from(3), GroupState::Polling);
         assert_eq!(sample.stack, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn budget_consumption_engages_grouping_and_it_stays_engaged() {
+        let park = estimate_sample_cost(1, 2);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(3 * park),
+            ..GroupingConfig::default()
+        });
+        assert!(!state.grouping_engaged());
+
+        state.charge_sample(park);
+        assert!(!state.grouping_engaged());
+        state.charge_sample(park);
+        assert!(!state.grouping_engaged(), "still within budget");
+
+        // Consuming the rest engages grouping...
+        state.charge_sample(park);
+        assert!(state.grouping_engaged());
+        assert_eq!(
+            state.remaining_budget_bytes(),
+            Some(0),
+            "overshoot stays internal"
+        );
+
+        // ... and it stays engaged for the remainder of the budget period.
+        state.charge_sample(1);
+        assert!(state.grouping_engaged());
+    }
+
+    #[test]
+    fn disabled_config_never_engages_grouping() {
+        let mut state = GroupingState::new(GroupingConfig::disabled());
+        assert!(!state.grouping_engaged());
+        assert_eq!(state.remaining_budget_bytes(), None);
+
+        state.charge_sample(u32::MAX);
+        state.charge_sample(u32::MAX);
+        assert!(!state.grouping_engaged());
+        assert!(!state.should_group(1_000));
+        assert_eq!(state.remaining_budget_bytes(), None);
+    }
+
+    #[test]
+    fn budget_re_arms_on_a_window_reset() {
+        let config = GroupingConfig {
+            budget_bytes: NonZeroU32::new(50),
+            ..GroupingConfig::default()
+        };
+        let mut state = GroupingState::new(config);
+        state.charge_sample(1000);
+        assert!(state.grouping_engaged());
+
+        // The reset is what serializes calls per window: the full budget is available again.
+        state.reset_window();
+        assert!(!state.grouping_engaged());
+        assert_eq!(state.remaining_budget_bytes(), Some(50));
+    }
+
+    #[test]
+    fn budget_reloads_on_a_trace_time_period() {
+        // A budget of two wake samples over a 1 µs budget period: exhausting the budget engages
+        // grouping until `now + period`, after which `should_group` reloads before entering
+        // grouping.
+        let cost = estimate_sample_cost(0, 0);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(2 * cost),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        state.charge_sample(cost);
+        // The window's first event anchors the reload schedule at 100 + 1_000 = 1_100.
+        assert!(!state.should_group(100), "within budget");
+        state.charge_sample(cost);
+        // One sample more than the budget: the overshoot keeps the state negative.
+        state.charge_sample(cost);
+        assert!(state.should_group(100), "budget consumed");
+
+        // Before the period end: still grouped.
+        assert!(state.should_group(500));
+
+        // Past the period end (100 + 1_000): reloads and avoids entering grouping.
+        assert!(!state.should_group(2_000), "budget reloaded");
+        assert_eq!(
+            state.remaining_budget_bytes(),
+            Some(u64::from(2 * cost)),
+            "full budget again"
+        );
+
+        // Next reload is one period later (2_000 + 1_000 = 3_000), not immediately.
+        state.charge_sample(cost);
+        state.charge_sample(cost);
+        assert!(
+            state.should_group(2_500),
+            "not due yet (next reload at 3_000)"
+        );
+        assert!(!state.should_group(3_100), "second period reloaded");
+    }
+
+    #[test]
+    fn a_partially_spent_period_reloads_at_the_boundary() {
+        // A two-sample allowance over a 1 µs budget period: spending one sample in each of two
+        // trace-time periods must not pool into a single balance. The second period starts with
+        // a fresh budget, so its second event is still emitted individually.
+        let cost = estimate_sample_cost(0, 0);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(2 * cost),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Period 1 (t in [0, 1_000)): one sample spent, one remains. The first event anchors
+        // the reload schedule at 100 + 1_000 = 1_100.
+        assert!(!state.should_group(100));
+        state.charge_sample(cost);
+        assert_eq!(state.remaining_budget_bytes(), Some(u64::from(cost)));
+
+        // Past the period end (1_100): the rollover check runs while bytes remain, so the
+        // boundary reloads the budget before the second sample is spent.
+        assert!(!state.should_group(1_500), "reloaded at the boundary");
+        assert_eq!(
+            state.remaining_budget_bytes(),
+            Some(u64::from(2 * cost)),
+            "the unspent period-1 remainder must not leak into period 2"
+        );
+        state.charge_sample(cost);
+
+        // One sample — half the allowance — spent in period 2: still emitted individually.
+        assert!(!state.should_group(1_600));
+    }
+
+    #[test]
+    fn reset_window_clears_stale_reload_deadline() {
+        let cost = estimate_sample_cost(0, 0);
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(2 * cost),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Window 1: exhaust budget and anchor a deadline at 1_100.
+        state.charge_sample(2 * cost);
+        assert!(state.should_group(100));
+
+        // Window 2 starts much later: reset_window clears the stale 1_100 deadline so exhausting
+        // the new window's budget anchors a fresh deadline at 20_000 + 1_000 instead of
+        // immediately reloading.
+        state.reset_window();
+        state.charge_sample(2 * cost);
+        assert!(
+            state.should_group(20_000),
+            "first exhaustion after reset_window must anchor, not reload"
+        );
+    }
+
+    #[test]
+    fn a_grouped_sample_takes_the_representative_stack_out_without_cloning() {
+        let worker = WorkerId::from(2u64);
+        let sub = |task_id: u64, start: u64, end: u64, stack: Option<Vec<u64>>| SubPoll {
+            task_id: TaskId::from(task_id),
+            start_ns: start,
+            end_ns: end,
+            stack,
+        };
+
+        // No retained candidate at all: no stack.
+        let mut state = GroupingState::new(GroupingConfig::default());
+        assert!(state.push_poll(worker, sub(7, 100, 150, None)).is_none());
+        let grouped = state
+            .push_poll(worker, sub(8, 1_100_100, 1_100_150, None))
+            .expect("closed on a later period");
+        assert!(grouped.stack.is_none());
+
+        // A stacked candidate supplies the chain, moved out of the bucket (one allocation).
+        let mut state = GroupingState::new(GroupingConfig::default());
+        let chain = vec![0xabc, 0xdef];
+        assert!(
+            state
+                .push_poll(worker, sub(7, 100, 150, Some(chain.clone())))
+                .is_none()
+        );
+        let grouped = state
+            .push_poll(worker, sub(8, 1_100_100, 1_100_150, None))
+            .expect("closed on a later period");
+        assert_eq!(grouped.stack, Some(chain));
+    }
+
+    #[test]
+    fn under_budget_wakes_of_one_waking_task_coalesce_within_the_window() {
+        let mut state = GroupingState::new(GroupingConfig::default());
+        let worker = WorkerId::from(3u64);
+
+        // The critical-path fan-out: one task wakes several tasks at once (same worker, same
+        // waking task, nanoseconds apart). All of it stays pending, nothing to emit yet.
+        for i in 0..4u64 {
+            assert!(
+                state
+                    .push_wake_under_budget(worker, 1_000 + i, TaskId::from(5), TaskId::from(7 + i))
+                    .is_none(),
+                "the burst accumulates in the worker's cache entry"
+            );
+        }
+        assert!(state.has_coalesced_wakes(), "pending data for the window");
+
+        // A wake past the coalescing window of the bag's first sub-wake flushes the bag...
+        let flushed = state
+            .push_wake_under_budget(worker, 1_000 + 1_000_000, TaskId::from(5), TaskId::from(99))
+            .expect("the stale bag is flushed");
+        assert_eq!(
+            flushed,
+            CoalescedWake::Aggregated {
+                worker,
+                timestamp_ns: 1_000,
+                waker_task_id: TaskId::from(5),
+                count: 4,
+            },
+            "stamped at the first sub-wake, keeping the shared waking task"
+        );
+
+        // ... and the new wake is the worker's new pending entry, not a sample of its own.
+        let drained = state.drain_coalesced_wakes();
+        assert_eq!(
+            drained,
+            vec![CoalescedWake::Single {
+                worker,
+                timestamp_ns: 1_000 + 1_000_000,
+                waker_task_id: TaskId::from(5),
+                woken_task_id: TaskId::from(99),
+            }],
+            "an entry that never aggregated flushes back into an individual wake"
+        );
+        assert!(!state.has_coalesced_wakes());
+    }
+
+    #[test]
+    fn a_different_waking_task_or_worker_never_joins_the_pending_entry() {
+        let mut state = GroupingState::new(GroupingConfig::default());
+        let worker = WorkerId::from(3u64);
+
+        // A different waking task on the same worker, however close: the pending wake is
+        // flushed unchanged and replaced.
+        let _ = state.push_wake_under_budget(worker, 1_000, TaskId::from(5), TaskId::from(7));
+        assert_eq!(
+            state.push_wake_under_budget(worker, 1_001, TaskId::from(6), TaskId::from(8)),
+            Some(CoalescedWake::Single {
+                worker,
+                timestamp_ns: 1_000,
+                waker_task_id: TaskId::from(5),
+                woken_task_id: TaskId::from(7),
+            })
+        );
+
+        // The same waking task on another worker keeps its own entry: the cache is keyed per
+        // issuing worker, so wakes of different workers never merge.
+        let _ = state.push_wake_under_budget(
+            WorkerId::from(1u64),
+            1_002,
+            TaskId::from(6),
+            TaskId::from(9),
+        );
+        let drained = state.drain_coalesced_wakes();
+        assert_eq!(drained.len(), 2, "one entry per worker");
+        // Deterministic timestamp order: the worker-3 entry (1_001) precedes the worker-1 one
+        // (1_002).
+        assert_eq!(drained[0].timestamp(), 1_001);
+        assert_eq!(drained[1].timestamp(), 1_002);
+    }
+
+    #[test]
+    fn attach_dump_only_targets_the_longest_candidate_and_reports_attachment() {
+        let worker = WorkerId::from(3u64);
+        let make_state = || {
+            let mut state = GroupingState::new(GroupingConfig::default());
+            let sub = SubPoll {
+                task_id: TaskId::from(7),
+                start_ns: 100,
+                end_ns: 150,
+                stack: None,
+            };
+            assert!(state.push_poll(worker, sub).is_none());
+            state
+        };
+
+        // Attach on the longest candidate.
+        let mut state = make_state();
+        assert!(state.attach_dump_to_bucket(120, TaskId::from(7), &[1, 2]));
+        // A second chain for the same interval cannot attach: the candidate is stacked, and no
+        // other candidate is ever tried.
+        assert!(!state.attach_dump_to_bucket(120, TaskId::from(7), &[3, 4]));
+        // Mismatched task or interval: no attachment.
+        assert!(!state.attach_dump_to_bucket(120, TaskId::from(9), &[5, 6]));
+        let mut state = make_state();
+        assert!(!state.attach_dump_to_bucket(200, TaskId::from(7), &[5, 6]));
+    }
+
+    #[test]
+    fn out_of_order_push_absorbs_into_open_bucket_without_closing_it() {
+        let mut state = GroupingState::new(GroupingConfig::default());
+        let worker = WorkerId::from(255u64);
+
+        // Open a bucket in period [2_000_000, 3_000_000).
+        assert!(state.push_wake(worker, 2_500_000).is_none());
+        // A late event from an earlier period [1_000_000, 2_000_000) must absorb into the open
+        // bucket rather than closing the newer bucket.
+        assert!(state.push_wake(worker, 1_500_000).is_none());
+
+        let drained = state.drain_buckets();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].end_ns, 3_000_000);
+        assert_eq!(drained[0].subevent_count, 2);
     }
 }
