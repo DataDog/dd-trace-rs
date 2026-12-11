@@ -180,6 +180,14 @@
         "propertyKeys": ["trace_agent_port"]
       }
     ],
+    "DD_TRACE_AGENT_PROTOCOL_VERSION": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": "0.4",
+        "propertyKeys": ["trace_agent_protocol_version"]
+      }
+    ],
     "DD_TRACE_AGENT_URL": [
       {
         "version": "A",
@@ -566,6 +574,14 @@
         "type": "map",
         "default_value": "",
         "propertyKeys": []
+      }
+    ],
+    "OTEL_SDK_DISABLED": [
+      {
+        "version": "B",
+        "type": "boolean",
+        "default": null,
+        "propertyKeys": ["otel_sdk_disabled"]
       }
     ],
     "OTEL_SERVICE_NAME": [

@@ -18,16 +18,18 @@ use libdd_data_pipeline::trace_exporter::{
     agent_response::AgentResponse, error::TraceExporterError, stats::CardinalityLimitConfig,
     TelemetryConfig, TraceExporter, TraceExporterBuilder, TraceExporterOutputFormat,
 };
+use libdd_data_pipeline::OtlpProtocol as LibddOtlpProtocol;
 use libdd_shared_runtime::{BasicRuntime, BlockingRuntime, SharedRuntime, SharedRuntimeError};
 use libdd_trace_utils::span::span_pool::SpanPool;
 use opentelemetry::Context;
 use opentelemetry_sdk::{trace::SpanData, Resource};
 
 use crate::{
-    configuration::Config,
+    configuration::{Config, OtlpProtocol},
     core::telemetry_session,
     ddtrace_transform,
     mappings::{CachedConfig, SpanStr},
+    otlp_utils::traces,
 };
 
 pub use libdd_data_pipeline::trace_buffer::TraceBufferError as DatadogExporterError;
@@ -374,7 +376,20 @@ fn build_trace_exporter(
     if config.trace_partial_flush_enabled() {
         builder.set_client_computed_top_level();
     }
-    if config.trace_stats_computation_enabled() {
+    // OTLP is exclusive with the native export: no /v0.4/traces nor /v0.6/stats.
+    if traces::enabled(config) {
+        let protocol = traces::protocol(config);
+        builder
+            .set_otlp_endpoint(&traces::endpoint(config, &protocol))
+            .set_otlp_protocol(match protocol {
+                OtlpProtocol::Grpc => LibddOtlpProtocol::Grpc,
+                OtlpProtocol::HttpProtobuf => LibddOtlpProtocol::HttpProtobuf,
+                OtlpProtocol::HttpJson => LibddOtlpProtocol::HttpJson,
+            })
+            .set_otlp_headers(traces::headers(config))
+            .set_connection_timeout(Some(traces::timeout(config).as_millis() as u64))
+            .set_otlp_instrumentation_scope("dd-trace-rs", config.tracer_version());
+    } else if config.trace_stats_computation_enabled() {
         builder.enable_stats(Duration::from_secs(10));
     }
     builder.set_stats_cardinality_limit(CardinalityLimitConfig {
