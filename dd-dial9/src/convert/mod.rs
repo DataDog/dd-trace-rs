@@ -3,3 +3,5 @@
 
 #[allow(dead_code)]
 pub(crate) mod decode;
+#[allow(dead_code)]
+mod pprof;
