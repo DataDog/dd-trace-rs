@@ -1,9 +1,14 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "metrics-http")]
+use opentelemetry_otlp::WithHttpConfig;
+#[cfg(feature = "metrics-grpc")]
+use opentelemetry_otlp::WithTonicConfig;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -12,9 +17,12 @@ use opentelemetry_sdk::Resource;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::configuration::OtlpProtocol;
 use crate::core::configuration::Config;
+#[cfg(feature = "metrics-grpc")]
+use crate::otlp_utils::headers_to_metadata;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::otlp_utils::{
-    build_otel_resource, get_otlp_metrics_endpoint, get_otlp_metrics_timeout, get_otlp_protocol,
+    build_otel_resource, get_otlp_headers, get_otlp_metrics_endpoint, get_otlp_metrics_timeout,
+    get_otlp_protocol,
 };
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::telemetry_metrics_exporter::TelemetryTrackingExporter;
@@ -93,7 +101,9 @@ pub fn create_meter_provider(
         .unwrap_or(opentelemetry_sdk::metrics::Temporality::Delta);
     let timeout = Duration::from_millis(get_otlp_metrics_timeout(&config) as u64);
 
-    let exporter = match build_exporter(protocol, endpoint.clone(), timeout, temporality) {
+    let headers = get_otlp_headers(config.otlp_metrics_headers(), config.otlp_headers());
+
+    let exporter = match build_exporter(protocol, endpoint.clone(), timeout, temporality, headers) {
         Ok(exporter) => exporter,
         Err(err) => {
             dd_warn!(
@@ -132,11 +142,13 @@ fn build_exporter(
     endpoint: String,
     timeout: Duration,
     temporality: opentelemetry_sdk::metrics::Temporality,
+    headers: HashMap<String, String>,
 ) -> Result<MetricExporter, String> {
     match protocol {
         #[cfg(feature = "metrics-grpc")]
         OtlpProtocol::Grpc => opentelemetry_otlp::MetricExporter::builder()
             .with_tonic()
+            .with_metadata(headers_to_metadata(&headers))
             .with_endpoint(endpoint)
             .with_timeout(timeout)
             .with_temporality(temporality)
@@ -147,6 +159,7 @@ fn build_exporter(
         #[cfg(feature = "metrics-http")]
         OtlpProtocol::HttpProtobuf => opentelemetry_otlp::MetricExporter::builder()
             .with_http()
+            .with_headers(headers)
             .with_endpoint(endpoint)
             .with_timeout(timeout)
             .with_temporality(temporality)

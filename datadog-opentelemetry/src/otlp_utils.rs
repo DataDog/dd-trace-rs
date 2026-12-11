@@ -7,6 +7,14 @@
     feature = "logs-grpc",
     feature = "logs-http"
 ))]
+use std::collections::HashMap;
+
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
 use opentelemetry_sdk::Resource;
 
 #[cfg(any(
@@ -126,6 +134,54 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
     matches!(protocol, OtlpProtocol::HttpJson)
 }
 
+/// Parses `key1=value1,key2=value2` (the `OTEL_EXPORTER_OTLP_*HEADERS` format), skipping
+/// malformed pairs. Signal-specific headers take precedence over the generic ones when set.
+#[cfg(any(
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+pub(crate) fn get_otlp_headers(
+    signal_headers: &str,
+    generic_headers: &str,
+) -> HashMap<String, String> {
+    let headers = if signal_headers.is_empty() {
+        generic_headers
+    } else {
+        signal_headers
+    };
+    headers
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// Converts headers to gRPC metadata, percent-decoding values like the HTTP exporter does and
+/// skipping entries that are not valid HTTP/2 headers.
+#[cfg(any(feature = "metrics-grpc", feature = "logs-grpc"))]
+pub(crate) fn headers_to_metadata(
+    headers: &HashMap<String, String>,
+) -> opentelemetry_otlp::tonic_types::metadata::MetadataMap {
+    let header_map = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                hyper::http::HeaderName::from_bytes(k.as_bytes()).ok()?,
+                hyper::http::HeaderValue::from_str(
+                    &percent_encoding::percent_decode_str(v)
+                        .decode_utf8()
+                        .map_or_else(|_| v.clone(), |d| d.into_owned()),
+                )
+                .ok()?,
+            ))
+        })
+        .collect();
+    opentelemetry_otlp::tonic_types::metadata::MetadataMap::from_headers(header_map)
+}
+
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
     config
@@ -218,4 +274,50 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
         return timeout;
     }
     config.otlp_timeout()
+}
+
+#[cfg(all(
+    test,
+    feature = "metrics-grpc",
+    feature = "metrics-http",
+    feature = "logs-grpc",
+    feature = "logs-http"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_otlp_headers() {
+        // (signal, generic, expected)
+        let cases: [(&str, &str, &[(&str, &str)]); 4] = [
+            ("", "", &[]),
+            ("", "a=1, b = 2,bad,=x", &[("a", "1"), ("b", "2")]),
+            ("s=1", "a=1", &[("s", "1")]),
+            ("k=v=w", "", &[("k", "v=w")]),
+        ];
+        for (signal, generic, expected) in cases {
+            let expected: HashMap<String, String> = expected
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(
+                get_otlp_headers(signal, generic),
+                expected,
+                "{signal}|{generic}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_headers_to_metadata() {
+        let headers = HashMap::from([
+            ("api-key".to_string(), "secret".to_string()),
+            ("bad key".to_string(), "x".to_string()),
+            ("encoded".to_string(), "a%20b%2Cc".to_string()),
+        ]);
+        let metadata = headers_to_metadata(&headers);
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata.get("api-key").unwrap(), "secret");
+        assert_eq!(metadata.get("encoded").unwrap(), "a b,c");
+    }
 }
