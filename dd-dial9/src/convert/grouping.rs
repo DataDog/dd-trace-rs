@@ -1,0 +1,608 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! Event budgeting and grouping for the converter.
+//!
+//! dial9 emits one pprof sample per event (poll, park, wake), so the profile size grows linearly
+//! with the application's event rate. To cap the growth, we use a global sample budget per period
+//! of time shared by every event kind (polls, parks, sched-delay intervals and wakes):
+//!
+//! - The budget is a size budget: each emitted sample is charged a simple estimated contribution to
+//!   the window's uncompressed profile ([`estimate_sample_cost`]).
+//! - The budget covers `budget_period`, which may be (and by default is) shorter than the upload
+//!   window. It is scaled down by `budget_period / upload_window`
+//!   ([`GroupingConfig::scale_to_upload_window`]) so that the upload window is still bounded by
+//!   roughly one unscaled total budget (`budget_bytes`). Whatever the ratio, each budget period
+//!   gets a fresh budget.
+//!
+//! As long as some budget is left, events are registered individually. Once it is consumed, the
+//! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per
+//! event type.
+//!
+//! The budget period is fixed (configured once, see [`GroupingConfig`]). Worker counts are
+//! expected to be low, so the number of open buckets stays small.
+//! The size bound is carried by the budget itself: grouped samples are charged to it like any
+//! other sample.
+
+use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
+
+use anyhow::Context as _;
+
+use super::decode::{TaskId, WorkerId};
+
+/// Estimated size contribution of the fixed parts of a sample. A sample's cost is typically a few
+/// hundred to a few thousand bytes, well within `u32`.
+const SAMPLE_BASE_COST: u32 = 64;
+
+/// Estimated size contribution of one stack location.
+const LOCATION_COST: u32 = 48;
+
+/// Estimated size contribution of one label.
+const LABEL_COST: u32 = 32;
+
+const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
+const DEFAULT_BUDGET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(5_000_000_000).unwrap();
+const DEFAULT_BUCKET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+const DEFAULT_GROUPING_THRESHOLD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+const DEFAULT_WAKE_COALESCING_WINDOW_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+
+/// Estimates the contribution of a sample to the uncompressed size of a profile.
+pub(super) fn estimate_sample_cost(locations: usize, labels: usize) -> u32 {
+    let loc_cost = u32::try_from(locations)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LOCATION_COST);
+    let label_cost = u32::try_from(labels)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(LABEL_COST);
+    SAMPLE_BASE_COST
+        .saturating_add(loc_cost)
+        .saturating_add(label_cost)
+}
+
+/// Converts a positive duration to nonzero nanoseconds, saturating at `u64::MAX`, or returns
+/// `None` for [`Duration::ZERO`].
+fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
+    NonZeroU64::new(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The grouping configuration. See [the module doc][self] for the budget and bucket semantics.
+///
+/// The budget itself is deliberately not a free parameter, because the size cap is an external
+/// constraint (libdatadog and the backend). It is calibrated from the defaults or disabled.
+///
+/// A `GroupingConfig` is guaranteed to be valid by construction: every period and threshold is
+/// a [`NonZeroU64`], so the bucketing cannot degenerate (a zero period would align every
+/// timestamp onto one bucket, and a zero threshold would silently disable grouping for
+/// nonzero-duration events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupingConfig {
+    /// The budget (as an estimated size in bytes), or `None` when grouping is disabled.
+    ///
+    /// Represents the unscaled per-upload-window budget. Callers scale it down to a smaller budget
+    /// period with [`scale_to_upload_window`](Self::scale_to_upload_window). Once that scaled
+    /// amount has been emitted into the current budget period, grouping kicks in.
+    pub(crate) budget_bytes: Option<NonZeroU32>,
+    /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
+    /// divisor of the upload window, but a custom value is fine too: everything resets at the
+    /// end of an upload window anyway.
+    pub(crate) budget_period_ns: NonZeroU64,
+    /// The width of a grouping bucket, in nanoseconds of dial9 monotonic time.
+    /// Similar to a sampling frequency in spirit. Ideally a divisor of [Self::budget_period_ns],
+    /// but doesn't have to.
+    pub(crate) bucket_period_ns: NonZeroU64,
+    /// Events longer than this are never grouped and get their own sample.
+    pub(crate) grouping_duration_threshold_ns: NonZeroU64,
+    /// The window within which consecutive wakes issued by the same waking task on the same
+    /// worker coalesce into one aggregated wake sample.
+    /// Wake coalescing is orthogonal to the budget, and is on even while the budget still has
+    /// room. One task's poll often wakes several other tasks at once, and one point sample per
+    /// wake clutters the timeline view and the profile in general.
+    pub(crate) wake_coalescing_window_ns: NonZeroU64,
+}
+
+impl GroupingConfig {
+    /// Creates a grouping configuration with the given bucket period and grouping duration
+    /// threshold, and the calibrated default event-size budget and budget period.
+    ///
+    /// Errors when `period` or `threshold` is zero.
+    pub fn new(period: Duration, threshold: Duration) -> anyhow::Result<Self> {
+        Ok(Self {
+            bucket_period_ns: duration_to_nonzero_nanos(period)
+                .context("grouping bucket period must be greater than zero")?,
+            grouping_duration_threshold_ns: duration_to_nonzero_nanos(threshold)
+                .context("grouping duration threshold must be greater than zero")?,
+            ..Default::default()
+        })
+    }
+
+    /// Sets the period over which the budget is computed (see the `budget_period_ns` field).
+    ///
+    /// Errors when `period` is zero. Ideally a divisor of the upload window flush period, but a
+    /// custom value is fine: everything resets at the end of an upload window anyway.
+    pub fn with_budget_period(mut self, period: Duration) -> anyhow::Result<Self> {
+        self.budget_period_ns = duration_to_nonzero_nanos(period)
+            .context("grouping budget period must be greater than zero")?;
+        Ok(self)
+    }
+
+    /// Sets the window within which consecutive same-waker wakes on one worker coalesce while
+    /// under budget (see the `wake_coalescing_window_ns` field).
+    ///
+    /// Errors when `window` is zero.
+    pub fn with_wake_coalescing_window(mut self, window: Duration) -> anyhow::Result<Self> {
+        self.wake_coalescing_window_ns = duration_to_nonzero_nanos(window)
+            .context("wake coalescing window must be greater than zero")?;
+        Ok(self)
+    }
+
+    /// Disables grouping. Every event will be registered individually, whatever the profile size.
+    /// Use when the application's event rate is known to be tame and full fidelity is wanted.
+    pub fn disabled() -> Self {
+        Self {
+            budget_bytes: None,
+            ..Self::default()
+        }
+    }
+
+    /// Whether budget-driven grouping is enabled (`false` for [`Self::disabled`]).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.budget_bytes.is_some()
+    }
+
+    /// Scales a full-window budget to a budget-period budget.
+    pub(crate) fn scale_to_upload_window(
+        unscaled_budget: NonZeroU32,
+        period_ns: NonZeroU64,
+        window: Duration,
+    ) -> NonZeroU32 {
+        let window_ns = window.as_nanos();
+        let period_ns = u128::from(period_ns.get());
+
+        if window_ns > period_ns {
+            let scaled = (u128::from(unscaled_budget.get()) * period_ns / window_ns).max(1);
+            u32::try_from(scaled)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .unwrap_or(unscaled_budget)
+        } else {
+            unscaled_budget
+        }
+    }
+
+    /// The period over which the budget is computed (see the `budget_period_ns` field).
+    #[inline]
+    pub fn budget_period(&self) -> Duration {
+        Duration::from_nanos(self.budget_period_ns.get())
+    }
+
+    /// The width of a grouping bucket (see the `bucket_period_ns` field).
+    #[inline]
+    pub fn bucket_period(&self) -> Duration {
+        Duration::from_nanos(self.bucket_period_ns.get())
+    }
+
+    /// The grouping duration threshold (see the `grouping_duration_threshold_ns` field).
+    #[inline]
+    pub fn grouping_duration_threshold(&self) -> Duration {
+        Duration::from_nanos(self.grouping_duration_threshold_ns.get())
+    }
+
+    /// The window within which consecutive same-waker wakes on one worker coalesce while under
+    /// budget (see the `wake_coalescing_window_ns` field).
+    #[inline]
+    pub fn wake_coalescing_window(&self) -> Duration {
+        Duration::from_nanos(self.wake_coalescing_window_ns.get())
+    }
+}
+
+impl Default for GroupingConfig {
+    fn default() -> Self {
+        Self {
+            // Budget calibrated against libdatadog's 16 MiB compressed-profile cap: the worst
+            // measured compressed/estimated-charge ratio across the scenario baselines is ~11x
+            // (range 11x–32x), so 128 MiB of estimated charge bounds the compressed profile at
+            // ~11.6 MiB at the measured 11x worst case (and 16 MiB at a conservative 8x
+            // assumption; see the sizing test below).
+            //
+            // A small budget period means that bursts of concurrent tasks easily trigger grouping
+            // mode, but grouping mode is also quicker to return to normal. A larger budget period
+            // makes it possible to absorb a spike without grouping, but when grouping starts, it
+            // stays for longer. There's a tradeoff between reactivity and fidelity. It's been
+            // calibrated to avoid grouping for occasionally active services, while still
+            // throttling big spikes.
+            budget_bytes: Some(DEFAULT_BUDGET_BYTES),
+            budget_period_ns: DEFAULT_BUDGET_PERIOD_NS,
+            bucket_period_ns: DEFAULT_BUCKET_PERIOD_NS,
+            grouping_duration_threshold_ns: DEFAULT_GROUPING_THRESHOLD_NS,
+            wake_coalescing_window_ns: DEFAULT_WAKE_COALESCING_WINDOW_NS,
+        }
+    }
+}
+
+/// Which timeline state a grouping bucket aggregates: one of the `rust` family's interval states
+/// plus the wake samples. Each state keeps its own accumulators, so interleaved states
+/// on one worker (e.g. short polls and parks) never merge into one sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum GroupState {
+    /// A poll interval (a task actively polling).
+    Polling,
+    /// A park interval (the worker idle).
+    Parked,
+    /// A kernel scheduling delay carved off the tail of a park.
+    SchedDelay,
+    /// Task wakes issued by one worker (point samples, no state of their own).
+    Wake,
+}
+
+impl GroupState {
+    /// The `rust`-family `state` label value, as used by individual samples. Wakes carry no
+    /// state: the backend maps them to the generic `wall` event (point diamonds).
+    pub(super) const fn state_label(self) -> Option<&'static str> {
+        match self {
+            GroupState::Polling => Some("polling"),
+            GroupState::Parked => Some("parked"),
+            GroupState::SchedDelay => Some("sched_delay"),
+            GroupState::Wake => None,
+        }
+    }
+
+    /// The synthetic root frame of the grouped sample. Grouped polls deliberately do not reuse an
+    /// individual poll's `spawn_loc` / `polling` root frame: they collapse under a distinct
+    /// `aggregated tasks` frame so grouping stands out in flamegraph views.
+    ///
+    /// Parks and sched delays have no per-task identity to begin with, so they keep their
+    /// individual frames. The `grouped events` label and the sub-event count distinguish them.
+    ///
+    /// Grouped wakes collapse under `aggregated wakes` for the same reason.
+    pub(super) const fn frame(self) -> &'static str {
+        match self {
+            GroupState::Polling => "aggregated tasks",
+            GroupState::Parked => "parked",
+            GroupState::SchedDelay => "kernel-sched-delay",
+            GroupState::Wake => "aggregated wakes",
+        }
+    }
+
+    /// Whether the grouped sample is an interval state (lives on the worker's lane with its `state`
+    /// label) or a wake bucket. Wake buckets and individual wake samples carry no `thread name`:
+    /// lane attribution is the backend's decision.
+    pub(super) const fn is_interval_state(self) -> bool {
+        !matches!(self, GroupState::Wake)
+    }
+}
+
+/// One retained sub-poll of a polling bucket. Only two candidates are retained per bucket:
+///
+/// 1. The longest sub-poll overall
+/// 2. The longest one carrying a stack
+///
+/// See [`Bucket`]. The longest sub-poll is kept as a good candidate if a task dump (and thus a
+/// stack trace) arrives later. If it matches the longest sub-poll, it gets attached instead of the
+/// previous longest stack trace.
+#[derive(Debug, Clone)]
+pub(super) struct SubPoll {
+    pub(super) task_id: TaskId,
+    pub(super) start_ns: u64,
+    pub(super) end_ns: u64,
+    /// Raw callchain attached from a `TaskDumpEvent`, if one landed on this sub-poll.
+    pub(super) stack: Option<Vec<u64>>,
+}
+
+impl SubPoll {
+    fn duration(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+}
+
+/// One closed grouping bucket, ready to be emitted as a single sample by the profiler.
+#[derive(Debug)]
+pub(super) struct GroupedSample {
+    pub(super) worker: WorkerId,
+    pub(super) state: GroupState,
+    /// The bucket's period end: the sample's timeline timestamp (monotonic ns), consistent with
+    /// individual samples being stamped at interval end.
+    pub(super) end_ns: u64,
+    /// Summed duration of the bucket's sub-events.
+    pub(super) total_wall_ns: u64,
+    /// How many sub-events the bucket absorbed.
+    pub(super) subevent_count: u64,
+    /// The representative callchain (see [`Bucket::into_representative_stack`]), if any. Polling
+    /// buckets only.
+    pub(super) stack: Option<Vec<u64>>,
+}
+
+/// Metadata of the longest sub-poll retained by a [`Bucket`], used as the preferred target for
+/// stack trace attachment. Its stack trace, if any, lives in [`Bucket::longest_stacked`].
+#[derive(Debug, Clone, Copy)]
+struct LongestSubPoll {
+    task_id: TaskId,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+impl LongestSubPoll {
+    fn duration(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns)
+    }
+}
+
+/// The longest sub-poll carrying a callchain retained by a [`Bucket`].
+#[derive(Debug)]
+struct StackedSubPoll {
+    duration_ns: u64,
+    stack: Vec<u64>,
+}
+
+/// One open grouping bucket: the sub-events of one `(worker, state)` key accumulated over one
+/// grouping interval.
+///
+/// Polling buckets additionally retain two candidates for selecting a representative stack trace:
+/// the longest sub-poll and the longest stacked one. A candidate's interval stays open to task-dump
+/// attachment until the bucket closes.
+#[derive(Debug)]
+struct Bucket {
+    period_start_ns: u64,
+    period_end_ns: u64,
+    /// Summed duration of every sub-event absorbed so far.
+    total_wall_ns: u64,
+    subevent_count: u64,
+    /// Longest sub-poll absorbed so far.
+    ///
+    /// A dump usually arrives after its sub-poll's `PollEnd` (the capture event rides the task's
+    /// next poll), and the only candidate that can still accept a chain then is a stack-less one.
+    /// `longest` is therefore the bucket's dump-attachment target. Once a dump lands on it, its
+    /// chain is stored in `longest_stacked` as the bucket's representative stack.
+    longest: Option<LongestSubPoll>,
+    /// Longest sub-poll carrying a stack. Kept apart from `longest` so a stacked (but shorter)
+    /// poll can supply the bucket's representative chain when the longest one has none. Because
+    /// `longest` only ever grows, whenever `longest` has a stack it is also `longest_stacked`.
+    longest_stacked: Option<StackedSubPoll>,
+}
+
+impl Bucket {
+    fn new(period_start_ns: u64, period_end_ns: u64, duration_ns: u64) -> Self {
+        Self {
+            period_start_ns,
+            period_end_ns,
+            total_wall_ns: duration_ns,
+            subevent_count: 1,
+            longest: None,
+            longest_stacked: None,
+        }
+    }
+
+    fn absorb(&mut self, duration_ns: u64) {
+        self.total_wall_ns += duration_ns;
+        self.subevent_count += 1;
+    }
+
+    /// Absorbs a finished poll as a representative candidate, if it is either longer than the
+    /// longest sub-poll, or if it has a stack and is longer than the longest stacked one. No-op
+    /// otherwise.
+    ///
+    /// The duration/count accounting is on `absorb`. This only maintains the representative
+    /// candidates.
+    fn retain_if_longest(&mut self, sub: SubPoll) {
+        let duration = sub.duration();
+
+        if self.longest.is_none_or(|l| duration > l.duration()) {
+            self.longest = Some(LongestSubPoll {
+                task_id: sub.task_id,
+                start_ns: sub.start_ns,
+                end_ns: sub.end_ns,
+            });
+        }
+
+        if let Some(stack) = sub.stack
+            && self
+                .longest_stacked
+                .as_ref()
+                .is_none_or(|l| duration > l.duration_ns)
+        {
+            self.longest_stacked = Some(StackedSubPoll {
+                duration_ns: duration,
+                stack,
+            });
+        }
+    }
+
+    /// Attaches `callchain` to the longest retained candidate, if its interval contains
+    /// `timestamp_ns`, its task is `task_id`, and it carries no chain yet. Returns whether a new
+    /// chain was attached.
+    ///
+    /// Only the longest candidate is tried: the longest stacked one always carries a chain by
+    /// construction, so a dump can never attach there, and the duplicate case is not worth
+    /// reporting. When nothing attaches here, the caller may try its next rule.
+    fn attach_dump(&mut self, timestamp_ns: u64, task_id: TaskId, callchain: &[u64]) -> bool {
+        let Some(sub) = self.longest else {
+            return false;
+        };
+        if sub.task_id != task_id
+            || sub.start_ns > timestamp_ns
+            || timestamp_ns > sub.end_ns
+            || self
+                .longest_stacked
+                .as_ref()
+                .is_some_and(|s| s.duration_ns >= sub.duration())
+        {
+            return false;
+        }
+        // The longest candidate just became stacked: it is now the longest stacked one too (it
+        // already compares as such).
+        self.longest_stacked = Some(StackedSubPoll {
+            duration_ns: sub.duration(),
+            stack: callchain.to_vec(),
+        });
+        true
+    }
+
+    /// The representative chain to emit with the bucket's sample, taken out of the bucket: the
+    /// longest stacked sub-poll's chain (which is also `longest`'s chain whenever `longest` is
+    /// stacked), else none.
+    fn into_representative_stack(self) -> Option<Vec<u64>> {
+        self.longest_stacked.map(|s| s.stack)
+    }
+
+    /// Converts the closed bucket into the sample the profiler emits, taking ownership of the
+    /// representative stack.
+    fn into_sample(self, worker: WorkerId, state: GroupState) -> GroupedSample {
+        GroupedSample {
+            worker,
+            state,
+            end_ns: self.period_end_ns,
+            total_wall_ns: self.total_wall_ns,
+            subevent_count: self.subevent_count,
+            stack: self.into_representative_stack(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cost_grows_with_locations_and_labels() {
+        // A synthetic single-frame, two-label sample (the shape of a park): base + 1 location
+        // + 2 labels. Stacks and extra labels must each add their own per-item cost.
+        let park = estimate_sample_cost(1, 2);
+        assert_eq!(park, SAMPLE_BASE_COST + LOCATION_COST + 2 * LABEL_COST);
+
+        // A 20-frame stacked poll costs far more than a stackless one: stacks are the dominant
+        // per-event cost, and the budget must track that.
+        let stacked = estimate_sample_cost(20, 3);
+        assert!(stacked > park * 3, "{stacked} vs {park}");
+
+        assert!(estimate_sample_cost(0, 0) >= SAMPLE_BASE_COST);
+    }
+
+    #[test]
+    fn defaults_leave_worst_case_compressed_output_under_the_libdatadog_cap() {
+        // The cap itself (libdatadog MAX_PROFILE_SIZE, compressed).
+        const MAX_PROFILE_SIZE: u64 = 16 * 1024 * 1024;
+        // Measured ratio on scenario baselines is 11x–32x; 8x stays the conservative assumption.
+        const CONSERVATIVE_RATIO: u64 = 8;
+
+        let config = GroupingConfig::default();
+        let budget = config
+            .budget_bytes
+            .expect("default config has grouping enabled");
+        let worst_compressed = u64::from(budget.get()) / CONSERVATIVE_RATIO;
+        assert!(
+            worst_compressed <= MAX_PROFILE_SIZE,
+            "default budget {config:?}: worst-case compressed {worst_compressed} must stay \
+             under the {MAX_PROFILE_SIZE} cap (8x conservative ratio)"
+        );
+    }
+
+    #[test]
+    fn grouping_config_rejects_zero_durations_and_scales_budget() {
+        assert!(GroupingConfig::new(Duration::ZERO, Duration::from_millis(1)).is_err());
+        assert!(GroupingConfig::new(Duration::from_millis(1), Duration::ZERO).is_err());
+
+        let config = GroupingConfig::new(Duration::from_millis(2), Duration::from_micros(500))
+            .unwrap()
+            .with_budget_period(Duration::from_secs(10))
+            .unwrap()
+            .with_wake_coalescing_window(Duration::from_micros(250))
+            .unwrap();
+        assert_eq!(config.bucket_period(), Duration::from_millis(2));
+        assert_eq!(
+            config.grouping_duration_threshold(),
+            Duration::from_micros(500)
+        );
+        assert_eq!(config.budget_period(), Duration::from_secs(10));
+        assert_eq!(config.wake_coalescing_window(), Duration::from_micros(250));
+        assert!(config.with_budget_period(Duration::ZERO).is_err());
+        assert!(config.with_wake_coalescing_window(Duration::ZERO).is_err());
+
+        // Scaling a 60s window down to a 5s budget period divides by 12.
+        let period = NonZeroU64::new(5_000_000_000).unwrap();
+        let budget_1200 = NonZeroU32::new(1200).unwrap();
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(budget_1200, period, Duration::from_secs(60))
+                .get(),
+            100
+        );
+        // A budget period at least as long as the upload window keeps the full budget.
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(budget_1200, period, Duration::from_secs(5)),
+            budget_1200
+        );
+        // Large budgets × periods must not overflow u64 intermediate multiplication.
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(
+                NonZeroU32::MAX,
+                period,
+                Duration::from_secs(60)
+            )
+            .get(),
+            u32::MAX / 12
+        );
+        // Very small budgets clamp at 1 rather than 0.
+        assert_eq!(
+            GroupingConfig::scale_to_upload_window(
+                NonZeroU32::MIN,
+                period,
+                Duration::from_secs(60)
+            ),
+            NonZeroU32::MIN
+        );
+
+        // Disabled config explicitly carries no budget.
+        assert!(GroupingConfig::default().is_enabled());
+        assert!(!GroupingConfig::disabled().is_enabled());
+        assert_eq!(GroupingConfig::disabled().budget_bytes, None);
+    }
+
+    #[test]
+    fn bucket_tracks_longest_and_longest_stacked_candidates() {
+        let mut bucket = Bucket::new(0, 1_000, 100);
+        bucket.retain_if_longest(SubPoll {
+            task_id: TaskId::from(1),
+            start_ns: 100,
+            end_ns: 200,
+            stack: Some(vec![0x1]),
+        });
+        // Longer, but stackless: becomes `longest`, while the shorter stacked poll remains
+        // `longest_stacked` and supplies the representative stack.
+        bucket.absorb(300);
+        bucket.retain_if_longest(SubPoll {
+            task_id: TaskId::from(2),
+            start_ns: 200,
+            end_ns: 500,
+            stack: None,
+        });
+
+        let sample = bucket.into_sample(WorkerId::from(0), GroupState::Polling);
+        assert_eq!(sample.total_wall_ns, 400);
+        assert_eq!(sample.subevent_count, 2);
+        assert_eq!(sample.end_ns, 1_000);
+        assert_eq!(sample.stack, Some(vec![0x1]));
+    }
+
+    #[test]
+    fn bucket_attach_dump_only_targets_longest_unstacked_candidate() {
+        let mut bucket = Bucket::new(0, 1_000, 50);
+        bucket.retain_if_longest(SubPoll {
+            task_id: TaskId::from(7),
+            start_ns: 100,
+            end_ns: 150,
+            stack: None,
+        });
+
+        // Mismatched task or out-of-range timestamp does not attach.
+        assert!(!bucket.attach_dump(120, TaskId::from(9), &[1, 2]));
+        assert!(!bucket.attach_dump(200, TaskId::from(7), &[1, 2]));
+
+        // Matching task and timestamp attaches to `longest` and promotes it to `longest_stacked`.
+        assert!(bucket.attach_dump(120, TaskId::from(7), &[1, 2]));
+        // A second dump on the now-stacked candidate does not overwrite it.
+        assert!(!bucket.attach_dump(120, TaskId::from(7), &[3, 4]));
+
+        let sample = bucket.into_sample(WorkerId::from(3), GroupState::Polling);
+        assert_eq!(sample.stack, Some(vec![1, 2]));
+    }
+}
