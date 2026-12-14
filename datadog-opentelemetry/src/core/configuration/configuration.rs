@@ -1719,6 +1719,7 @@ impl Config {
             &self.otlp_metrics_timeout,
             &self.otlp_metrics_headers,
             &self.otlp_metrics_protocol,
+            &self.otel_metrics_temporality_preference,
             &self.metric_export_interval,
             &self.metric_export_timeout,
             &self.logs_otel_enabled,
@@ -3720,10 +3721,28 @@ mod tests {
     }
 
     #[test]
-    fn test_otel_metrics_temporality_lowmemory_configuration_value() {
+    fn test_otel_metrics_temporality_lowmemory_reported_in_telemetry() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [(
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                "LowMemory",
+            )],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+
+        let reported: Vec<_> = collect_telemetry_configurations(&config)
+            .into_iter()
+            .filter(|c| c.name == "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")
+            .map(|c| (c.value, c.origin))
+            .collect();
         assert_eq!(
-            Some(Temporality::LowMemory).get_configuration_value(),
-            Some("lowmemory".to_string())
+            reported,
+            [
+                (Some("delta".to_owned()), ConfigurationOrigin::Default),
+                (Some("lowmemory".to_owned()), ConfigurationOrigin::EnvVar),
+            ]
         );
     }
 
