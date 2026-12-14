@@ -31,6 +31,12 @@
 //! A `wall-time` sample with a missing or unknown state falls back to the generic `wall` event,
 //! which the UI renders as a point-in-time diamond. The `waiting` and `blocked` states are reserved
 //! by the backend for future task-level states.
+//!
+//! ## Non-worker polls
+//!
+//! Polls tagged with [`WorkerId::UNKNOWN`] (polling outside a Tokio worker thread) are dropped.
+//! Because `PollEndEvent` doesn't carry a `task_id` nor an OS `tid`, concurrent polls from
+//! non-worker threads cannot be paired unambiguously (nor be merged meaningfully).
 
 #[allow(dead_code)]
 pub(crate) mod decode;
@@ -199,6 +205,11 @@ impl Dial9Profiler {
                 "PollStartEvent" => {
                     let layout = self.layouts.poll_start(&raw)?;
                     let worker_id = raw.worker_id_at(layout.worker_id)?;
+
+                    if worker_id == WorkerId::UNKNOWN {
+                        return Ok(());
+                    }
+
                     let task_id = raw.task_id_at(layout.task_id)?;
                     let spawn_loc = raw
                         .opt_str_at(layout.spawn_loc)?
@@ -218,6 +229,10 @@ impl Dial9Profiler {
                 "PollEndEvent" => {
                     let layout = self.layouts.poll_end(&raw)?;
                     let worker_id = raw.worker_id_at(layout.worker_id)?;
+
+                    if worker_id == WorkerId::UNKNOWN {
+                        return Ok(());
+                    }
 
                     self.finish_poll(worker_id, raw.timestamp_ns)
                 }
@@ -899,6 +914,37 @@ mod tests {
             assert!(profiler.pending_polls.is_empty());
             assert_eq!(*profiler.counters(), Counters::default());
         }
+    }
+
+    #[test]
+    fn unknown_worker_polls_are_dropped() {
+        let mut enc = Encoder::new();
+        let spawn_loc = enc.intern_string_infallible("src/main.rs:10");
+        enc.write(&ClockSyncEvent {
+            timestamp_ns: 0,
+            realtime_ns: TEST_EPOCH_BASE as u64,
+        })
+        .unwrap();
+        enc.write(&PollStartEvent {
+            timestamp_ns: 100,
+            worker_id: u64::from(WorkerId::UNKNOWN),
+            local_queue: 0,
+            task_id: 7,
+            spawn_loc,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 200,
+            worker_id: u64::from(WorkerId::UNKNOWN),
+        })
+        .unwrap();
+
+        let bytes = enc.finish();
+        let mut profiler = Dial9Profiler::new().unwrap();
+        profiler.process_segment(&bytes).unwrap();
+        assert!(profiler.pending_polls.is_empty());
+        assert_eq!(*profiler.counters(), Counters::default());
+        assert!(profiler.is_empty());
     }
 
     #[test]
