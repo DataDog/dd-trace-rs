@@ -1,7 +1,8 @@
 name: Release - Open a release PR
 
 # Opens a `chore(release): proposal vX.Y.Z` pull request that bumps the crate
-# version and updates all version references (docs + changelog). It does NOT
+# version and, for a stable release, updates the version references in the docs
+# and the changelog (a pre-release leaves them unchanged). It does NOT
 # tag or publish: after this PR is merged, tag the commit to trigger publishing
 # (see docs/releasing.md and .github/workflows/publish.yaml).
 
@@ -167,24 +168,27 @@ jobs:
           PREV_VERSION: ${{ steps.prepare.outputs.prev_version }}
           BRANCH: ${{ steps.commit.outputs.branch }}
           BASE_BRANCH: ${{ inputs.base-branch }}
+          BASE_SHA: ${{ steps.commit.outputs.base_sha }}
         run: |
-          # prepare-release.sh leaves the documented version and the changelog untouched for a
-          # pre-release, so its proposal gets neither the description nor the review items for them.
+          # Describe what the proposal commit actually changed, not what this version of
+          # prepare-release.sh would do: the script comes from base-branch, which may be an older line
+          # whose script still updates the docs and the changelog for a pre-release.
+          changed() { [ -n "$(git diff --name-only "${BASE_SHA}" HEAD -- "$@")" ]; }
+
+          summary="It bumps the workspace version."
+          changelog_item=""
+          docs_item=""
+          if changed README.md datadog-opentelemetry/src/lib.rs .github/ISSUE_TEMPLATE/bug_report.yml; then
+            summary+=" It updates the version references in \`README.md\`, \`src/lib.rs\` and the bug-report template."
+            docs_item=$'\n- [ ] Confirm README and rustdocs render correctly.'
+          fi
+          if changed datadog-opentelemetry/CHANGELOG.md; then
+            summary+=" It opens a new \`## ${NEW_VERSION}\` changelog section."
+            changelog_item="- [ ] Review the auto-populated \`## ${NEW_VERSION}\` changelog; prune to user-facing changes."$'\n'
+          fi
           case "${NEW_VERSION}" in
-            *-*)
-              summary="It bumps the workspace version only: as a pre-release, it leaves the version
-          references in \`README.md\`, \`src/lib.rs\` and the bug-report template, and the changelog, unchanged."
-              changelog_item=""
-              docs_item=""
-              ;;
-            *)
-              summary="It bumps the workspace version, updates version references in \`README.md\`,
-          \`src/lib.rs\` and the bug-report template, and opens a new \`## ${NEW_VERSION}\` changelog section."
-              changelog_item="- [ ] Review the auto-populated \`## ${NEW_VERSION}\` changelog; prune to user-facing changes.
-          "
-              docs_item="
-          - [ ] Confirm README and rustdocs render correctly."
-              ;;
+            *-*) [ -n "${changelog_item}${docs_item}" ] \
+                   || summary+=" As a pre-release, it leaves the documented version and the changelog unchanged." ;;
           esac
 
           body="$(cat <<EOF
