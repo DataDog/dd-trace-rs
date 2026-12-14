@@ -124,12 +124,12 @@ docker rm -f dd-test-agent
    - `button-color`: string, with variants `blue` and `green`.
 
    You can use any flags: change the keys in `src/main.rs`.
-3. Run the sample with your environment. The longer initialization timeout
-   lets the first configuration arrive before the first evaluation:
+3. Run the sample with your environment. The longer initialization timeout lets the first
+   configuration arrive before the first evaluation:
 
    ```sh
    DD_ENV=dev DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS=60000 cargo run -p feature_flags
-     
+
    ```
 
 4. Change the flags in Datadog and watch the output follow. Expect up to about
