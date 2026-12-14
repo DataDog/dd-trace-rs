@@ -1,11 +1,16 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use std::time::Duration;
 
+#[cfg(feature = "logs-http")]
+use opentelemetry_otlp::WithHttpConfig;
+#[cfg(feature = "logs-grpc")]
+use opentelemetry_otlp::WithTonicConfig;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use opentelemetry_otlp::{LogExporter, WithExportConfig};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
@@ -15,10 +20,12 @@ use opentelemetry_sdk::Resource;
 use crate::configuration::OtlpProtocol;
 use crate::core::configuration::Config;
 use crate::dd_warn;
+#[cfg(feature = "logs-grpc")]
+use crate::otlp_utils::headers_to_metadata;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::otlp_utils::{
-    build_otel_resource, get_otlp_logs_endpoint, get_otlp_logs_protocol, get_otlp_logs_timeout,
-    is_unsupported_protocol,
+    build_otel_resource, get_otlp_headers, get_otlp_logs_endpoint, get_otlp_logs_protocol,
+    get_otlp_logs_timeout, is_unsupported_protocol,
 };
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::telemetry_logs_exporter::TelemetryTrackingLogExporter;
@@ -80,7 +87,9 @@ pub fn create_logger_provider(
 
     let timeout = Duration::from_millis(get_otlp_logs_timeout(&config) as u64);
 
-    let exporter = match build_logs_exporter(protocol, endpoint.clone(), timeout) {
+    let headers = get_otlp_headers(config.otlp_logs_headers(), config.otlp_headers());
+
+    let exporter = match build_logs_exporter(protocol, endpoint.clone(), timeout, headers) {
         Ok(exporter) => exporter,
         Err(err) => {
             dd_warn!(
@@ -108,11 +117,13 @@ fn build_logs_exporter(
     protocol: OtlpProtocol,
     endpoint: String,
     timeout: Duration,
+    headers: HashMap<String, String>,
 ) -> Result<LogExporter, String> {
     match protocol {
         #[cfg(feature = "logs-grpc")]
         OtlpProtocol::Grpc => opentelemetry_otlp::LogExporter::builder()
             .with_tonic()
+            .with_metadata(headers_to_metadata(&headers))
             .with_endpoint(endpoint)
             .with_timeout(timeout)
             .build()
@@ -122,6 +133,7 @@ fn build_logs_exporter(
         #[cfg(feature = "logs-http")]
         OtlpProtocol::HttpProtobuf => opentelemetry_otlp::LogExporter::builder()
             .with_http()
+            .with_headers(headers)
             .with_endpoint(endpoint)
             .with_timeout(timeout)
             .build()
