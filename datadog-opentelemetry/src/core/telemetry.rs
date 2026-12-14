@@ -119,7 +119,7 @@ macro_rules! telemetry_metrics {
                 &'static str,
                 data::metrics::MetricNamespace,
                 data::metrics::MetricType,
-                Vec<libdd_common::tag::Tag>
+                Vec<libdd_types::tag::Tag>
             ) {
                 use data::metrics::MetricNamespace::*;
                 use data::metrics::MetricType::*;
@@ -128,7 +128,7 @@ macro_rules! telemetry_metrics {
                     $(
                         $variant => ($name, $ns, $ty, vec![
                             $(
-                                libdd_common::tag!($key, $val),
+                                libdd_types::tag!($key, $val),
                             )*
                         ]),
                     )*
@@ -331,9 +331,14 @@ fn make_telemetry_worker(
             config.tracer_version().to_string(),
         );
         builder.runtime_id = Some(config.runtime_id().to_string());
-        builder.config = libdd_telemetry::config::Config::from_env();
-        builder.config.telemetry_heartbeat_interval =
-            Duration::from_secs_f64(config.telemetry_heartbeat_interval());
+        builder.config =
+            libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
+                trace_agent_url: Some(config.trace_agent_url().to_string()),
+                telemetry_heartbeat_interval: Duration::from_secs_f64(
+                    config.telemetry_heartbeat_interval(),
+                ),
+                ..Default::default()
+            });
         let inst = telemetry_session::sessions_from_runtime_id(config.runtime_id());
         builder.config.session_id = inst.session_id;
         builder.config.root_session_id = inst.root_session_id;
