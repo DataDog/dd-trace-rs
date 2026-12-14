@@ -128,8 +128,8 @@ docker rm -f dd-test-agent
    lets the first configuration arrive before the first evaluation:
 
    ```sh
-   DD_ENV=dev DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS=60000 \
-     cargo run -p feature_flags
+   DD_ENV=dev DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS=60000 cargo run -p feature_flags
+     
    ```
 
 4. Change the flags in Datadog and watch the output follow. Expect up to about
