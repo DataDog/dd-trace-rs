@@ -53,7 +53,7 @@
     "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS": [
       {
         "version": "B",
-        "type": "integer",
+        "type": "int",
         "default": "10000",
         "propertyKeys": ["feature_flags_initialization_timeout_ms"]
       }
