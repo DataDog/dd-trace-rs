@@ -310,6 +310,7 @@ impl ResolvedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
 
     /// Builds a named resolved frame, for stack-ordering tests.
     fn named_frame(name: &str) -> ResolvedFrame {
@@ -332,8 +333,6 @@ mod tests {
 
     #[test]
     fn resolves_a_real_function_to_a_symbol() {
-        use std::hint::black_box;
-
         // The address of a real function in the test binary must resolve to a named frame when
         // symbolizing against the live process. `black_box` keeps the function from being elided.
         fn marker_symbol() -> u64 {
@@ -358,8 +357,6 @@ mod tests {
 
     #[test]
     fn symbolized_chain_adjusts_return_address_for_lookup_and_preserves_raw_address() {
-        use std::hint::black_box;
-
         fn marker_return_target() -> u64 {
             black_box(0x8765_4321)
         }
