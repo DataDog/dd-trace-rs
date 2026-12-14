@@ -146,13 +146,11 @@ impl OtlpProtocol {
 
 /// Parse a temporality preference string to Temporality enum
 fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporality> {
-    let s = s.trim().to_lowercase();
-    if s == "cumulative" {
-        Some(opentelemetry_sdk::metrics::Temporality::Cumulative)
-    } else if s == "delta" || s.is_empty() {
-        Some(opentelemetry_sdk::metrics::Temporality::Delta)
-    } else {
-        None
+    match s.trim().to_lowercase().as_str() {
+        "cumulative" => Some(opentelemetry_sdk::metrics::Temporality::Cumulative),
+        "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
+        "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
+        _ => None,
     }
 }
 
@@ -1177,6 +1175,7 @@ impl ConfigurationValueProvider for opentelemetry_sdk::metrics::Temporality {
             match self {
                 opentelemetry_sdk::metrics::Temporality::Cumulative => "cumulative",
                 opentelemetry_sdk::metrics::Temporality::Delta => "delta",
+                opentelemetry_sdk::metrics::Temporality::LowMemory => "lowmemory",
                 _ => "delta",
             }
             .to_string(),
@@ -1720,6 +1719,7 @@ impl Config {
             &self.otlp_metrics_timeout,
             &self.otlp_metrics_headers,
             &self.otlp_metrics_protocol,
+            &self.otel_metrics_temporality_preference,
             &self.metric_export_interval,
             &self.metric_export_timeout,
             &self.logs_otel_enabled,
@@ -1826,7 +1826,7 @@ impl Config {
         self.otel_metrics_exporter.value().as_ref()
     }
 
-    /// Returns the OpenTelemetry metrics temporality preference (Delta or Cumulative).
+    /// Returns the OpenTelemetry metrics temporality preference (Delta, Cumulative or LowMemory).
     pub fn otel_metrics_temporality_preference(
         &self,
     ) -> Option<opentelemetry_sdk::metrics::Temporality> {
@@ -3525,6 +3525,8 @@ impl ConfigBuilder {
 #[cfg(test)]
 mod tests {
     use libdd_telemetry::data::ConfigurationOrigin;
+    use opentelemetry_sdk::metrics::reader::MetricReader;
+    use opentelemetry_sdk::metrics::{InstrumentKind, ManualReader, Temporality};
     use std::collections::HashMap;
 
     use super::Config;
@@ -3648,6 +3650,100 @@ mod tests {
         let config = Config::builder_with_sources(&sources).build();
         assert_eq!(&*config.service(), "unnamed-rust-service");
         assert!(config.service_is_default());
+    }
+
+    fn temporality_from_env(value: &str) -> Option<Temporality> {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", value)],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Config::builder_with_sources(&sources)
+            .build()
+            .otel_metrics_temporality_preference()
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_preference_parse() {
+        for value in ["lowmemory", "LOWMEMORY", "LoWmEmOrY", " lowmemory "] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::LowMemory),
+                "{value:?}"
+            );
+        }
+        for value in ["cumulative", "CUMULATIVE"] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::Cumulative),
+                "{value:?}"
+            );
+        }
+        for value in ["delta", "Delta", ""] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::Delta),
+                "{value:?}"
+            );
+        }
+        // Unset keeps the Delta default; invalid values yield `None`, which the
+        // metrics reader also maps to Delta.
+        assert_eq!(
+            Config::builder()
+                .build()
+                .otel_metrics_temporality_preference(),
+            Some(Temporality::Delta)
+        );
+        assert_eq!(temporality_from_env("invalid"), None);
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_lowmemory_per_instrument_kind() {
+        // Spec: LowMemory is Delta for synchronous Counter and Histogram, and
+        // Cumulative for UpDownCounter and asynchronous Counter/UpDownCounter.
+        let expected = [
+            (InstrumentKind::Counter, Temporality::Delta),
+            (InstrumentKind::Histogram, Temporality::Delta),
+            (InstrumentKind::UpDownCounter, Temporality::Cumulative),
+            (InstrumentKind::ObservableCounter, Temporality::Cumulative),
+            (
+                InstrumentKind::ObservableUpDownCounter,
+                Temporality::Cumulative,
+            ),
+        ];
+        for value in ["lowmemory", "LOWMEMORY", "LoWmEmOrY"] {
+            let preference = temporality_from_env(value).unwrap();
+            let reader = ManualReader::builder().with_temporality(preference).build();
+            for (kind, temporality) in expected {
+                assert_eq!(reader.temporality(kind), temporality, "{value:?} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_lowmemory_reported_in_telemetry() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [(
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                "LowMemory",
+            )],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+
+        let reported: Vec<_> = collect_telemetry_configurations(&config)
+            .into_iter()
+            .filter(|c| c.name == "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")
+            .map(|c| (c.value, c.origin))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (Some("delta".to_owned()), ConfigurationOrigin::Default),
+                (Some("lowmemory".to_owned()), ConfigurationOrigin::EnvVar),
+            ]
+        );
     }
 
     #[test]
