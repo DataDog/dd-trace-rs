@@ -529,14 +529,6 @@ mod tests {
         t.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64
     }
 
-    /// Epoch range covered by the samples added so far. The park/sched-delay split is observable
-    /// through it: libdatadog exposes no per-sample accessor, but each sample is timestamped at
-    /// its interval *end*, so the range's bounds pin both intervals' end points — and with a
-    /// known park start, their durations.
-    fn epoch_bounds(profiler: &Dial9Profiler) -> Option<(i64, i64)> {
-        profiler.epoch_range
-    }
-
     /// Decodes a serialized (zstd-compressed pprof) profile into its protobuf form, so tests can
     /// assert on the exact samples emitted.
     fn decode_pprof(encoded: &EncodedProfile) -> pproto::Profile {
@@ -667,6 +659,16 @@ mod tests {
 
     #[derive(Clone)]
     enum Event {
+        PollStart {
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+            spawn_loc: &'static str,
+        },
+        PollEnd {
+            timestamp_ns: u64,
+            worker_id: u64,
+        },
         Park {
             timestamp_ns: u64,
             worker_id: u64,
@@ -684,6 +686,27 @@ mod tests {
             woken_task_id: u64,
             target_worker: u8,
         },
+    }
+
+    fn poll_start_event(
+        timestamp_ns: u64,
+        worker_id: u64,
+        task_id: u64,
+        spawn_loc: &'static str,
+    ) -> Event {
+        Event::PollStart {
+            timestamp_ns,
+            worker_id,
+            task_id,
+            spawn_loc,
+        }
+    }
+
+    fn poll_end_event(timestamp_ns: u64, worker_id: u64) -> Event {
+        Event::PollEnd {
+            timestamp_ns,
+            worker_id,
+        }
     }
 
     fn park_event(timestamp_ns: u64, worker_id: u64, tid: u32) -> Event {
@@ -731,6 +754,31 @@ mod tests {
         let mut enc = Encoder::new();
         for event in events {
             match event {
+                Event::PollStart {
+                    timestamp_ns,
+                    worker_id,
+                    task_id,
+                    spawn_loc,
+                } => {
+                    let spawn_loc = enc.intern_string_infallible(spawn_loc);
+                    enc.write(&PollStartEvent {
+                        timestamp_ns: *timestamp_ns,
+                        worker_id: *worker_id,
+                        local_queue: 0,
+                        task_id: *task_id,
+                        spawn_loc,
+                    })
+                    .unwrap();
+                }
+                Event::PollEnd {
+                    timestamp_ns,
+                    worker_id,
+                } => enc
+                    .write(&PollEndEvent {
+                        timestamp_ns: *timestamp_ns,
+                        worker_id: *worker_id,
+                    })
+                    .unwrap(),
                 Event::Park {
                     timestamp_ns,
                     worker_id,
@@ -850,7 +898,6 @@ mod tests {
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
 
-        // No prior event is needed to learn thread identity — worker_id alone is enough.
         profiler.pending_polls.insert(
             worker,
             PendingPoll {
@@ -947,7 +994,6 @@ mod tests {
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(2u64);
 
-        // No prior event is needed to learn thread identity, same as for polls.
         profiler.pending_parks.insert(worker, 1_000);
         profiler.finish_park(worker, 4_000, None).unwrap();
 
@@ -992,7 +1038,7 @@ mod tests {
         // and the kernel scheduling delay runs [3500, 4000]. They partition the span rather than
         // overlapping, so the lane never stacks two bars over the same instant.
         assert_eq!(
-            epoch_bounds(&profiler),
+            profiler.epoch_range,
             Some((anchored(3_500), anchored(4_000)))
         );
         assert!(profiler.pending_parks.is_empty());
@@ -1019,7 +1065,7 @@ mod tests {
             profiler.finish_park(worker, 4_000, sched_wait).unwrap();
 
             assert_eq!(
-                epoch_bounds(&profiler),
+                profiler.epoch_range,
                 Some((anchored(4_000), anchored(4_000))),
                 "one sample, the park, ending at the unpark ({sched_wait:?})"
             );
@@ -1047,7 +1093,7 @@ mod tests {
         // The delay swallows the whole span, leaving a zero-length park that is dropped rather
         // than emitted as a sample the backend would skip anyway.
         assert_eq!(
-            epoch_bounds(&profiler),
+            profiler.epoch_range,
             Some((anchored(1_200), anchored(1_200)))
         );
         assert_eq!(
@@ -1071,7 +1117,7 @@ mod tests {
         );
 
         assert_eq!(
-            epoch_bounds(&profiler),
+            profiler.epoch_range,
             Some((anchored(3_500), anchored(4_000)))
         );
     }
@@ -1079,18 +1125,11 @@ mod tests {
     #[test]
     fn a_poll_spanning_an_upload_boundary_reconstructs_across_serializes() {
         // Serialize is non-consuming: a poll open at the seal survives into the next upload, and
-        // its PollEnd there emits it with its full duration spanning the boundary.
+        // its PollEnd in the next segment emits it with its full duration spanning the boundary.
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
 
-        profiler.pending_polls.insert(
-            worker,
-            PendingPoll {
-                start_ns: 100,
-                task_id: TaskId::from(7),
-                spawn_loc: None,
-            },
-        );
+        add_event(&mut profiler, poll_start_event(100, 1, 7, "src/main.rs:10"));
         profiler.serialize().unwrap();
         assert!(
             profiler.pending_polls.contains_key(&worker),
@@ -1098,13 +1137,47 @@ mod tests {
         );
         assert_eq!(profiler.counters().samples, 0);
 
-        profiler.finish_poll(worker, 250).unwrap();
+        add_event(&mut profiler, poll_end_event(250, 1));
         let encoded = profiler.serialize().unwrap();
         assert_eq!(system_time_ns(encoded.start), anchored(250));
         assert_eq!(system_time_ns(encoded.end), anchored(250));
         let profile = decode_pprof(&encoded);
         assert_eq!(profile.samples.len(), 1);
         assert_eq!(sample_wall_time(&profile.samples[0]), 150);
+        assert_eq!(
+            sample_frame_names(&profile, &profile.samples[0]),
+            vec!["src/main.rs:10"]
+        );
+    }
+
+    #[test]
+    fn second_poll_start_without_poll_end_overwrites_pending_poll() {
+        let mut profiler = anchored_profiler();
+
+        add_events(
+            &mut profiler,
+            &[
+                poll_start_event(100, 1, 7, "src/first.rs:1"),
+                poll_start_event(200, 1, 8, "src/second.rs:2"),
+                poll_end_event(350, 1),
+            ],
+        );
+
+        let encoded = profiler.serialize().unwrap();
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 1);
+        let sample = &profile.samples[0];
+        assert_eq!(sample_wall_time(sample), 150);
+        assert_eq!(
+            sample_frame_names(&profile, sample),
+            vec!["src/second.rs:2"]
+        );
+        assert!(
+            sample
+                .labels
+                .iter()
+                .any(|l| st(&profile, l.key) == "task id" && l.num == 8)
+        );
     }
 
     #[test]
@@ -1129,6 +1202,9 @@ mod tests {
             "sample positioned at the interval end"
         );
         assert_eq!(system_time_ns(encoded.end), anchored(4_000));
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 1);
+        assert_eq!(sample_wall_time(&profile.samples[0]), 3_000);
     }
 
     #[test]
@@ -1240,7 +1316,7 @@ mod tests {
             unpark_event_with_sched_wait(2_000, 2, 42, None),
         );
         assert_eq!(
-            epoch_bounds(&profiler),
+            profiler.epoch_range,
             Some((anchored(1_050), anchored(2_000)))
         );
         assert_eq!(profiler.counters().samples, 2);
@@ -1349,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_failure_keeps_the_partial_accumulator_and_the_learning_state() {
+    fn a_decode_failure_keeps_the_partial_accumulator_and_pending_state() {
         // A segment that fails to decode partway must not discard what was decoded before the
         // failure (per-upload policy: the partial accumulator is still serialized and uploaded),
         // and the profiler must stay usable for the next segment.
