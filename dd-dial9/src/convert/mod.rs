@@ -134,8 +134,8 @@ pub struct Dial9Profiler {
     /// Epoch-nanosecond range spanned by the timestamped samples added so far, tracked so we can
     /// build a window `[start, end]` at serialization time.
     epoch_range: Option<(i64, i64)>,
-    /// Cached layouts for the event types this converter handles, resolved once on first sight. See
-    /// [decode].
+    /// Cached layouts for the event types this converter handles, resolved once on first sight.
+    /// See [decode].
     layouts: EventLayouts,
     /// Per-window diagnostic counters (see [`Counters`]).
     counters: Counters,
