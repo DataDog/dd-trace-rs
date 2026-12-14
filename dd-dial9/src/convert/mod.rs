@@ -112,9 +112,10 @@ pub(crate) struct Counters {
 /// Accumulates dial9 events into libdatadog pprof profiles, one [`internal::Profile`] per upload.
 ///
 /// The profiler is a long-lived object: one instance serves a whole run (typically owned by the
-/// uploader thread). [`process_segment`](Self::process_segment) feeds it sealed segment after sealed
-/// segment and [`serialize`](Self::serialize) is called once per upload window. Some state survives
-/// serialization: the clock anchor, interned spawn locations, and unfinished polls and parks.
+/// uploader thread). [`process_segment`](Self::process_segment) feeds it sealed segment after
+/// sealed segment and [`serialize`](Self::serialize) is called once per upload window. Some state
+/// survives serialization: the clock anchor, interned spawn locations, and unfinished polls and
+/// parks.
 ///
 /// Interval events (polls and parks) are paired across uploads, so a poll or park that spans a
 /// segment or upload boundary is still reconstructed correctly.
