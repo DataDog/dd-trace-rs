@@ -144,6 +144,7 @@ const MAPS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CACHE_ENTRIES: usize = 10_000;
 
 impl Symbolizer {
+    /// A symbolizer seeded with the current `/proc/self/maps` (read eagerly), with an empty cache.
     pub(crate) fn new() -> Self {
         Self::with_maps(read_proc_maps())
     }
