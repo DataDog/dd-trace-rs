@@ -42,6 +42,10 @@ libdd-shared-runtime = { version = "8.0.0", default-features = false }
 libdd-remote-config = { version = "9.0.0", default-features = false, features = [
     "client",
 ] }
+# Feature Flagging & Experimentation evaluator and telemetry encoders.
+# PROTOTYPE: libdd-ffe 2.0.0 on crates.io targets libdd-remote-config 5, so this
+# tracks libdatadog main until a release aligned with the crates above ships.
+libdd-ffe = { git = "https://github.com/DataDog/libdatadog", rev = "901e94a98", default-features = false }
 libdd-heap-allocator = { package = "libdd-profiling-heap-allocator", version = "1.2.0", default-features = false }
 # The opentelemetry versions are pinned temporarily, because 0.33.1 introduces
 # an issue that breaks our system tests. This can be relaxed once

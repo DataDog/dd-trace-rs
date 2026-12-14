@@ -30,6 +30,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "feature-flags")]
+use crate::openfeature::state::FlagsState;
+
 /// HTTP timeout for a single RC fetch
 const FETCH_TIMEOUT_MS: u64 = 3_000;
 
@@ -105,6 +108,32 @@ impl RemoteConfigContent for ApmTracingConfig {
 
     fn parse(data: &[u8]) -> Result<Self, ParseError> {
         Ok(serde_json::from_slice(data)?)
+    }
+}
+
+/// `FFE_FLAGS` payload: a Universal Flag Configuration, compiled once by libdd-ffe.
+///
+/// libdd-ffe is built without its own Remote Config integration, which targets
+/// a different `libdd-remote-config` release, so the parser lives here.
+#[cfg(feature = "feature-flags")]
+pub(crate) struct FfeFlagsConfig(Arc<libdd_ffe::rules_based::Configuration>);
+
+#[cfg(feature = "feature-flags")]
+impl fmt::Debug for FfeFlagsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfeFlagsConfig").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "feature-flags")]
+impl RemoteConfigContent for FfeFlagsConfig {
+    const PRODUCT: RemoteConfigProduct = RemoteConfigProduct::FfeFlags;
+
+    fn parse(data: &[u8]) -> Result<Self, ParseError> {
+        let ufc = libdd_ffe::rules_based::UniversalFlagConfig::from_json(data.to_vec())?;
+        Ok(Self(Arc::new(
+            libdd_ffe::rules_based::Configuration::from_server_response(ufc),
+        )))
     }
 }
 
@@ -340,8 +369,18 @@ impl RemoteConfigClientWorker {
     ) -> Result<(), RemoteConfigClientError> {
         let endpoint = build_endpoint(&config)?;
 
-        let registry = ParserRegistry::new()
-            .with::<ApmTracingConfig>()
+        let registry = ParserRegistry::new().with::<ApmTracingConfig>();
+        #[cfg(feature = "feature-flags")]
+        let registry = match registry {
+            Ok(registry)
+                if config.feature_flags_source()
+                    == crate::core::configuration::FeatureFlagsSource::RemoteConfig =>
+            {
+                registry.with::<FfeFlagsConfig>()
+            }
+            other => other,
+        };
+        let registry = registry
             .map_err(|e| RemoteConfigClientError::SpawnFailed(format!("parser registry: {e}")))?;
         let storage = ParsedFileStorage::with_registry(Arc::new(registry));
 
@@ -355,12 +394,8 @@ impl RemoteConfigClientWorker {
                 endpoint,
                 agentless: None,
             },
-            products: vec![RemoteConfigProduct::ApmTracing],
-            capabilities: vec![
-                RemoteConfigCapabilities::ApmTracingSampleRate,
-                RemoteConfigCapabilities::ApmTracingSampleRules,
-                RemoteConfigCapabilities::ApmTracingEnabled,
-            ],
+            products: products(&config),
+            capabilities: capabilities(&config),
         };
 
         let fetcher = SingleChangesFetcher::new_no_agentless(
@@ -411,6 +446,32 @@ impl Worker for RemoteConfigClientWorker {
     }
 }
 
+fn products(config: &Config) -> Vec<RemoteConfigProduct> {
+    let mut products = vec![RemoteConfigProduct::ApmTracing];
+    if feature_flags_subscribed(config) {
+        products.push(RemoteConfigProduct::FfeFlags);
+    }
+    products
+}
+
+fn capabilities(config: &Config) -> Vec<RemoteConfigCapabilities> {
+    let mut capabilities = vec![
+        RemoteConfigCapabilities::ApmTracingSampleRate,
+        RemoteConfigCapabilities::ApmTracingSampleRules,
+        RemoteConfigCapabilities::ApmTracingEnabled,
+    ];
+    if feature_flags_subscribed(config) {
+        capabilities.push(RemoteConfigCapabilities::FfeFlagConfigurationRules);
+    }
+    capabilities
+}
+
+fn feature_flags_subscribed(config: &Config) -> bool {
+    cfg!(feature = "feature-flags")
+        && config.feature_flags_source()
+            == crate::core::configuration::FeatureFlagsSource::RemoteConfig
+}
+
 fn build_endpoint(config: &Config) -> Result<Endpoint, RemoteConfigClientError> {
     let agent_url = libdd_common::parse_uri(&config.trace_agent_url())
         .map_err(|_| RemoteConfigClientError::InvalidAgentUri)?;
@@ -450,7 +511,12 @@ fn apply_changes(
     config: &Arc<Config>,
     fetcher: &SingleChangesFetcher<ParsedFileStorage, NativeCapabilities>,
 ) {
-    for change in changes {
+    // The fetcher reports removals first. Applying flag removals last keeps the
+    // old flags until a replacement at a new path is applied.
+    let (removals, changes): (Vec<_>, Vec<_>) = changes.into_iter().partition(
+        |c| matches!(c, Change::Remove(f) if f.path().product() == RemoteConfigProduct::FfeFlags),
+    );
+    for change in changes.into_iter().chain(removals) {
         match change {
             Change::Add(file) | Change::Update(file, _) => {
                 apply_add_or_update(&file, config, fetcher)
@@ -467,6 +533,13 @@ fn apply_add_or_update(
 ) {
     let contents = file.contents();
     let state = match &*contents {
+        #[cfg(feature = "feature-flags")]
+        Ok(Some(parsed)) if parsed.downcast::<FfeFlagsConfig>().is_some() => {
+            if let Some(flags) = parsed.downcast::<FfeFlagsConfig>() {
+                FlagsState::global().apply(file.path().to_string().as_str(), Arc::clone(&flags.0));
+            }
+            ConfigApplyState::Acknowledged
+        }
         Ok(Some(parsed)) => match parsed.downcast::<ApmTracingConfig>() {
             Some(cfg) => match apply_apm_tracing(cfg, config) {
                 Ok(()) => ConfigApplyState::Acknowledged,
@@ -490,6 +563,11 @@ fn apply_add_or_update(
 }
 
 fn apply_remove(file: &Arc<StoredApmFile>, config: &Arc<Config>) {
+    if file.path().product() == RemoteConfigProduct::FfeFlags {
+        #[cfg(feature = "feature-flags")]
+        FlagsState::global().remove(file.path().to_string().as_str());
+        return;
+    }
     let config_id = file.path().config_id().to_string();
     crate::dd_debug!(
         "RemoteConfigClient: removing APM_TRACING config {}",

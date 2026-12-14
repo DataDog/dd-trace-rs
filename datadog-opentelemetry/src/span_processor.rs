@@ -511,16 +511,22 @@ impl DatadogSpanProcessor {
         // existing runtime
         let span_exporter = DatadogExporter::new(config.clone(), agent_response_handler)?;
 
-        if config.remote_config_enabled() && config.enabled() {
-            if let Err(e) =
-                RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime())
+        #[cfg_attr(not(feature = "feature-flags"), allow(unused_variables))]
+        let rc_started = config.remote_config_enabled()
+            && config.enabled()
+            && match RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime())
             {
-                dd_error!(
-                    "RemoteConfigClientWorker.start: Failed to start remote config client: {}",
-                    e
-                );
-            }
-        }
+                Ok(()) => true,
+                Err(e) => {
+                    dd_error!(
+                        "RemoteConfigClientWorker.start: Failed to start remote config client: {}",
+                        e
+                    );
+                    false
+                }
+            };
+        #[cfg(feature = "feature-flags")]
+        crate::openfeature::start(&config, rc_started, span_exporter.shared_runtime());
         if config.telemetry_enabled() {
             if let Err(e) = TelemetryMetricsCollector::start(
                 registry.clone(),

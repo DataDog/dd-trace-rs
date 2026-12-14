@@ -10,6 +10,15 @@
         "propertyKeys": ["agent_host"]
       }
     ],
+    "DD_API_KEY": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": "",
+        "propertyKeys": ["api_key"],
+        "sensitive": true
+      }
+    ],
     "DD_APPSEC_SCA_ENABLED": [
       {
         "version": "B",
@@ -48,6 +57,62 @@
         "type": "string",
         "default": "",
         "propertyKeys": ["env"]
+      }
+    ],
+    "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS": [
+      {
+        "version": "A",
+        "type": "int",
+        "default": "10000",
+        "propertyKeys": ["feature_flags_initialization_timeout_ms"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": "agentless",
+        "propertyKeys": ["feature_flags_configuration_source"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": "",
+        "propertyKeys": ["feature_flags_agentless_base_url"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS": [
+      {
+        "version": "A",
+        "type": "decimal",
+        "default": "30",
+        "propertyKeys": ["feature_flags_agentless_poll_interval"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS": [
+      {
+        "version": "A",
+        "type": "decimal",
+        "default": "5",
+        "propertyKeys": ["feature_flags_agentless_request_timeout"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_ENABLED": [
+      {
+        "version": "A",
+        "type": "boolean",
+        "default": "true",
+        "propertyKeys": ["feature_flags_enabled"]
+      }
+    ],
+    "DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED": [
+      {
+        "version": "A",
+        "type": "boolean",
+        "default": "true",
+        "propertyKeys": ["feature_flags_exposures_enabled"]
       }
     ],
     "DD_HOSTNAME": [
@@ -138,6 +203,14 @@
         "type": "string",
         "default": "unnamed-rust-service",
         "propertyKeys": ["service"]
+      }
+    ],
+    "DD_SITE": [
+      {
+        "version": "A",
+        "type": "string",
+        "default": "datadoghq.com",
+        "propertyKeys": ["site"]
       }
     ],
     "DD_TAGS": [
