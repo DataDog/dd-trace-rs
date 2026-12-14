@@ -5,9 +5,9 @@ rules:
     max_age: 10d
   - require: all-files-are-owned
   - require: commit-signatures
+  - require: reviewers-approval
 allowed_overrides:
   - description: Codeowner approval bypass for system tests
-    #teams: [my-github-team]
     users: [dd-octo-sts]
     rules: [reviewers-approval]
     paths: [".github/workflows/test.yaml"]
