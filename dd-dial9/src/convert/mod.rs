@@ -25,11 +25,9 @@
 //! | kernel scheduling delay | `wall-time` | `sched_delay`   | pink "Kernel Scheduling Delay" activity band, collated |
 //!
 //! Self-contained instantaneous events (task wakes, see [`Dial9Profiler::add_wake`]) are emitted as
-//! point-in-time samples: a `wall-time` value of 1 ns with no `state` label. The backend maps them
-//! to the generic `wall` event type, which the UI renders as discrete diamonds.
-//!
-//! A `wall-time` sample with a missing or unknown state falls back to the generic `wall` event,
-//! which the UI renders as a point-in-time diamond. The `waiting` and `blocked` states are reserved
+//! point-in-time samples: a `wall-time` value of 1 ns with no `state` label. The backend maps
+//! `wall-time` samples with a missing or unknown state to the generic `wall` event type, which the
+//! UI renders as discrete point-in-time diamonds. The `waiting` and `blocked` states are reserved
 //! by the backend for future task-level states.
 //!
 //! ## Non-worker polls
@@ -87,9 +85,7 @@ struct PendingPoll {
     spawn_loc: Option<Rc<str>>,
 }
 
-/// A compressed pprof profile ready for upload. Re-exported so callers that drive libdatadog's
-/// exporter themselves (like the examples) can name the type without depending on
-/// `libdd-profiling`.
+/// A compressed pprof profile ready for upload.
 pub type EncodedProfile = libdd_profiling::internal::EncodedProfile;
 
 /// Per-upload-window diagnostic counters. All of them reset on
@@ -184,7 +180,6 @@ impl Dial9Profiler {
     /// [`EventLayouts`] and indexing directly into `raw.fields`, instead of deserializing into a
     /// typed enum. Event types the converter ignores (`QueueSampleEvent`, `TaskSpawnEvent`,
     /// `TaskTerminateEvent`, ...) are skipped without any deserialization at all.
-    #[inline]
     pub fn process_segment(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         let mut decoder = Decoder::new(bytes)
             .ok_or_else(|| anyhow::anyhow!("not a dial9 trace segment (header magic missing)"))?;
