@@ -61,7 +61,10 @@ async fn main() {
     }
 
     // Shutting down the tracer also flushes pending exposures.
-    tracer_provider.shutdown().expect("tracer shutdown failed");
+    tokio::task::spawn_blocking(move || tracer_provider.shutdown())
+        .await
+        .expect("shutdown task failed")
+        .expect("tracer shutdown failed");
 }
 
 /// One line per user with both flags' values.

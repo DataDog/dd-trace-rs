@@ -838,7 +838,6 @@ name = "feature_flags"
 version = "0.7.0"
 dependencies = [
  "datadog-opentelemetry",
- "open-feature",
  "tokio",
 ]
 

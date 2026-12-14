@@ -828,6 +828,7 @@ mod tests {
     #[cfg(feature = "feature-flags")]
     mod ffe {
         use super::*;
+        use libdd_remote_config::{fetch::FileStorage, RemoteConfigPath};
         use pretty_assertions::assert_eq;
 
         const UFC: &[u8] = br#"{
@@ -877,8 +878,6 @@ mod tests {
         }
 
         fn stored_file(path: &str, payload: &[u8]) -> Arc<StoredApmFile> {
-            use libdd_remote_config::{fetch::FileStorage, RemoteConfigPath};
-
             let registry = ParserRegistry::new()
                 .with::<ApmTracingConfig>()
                 .unwrap()

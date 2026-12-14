@@ -140,6 +140,13 @@ impl FlagsState {
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
+    pub(crate) fn set_delivery_active(&self, active: bool) {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delivery_active = active;
+    }
+
     /// Queue of exposures waiting to be sent by the exposure writer.
     pub(crate) fn exposures(&self) -> &ExposureQueue {
         &self.exposures
@@ -173,7 +180,14 @@ impl ExposureQueue {
 
     /// Adds an exposure, unless it duplicates one already recorded, the queue
     /// is full, or no writer runs.
+    #[cfg(test)]
     pub(crate) fn push(&self, exposure: FfeExposure) {
+        self.push_with(exposure, |_| {});
+    }
+
+    /// Adds an exposure, calling `fill` to populate fields not used for
+    /// deduplication only when the exposure will actually be enqueued.
+    pub(crate) fn push_with(&self, mut exposure: FfeExposure, fill: impl FnOnce(&mut FfeExposure)) {
         if !self.consumer_active.load(Ordering::Relaxed) {
             return;
         }
@@ -188,6 +202,7 @@ impl ExposureQueue {
             .deduplicator
             .should_send(&FfeTelemetryContext::default(), &exposure)
         {
+            fill(&mut exposure);
             buffer.push(exposure);
         }
     }
@@ -305,5 +320,59 @@ mod tests {
         queue.push(changed);
         queue.push(exposure("a"));
         assert_eq!(queue.drain().len(), 2);
+    }
+
+    #[test]
+    fn set_delivery_active_preserves_timeout() {
+        let state = FlagsState::new();
+        state.set_settings(FlagsSettings {
+            delivery_active: false,
+            initialization_timeout: Duration::from_millis(1234),
+        });
+        state.set_delivery_active(true);
+        assert_eq!(
+            state.settings(),
+            FlagsSettings {
+                delivery_active: true,
+                initialization_timeout: Duration::from_millis(1234),
+            }
+        );
+        state.set_delivery_active(false);
+        assert!(!state.settings().delivery_active);
+        assert_eq!(
+            state.settings().initialization_timeout,
+            Duration::from_millis(1234)
+        );
+    }
+
+    #[test]
+    fn push_with_skips_fill_when_dropped_or_deduplicated() {
+        let queue = ExposureQueue::new(1);
+        let mut calls = 0;
+
+        // Consumer inactive: fill not called.
+        queue.push_with(exposure("a"), |_| calls += 1);
+        assert_eq!(calls, 0);
+
+        queue.set_consumer_active(true);
+        // First unique exposure: fill called.
+        queue.push_with(exposure("a"), |e| {
+            calls += 1;
+            e.subject_attributes_json = r#"{"k":"v"}"#.to_string();
+        });
+        assert_eq!(calls, 1);
+
+        // Queue full: fill not called.
+        queue.push_with(exposure("b"), |_| calls += 1);
+        assert_eq!(calls, 1);
+
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].subject_attributes_json, r#"{"k":"v"}"#);
+
+        // Duplicate after drain: fill not called.
+        queue.push_with(exposure("a"), |_| calls += 1);
+        assert_eq!(calls, 1);
+        assert!(queue.drain().is_empty());
     }
 }

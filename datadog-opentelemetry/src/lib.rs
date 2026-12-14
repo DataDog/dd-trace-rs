@@ -708,12 +708,13 @@ pub fn tracing() -> DatadogTracingBuilder {
 }
 
 /// Publishes the feature flag settings resolved from `config` to the shared flags state.
+///
+/// `delivery_active` starts as `false` and is flipped to `true` only once the
+/// Remote Config client worker actually starts (see `DatadogSpanProcessor::new`).
 #[cfg(feature = "feature-flags")]
 fn configure_feature_flags(config: &Config) {
     FlagsState::global().set_settings(FlagsSettings {
-        delivery_active: config.enabled()
-            && config.remote_config_enabled()
-            && config.feature_flags_enabled(),
+        delivery_active: false,
         initialization_timeout: Duration::from_millis(u64::from(
             config.feature_flags_initialization_timeout_ms(),
         )),

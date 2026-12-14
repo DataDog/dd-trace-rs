@@ -13,5 +13,4 @@ bench = false
 
 [dependencies]
 datadog-opentelemetry = { path = "../../../datadog-opentelemetry", features = ["feature-flags"] }
-open-feature = "0.3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

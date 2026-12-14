@@ -42,7 +42,7 @@ anyhow = "1.0.97"
 async-trait = "0.1"
 rustc_version_runtime = "0.3.0"
 hyper = { version = "1.6", features = ["client", "http1"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 uuid = { version = "1.11.0", features = ["v4"] }
 getrandom = { version = "0.4", default-features = false }
 arc-swap = "1.7.1"
@@ -135,7 +135,7 @@ log-compat = ["dep:log"]
 _unstable_propagation = []
 # Datadog Feature Flags: an OpenFeature provider backed by Remote Config, with
 # exposure reporting. Experimental.
-feature-flags = ["dep:libdd-ffe", "dep:open-feature"]
+feature-flags = ["dep:libdd-ffe", "dep:open-feature", "tokio/sync"]
 # Emits sampled allocation USDT probes for out-of-process profilers to pick up.
 #
 # `memory-profiling` includes live-heap (retained-heap) tracking: sampled

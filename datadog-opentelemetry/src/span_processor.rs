@@ -514,31 +514,36 @@ impl DatadogSpanProcessor {
         // existing runtime
         let span_exporter = DatadogExporter::new(config.clone(), agent_response_handler)?;
 
-        if config.remote_config_enabled() && config.enabled() {
-            if let Err(e) =
-                RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime())
-            {
-                dd_error!(
-                    "RemoteConfigClientWorker.start: Failed to start remote config client: {}",
-                    e
-                );
+        #[cfg_attr(not(feature = "feature-flags"), allow(unused_variables))]
+        let rc_started = if config.remote_config_enabled() && config.enabled() {
+            match RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime()) {
+                Ok(()) => true,
+                Err(e) => {
+                    dd_error!(
+                        "RemoteConfigClientWorker.start: Failed to start remote config client: {}",
+                        e
+                    );
+                    false
+                }
             }
-        }
+        } else {
+            false
+        };
         #[cfg(feature = "feature-flags")]
-        if config.remote_config_enabled()
-            && config.enabled()
-            && config.feature_flags_enabled()
-            && config.feature_flags_exposures_enabled()
-        {
-            if let Err(e) = ExposureWriterWorker::start(
-                &config,
-                FlagsState::global(),
-                span_exporter.shared_runtime(),
-            ) {
-                dd_error!(
-                    "ExposureWriterWorker.start: Failed to start exposure writer: {}",
-                    e
-                );
+        if rc_started && config.feature_flags_enabled() {
+            let flags_state = FlagsState::global();
+            flags_state.set_delivery_active(true);
+            if config.feature_flags_exposures_enabled() {
+                if let Err(e) = ExposureWriterWorker::start(
+                    &config,
+                    flags_state,
+                    span_exporter.shared_runtime(),
+                ) {
+                    dd_error!(
+                        "ExposureWriterWorker.start: Failed to start exposure writer: {}",
+                        e
+                    );
+                }
             }
         }
         if config.telemetry_enabled() {
@@ -797,6 +802,8 @@ impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
         // runtime shutdown (`shutdown_async` stops every worker on the shared
         // runtime, and the exposure writer flushes in its `shutdown` hook), so
         // they need no separate trigger/wait.
+        #[cfg(feature = "feature-flags")]
+        FlagsState::global().set_delivery_active(false);
         self.span_exporter.trigger_shutdown();
         let telemetry_last_user = self
             .telemetry_user

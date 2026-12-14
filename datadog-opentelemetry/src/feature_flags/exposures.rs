@@ -25,7 +25,7 @@ use libdd_ffe::telemetry::exposures::{
 use libdd_ffe::telemetry::FfeTelemetryContext;
 use libdd_shared_runtime::{BasicRuntime, SharedRuntime, Worker};
 use thiserror::Error;
-use tokio::time::{interval, sleep, timeout, Interval, MissedTickBehavior};
+use tokio::time::{interval_at, sleep, timeout, Instant, Interval, MissedTickBehavior};
 
 use crate::core::configuration::Config;
 use crate::feature_flags::state::FlagsState;
@@ -219,7 +219,7 @@ impl Worker for ExposureWriterWorker {
     async fn trigger(&mut self) {
         let period = self.interval_period;
         let interval = self.interval.get_or_insert_with(|| {
-            let mut interval = interval(period);
+            let mut interval = interval_at(Instant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             interval
         });
@@ -227,9 +227,11 @@ impl Worker for ExposureWriterWorker {
     }
 
     async fn shutdown(&mut self) {
+        // Stop accepting new exposures before the final drain so nothing is
+        // orphaned in the queue while the last HTTP request is in flight.
+        self.state.exposures().set_consumer_active(false);
         // Single attempt: shutdown must stay fast.
         self.flush(false).await;
-        self.state.exposures().set_consumer_active(false);
     }
 }
 
@@ -402,7 +404,10 @@ mod tests {
         let uri = exposures_uri("http://host:8126/prefix/").expect("uri");
         assert_eq!(uri.path(), "/prefix/evp_proxy/v2/api/v2/exposures");
         assert_eq!(uri.authority().map(|a| a.as_str()), Some("host:8126"));
-        assert!(exposures_uri("unix:///var/run/datadog/apm.socket").is_some());
+        let unix = exposures_uri("unix:///var/run/datadog/apm.socket").expect("unix uri");
+        assert_eq!(unix.scheme_str(), Some("unix"));
+        assert!(unix.authority().is_some());
+        assert_eq!(unix.path(), "/evp_proxy/v2/api/v2/exposures");
     }
 
     #[tokio::test]

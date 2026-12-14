@@ -8,7 +8,8 @@
 //! exposures are pushed to an in-memory queue drained by the exposure writer.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,13 +35,6 @@ const ALLOCATION_KEY_METADATA: &str = "allocation_key";
 /// Split feature destination that routes a feature to exposure events.
 const EXPOSURE_DESTINATION: &str = "EXPOSURE";
 
-/// `initialize` has not completed.
-const INIT_PENDING: u8 = 0;
-/// `initialize` completed with a configuration.
-const INIT_READY: u8 = 1;
-/// `initialize` completed without a configuration.
-const INIT_FAILED: u8 = 2;
-
 /// OpenFeature provider that evaluates Datadog feature flags.
 ///
 /// Flag configurations come from Remote Config, so the tracer must be
@@ -59,9 +53,18 @@ const INIT_FAILED: u8 = 2;
 pub struct DatadogFlagsProvider {
     state: Arc<FlagsState>,
     metadata: ProviderMetadata,
-    /// Outcome of `initialize` (`INIT_*`); a present configuration always
-    /// wins in [`FeatureProvider::status`].
-    init_status: AtomicU8,
+    /// Whether `initialize` has completed. Once set, absence of a
+    /// configuration is reported as `ProviderStatus::Error`.
+    initialized: AtomicBool,
+}
+
+impl fmt::Debug for DatadogFlagsProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatadogFlagsProvider")
+            .field("metadata", &self.metadata)
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DatadogFlagsProvider {
@@ -80,7 +83,7 @@ impl DatadogFlagsProvider {
         Self {
             state,
             metadata: ProviderMetadata::new(PROVIDER_NAME),
-            init_status: AtomicU8::new(INIT_PENDING),
+            initialized: AtomicBool::new(false),
         }
     }
 
@@ -154,16 +157,20 @@ impl DatadogFlagsProvider {
         if !assignment.do_log || !queue.consumer_active() {
             return;
         }
-        queue.push(FfeExposure {
+        let exposure = FfeExposure {
             timestamp_ms: unix_millis(),
             flag_key: flag_key.to_string(),
             subject_id: subject.targeting_key.unwrap_or_default().to_string(),
-            subject_attributes_json: serde_json::to_string(&*subject.attributes)
-                .unwrap_or_else(|_| "{}".to_string()),
+            subject_attributes_json: String::new(),
             allocation_key: assignment.allocation_key.to_string(),
             variant: assignment.variation_key.to_string(),
             serial_id: assignment.serial_id,
-            features_json: exposure_features_json(assignment),
+            features_json: String::new(),
+        };
+        queue.push_with(exposure, |exposure| {
+            exposure.subject_attributes_json =
+                serde_json::to_string(&*subject.attributes).unwrap_or_else(|_| "{}".to_string());
+            exposure.features_json = exposure_features_json(assignment);
         });
     }
 }
@@ -171,19 +178,16 @@ impl DatadogFlagsProvider {
 #[async_trait]
 impl FeatureProvider for DatadogFlagsProvider {
     async fn initialize(&mut self, _context: &EvaluationContext) {
-        let outcome = if self.wait_for_configuration().await {
+        if self.wait_for_configuration().await {
             crate::dd_debug!("Feature flags: provider initialized with a configuration");
-            INIT_READY
-        } else {
-            INIT_FAILED
-        };
-        self.init_status.store(outcome, Ordering::Relaxed);
+        }
+        self.initialized.store(true, Ordering::Relaxed);
     }
 
     fn status(&self) -> ProviderStatus {
         if self.state.load().is_some() {
             ProviderStatus::Ready
-        } else if self.init_status.load(Ordering::Relaxed) == INIT_FAILED {
+        } else if self.initialized.load(Ordering::Relaxed) {
             ProviderStatus::Error
         } else {
             ProviderStatus::NotReady
@@ -482,9 +486,12 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_ready_with_configuration() {
-        let (mut p, _state) = provider_with(UFC);
+        let (mut p, state) = provider_with(UFC);
         p.initialize(&EvaluationContext::default()).await;
         assert_eq!(p.status(), ProviderStatus::Ready);
+
+        state.remove("path");
+        assert_eq!(p.status(), ProviderStatus::Error);
     }
 
     #[tokio::test]
@@ -557,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn json_conversion_drops_nulls_and_rejects_non_objects() {
+    fn json_conversion_drops_nulls_and_preserves_nested_values() {
         let v = serde_json::json!({"a": null, "b": [1, null, "x"], "c": {"d": true}});
         let Some(Value::Struct(s)) = json_to_value(&v) else {
             panic!("expected struct");
@@ -570,6 +577,17 @@ mod tests {
                 Value::String("x".into())
             ]))
         );
+        assert_eq!(
+            s.fields.get("c"),
+            Some(&Value::Struct(StructValue {
+                fields: [("d".to_string(), Value::Bool(true))].into_iter().collect(),
+            }))
+        );
+        assert!(json_to_value(&serde_json::Value::Null).is_none());
+        assert!(!matches!(
+            json_to_value(&serde_json::json!([1, 2])),
+            Some(Value::Struct(_))
+        ));
     }
 
     #[tokio::test]
