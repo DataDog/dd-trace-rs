@@ -48,8 +48,13 @@ const SUBDOMAIN_HEADER: &str = "X-Datadog-EVP-Subdomain";
 const SUBDOMAIN_VALUE: &str = "event-platform-intake";
 const USER_AGENT: &str = "dd-trace-rs";
 
-/// Fixed JSON overhead assumed per exposure when estimating payload size.
+/// Upper bound on the JSON of one exposure event besides its string and JSON
+/// fields: field names, punctuation, the timestamp and the serial id (about
+/// 160 bytes at most).
 const EXPOSURE_OVERHEAD_BYTES: usize = 256;
+
+/// Upper bound on the JSON of a batch besides its context strings.
+const BATCH_OVERHEAD_BYTES: usize = 64;
 
 /// Error starting the exposure writer.
 #[derive(Debug, Error)]
@@ -143,11 +148,29 @@ impl ExposureWriterWorker {
             crate::dd_debug!("ExposureWriter: dropped {dropped} exposures (queue full)");
         }
         let exposures = self.state.exposures().drain();
-        for chunk in chunk_exposures(exposures, EVP_PAYLOAD_SIZE_LIMIT) {
+        let budget = EVP_PAYLOAD_SIZE_LIMIT.saturating_sub(batch_overhead(&self.context));
+        let (chunks, oversized) = chunk_exposures(exposures, budget);
+        if oversized > 0 {
+            crate::dd_warn!(
+                "ExposureWriter: dropped {oversized} exposures larger than the EVP payload limit"
+            );
+        }
+        for chunk in chunks {
             let count = chunk.len();
-            if let Some(payload) = self.encode(chunk) {
-                self.send(payload, count, retry).await;
+            let Some(payload) = self.encode(chunk) else {
+                continue;
+            };
+            // The estimate bounds the encoded size, so this only guards against
+            // a change in libdd-ffe's encoding; the agent would reject the body.
+            if payload.len() > EVP_PAYLOAD_SIZE_LIMIT {
+                crate::dd_warn!(
+                    "ExposureWriter: dropping {count} exposures: encoded batch of {} bytes exceeds \
+                     the EVP payload limit",
+                    payload.len()
+                );
+                continue;
             }
+            self.send(payload, count, retry).await;
         }
     }
 
@@ -259,25 +282,61 @@ fn build_request(endpoint: &Uri, payload: String) -> Result<Request<Bytes>, hype
         .body(Bytes::from(payload))
 }
 
+/// Length of `s` once encoded as a JSON string by `serde_json`, quotes included.
+fn json_string_len(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// Upper bound on the JSON of a batch besides its exposures.
+fn batch_overhead(context: &FfeTelemetryContext) -> usize {
+    BATCH_OVERHEAD_BYTES
+        + json_string_len(&context.service)
+        + json_string_len(&context.env)
+        + json_string_len(&context.version)
+}
+
+/// Upper bound on the encoded size of one exposure event.
+///
+/// String fields are counted with their JSON escaping. The attribute and
+/// feature JSON is already compact `serde_json` output, which libdd-ffe parses
+/// and re-encodes at the same length.
 fn estimated_size(exposure: &FfeExposure) -> usize {
     EXPOSURE_OVERHEAD_BYTES
-        + exposure.flag_key.len()
-        + exposure.subject_id.len()
+        + json_string_len(&exposure.flag_key)
+        + json_string_len(&exposure.subject_id)
+        + json_string_len(&exposure.allocation_key)
+        + json_string_len(&exposure.variant)
         + exposure.subject_attributes_json.len()
-        + exposure.allocation_key.len()
-        + exposure.variant.len()
         + exposure.features_json.len()
 }
 
-/// Splits `exposures` into groups whose estimated payload stays under `limit`.
-/// An exposure larger than `limit` is sent alone.
-pub(crate) fn chunk_exposures(exposures: Vec<FfeExposure>, limit: usize) -> Vec<Vec<FfeExposure>> {
+/// Splits `exposures` into groups whose encoded events fit in `budget` bytes.
+///
+/// Returns the groups and the number of exposures dropped because a single
+/// one exceeds `budget`: splitting cannot make those fit, and the agent
+/// would reject them along with the rest of their batch.
+pub(crate) fn chunk_exposures(
+    exposures: Vec<FfeExposure>,
+    budget: usize,
+) -> (Vec<Vec<FfeExposure>>, usize) {
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut size = 0;
+    let mut oversized = 0;
     for exposure in exposures {
         let exposure_size = estimated_size(&exposure);
-        if !current.is_empty() && size + exposure_size > limit {
+        if exposure_size > budget {
+            oversized += 1;
+            continue;
+        }
+        if size + exposure_size > budget {
             chunks.push(std::mem::take(&mut current));
             size = 0;
         }
@@ -287,7 +346,7 @@ pub(crate) fn chunk_exposures(exposures: Vec<FfeExposure>, limit: usize) -> Vec<
     if !current.is_empty() {
         chunks.push(current);
     }
-    chunks
+    (chunks, oversized)
 }
 
 #[cfg(test)]
@@ -384,14 +443,81 @@ mod tests {
     #[test]
     fn chunking_respects_limit() {
         let size = estimated_size(&exposure("f", "u"));
-        let chunks = chunk_exposures((0..5).map(|_| exposure("f", "u")).collect(), size * 2);
+        let (chunks, oversized) =
+            chunk_exposures((0..5).map(|_| exposure("f", "u")).collect(), size * 2);
         assert_eq!(
             chunks.iter().map(Vec::len).collect::<Vec<_>>(),
             vec![2, 2, 1]
         );
-        assert!(chunk_exposures(vec![], size).is_empty());
-        let oversized = chunk_exposures(vec![exposure("f", "u")], 1);
-        assert_eq!(oversized.len(), 1);
+        assert_eq!(oversized, 0);
+        assert_eq!(chunk_exposures(vec![], size), (vec![], 0));
+    }
+
+    #[test]
+    fn chunking_drops_exposures_larger_than_the_budget() {
+        let small = exposure("f", "u");
+        let budget = estimated_size(&small);
+        let large = exposure("f", &"u".repeat(budget));
+        let (chunks, oversized) = chunk_exposures(vec![large, small], budget);
+        assert_eq!(oversized, 1);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0][0].subject_id, "u");
+    }
+
+    #[test]
+    fn json_string_len_counts_escapes() {
+        assert_eq!(json_string_len(""), 2);
+        assert_eq!(json_string_len("ab"), 4);
+        assert_eq!(json_string_len("\"\\"), 6);
+        assert_eq!(json_string_len("\n\t"), 6);
+        assert_eq!(json_string_len("\u{1}"), 8);
+        assert_eq!(json_string_len("é"), 4);
+        for s in ["\"\\\n\u{1}\u{1f}x", "plain", "é\u{7f}"] {
+            assert_eq!(json_string_len(s), serde_json::to_string(s).unwrap().len());
+        }
+    }
+
+    /// Escape-heavy exposures that raw byte lengths would undercount.
+    fn escape_heavy_exposure(i: usize) -> FfeExposure {
+        let attributes = serde_json::json!({ "note": "\"\\\n\u{1}".repeat(16), "n": 1.5 });
+        let features = serde_json::json!({ "k\"ey": "v\\al" });
+        FfeExposure {
+            timestamp_ms: u64::MAX,
+            flag_key: format!("flag\"{i}"),
+            subject_id: format!("{}{i}", "\\".repeat(64)),
+            subject_attributes_json: serde_json::to_string(&attributes).unwrap(),
+            allocation_key: "alloc\u{1}".to_string(),
+            variant: "on\t".to_string(),
+            serial_id: Some(i32::MIN),
+            features_json: serde_json::to_string(&features).unwrap(),
+        }
+    }
+
+    #[test]
+    fn encoded_batches_stay_within_the_estimate() {
+        let context = FfeTelemetryContext {
+            service: "svc\"\\".to_string(),
+            env: "env\n".to_string(),
+            version: "1.0\u{1}".to_string(),
+        };
+        let exposures: Vec<_> = (0..50).map(escape_heavy_exposure).collect();
+        let limit = batch_overhead(&context) + 10 * estimated_size(&exposures[0]);
+        let budget = limit - batch_overhead(&context);
+        let (chunks, oversized) = chunk_exposures(exposures, budget);
+        assert_eq!(oversized, 0);
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            let payload = encode_exposure_batch(
+                &ExposureDeduplicator::new(0),
+                FfeExposureBatch {
+                    context: context.clone(),
+                    exposures: chunk,
+                },
+            )
+            .expect("encode")
+            .expect("payload");
+            assert!(payload.len() <= limit, "{} > {limit}", payload.len());
+        }
     }
 
     #[test]

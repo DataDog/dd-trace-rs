@@ -29,6 +29,13 @@
 //! Initialize the tracer before registering the provider: if the tracer,
 //! Remote Configuration or feature flags are disabled, provider
 //! initialization fails at once and evaluations return their defaults.
+//! Once the tracer shuts down, evaluations return their defaults too.
+//!
+//! One tracer per process delivers feature flags: the first one started with
+//! feature flags enabled. Other tracers (for example extra
+//! [`init_local`](crate::DatadogTracingBuilder::init_local) tracers) log a
+//! warning and neither fetch flag configurations nor report exposures; a new
+//! tracer can take over once the owner has shut down.
 //! [`open_feature`] is re-exported so the provider and your OpenFeature API
 //! use the same SDK version.
 //!

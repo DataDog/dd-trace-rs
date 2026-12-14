@@ -484,6 +484,23 @@ mod tests {
         assert_eq!(p.status(), ProviderStatus::Ready);
     }
 
+    #[test]
+    fn initialize_does_not_need_a_tokio_timer() {
+        // `#[tokio::main]` enables timers, but other executors (or a Tokio
+        // runtime built without `enable_time`) do not: initialization must not panic.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let state = Arc::new(FlagsState::new());
+        state.set_settings(FlagsSettings {
+            delivery_active: true,
+            initialization_timeout: Duration::from_millis(20),
+        });
+        let mut p = DatadogFlagsProvider::with_state(Arc::clone(&state));
+        runtime.block_on(p.initialize(&EvaluationContext::default()));
+        assert_eq!(p.status(), ProviderStatus::Error);
+    }
+
     #[tokio::test]
     async fn initialize_ready_with_configuration() {
         let (mut p, state) = provider_with(UFC);

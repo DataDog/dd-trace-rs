@@ -8,10 +8,16 @@
 //! on every evaluation and pushes exposures, and the exposure writer drains
 //! them. Everything here is cheap to read and never blocks an evaluation on
 //! I/O.
+//!
+//! The state is process-wide, so exactly one tracer owns it at a time (see
+//! [`FlagsState::try_acquire`]): only the owner fetches flag configurations
+//! and reports exposures, and releasing ownership clears the configuration so
+//! a later tracer never serves another tracer's flags.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwapOption, Guard};
 use libdd_ffe::rules_based::Configuration;
@@ -68,6 +74,8 @@ pub(crate) struct FlagsState {
     generation: watch::Sender<u64>,
     settings: Mutex<FlagsSettings>,
     exposures: ExposureQueue,
+    /// Whether a tracer currently owns this state (see [`FlagsOwner`]).
+    owned: AtomicBool,
 }
 
 impl FlagsState {
@@ -77,7 +85,30 @@ impl FlagsState {
             generation: watch::Sender::new(0),
             settings: Mutex::new(FlagsSettings::default()),
             exposures: ExposureQueue::new(EXPOSURE_QUEUE_CAPACITY),
+            owned: AtomicBool::new(false),
         }
+    }
+
+    /// Claims this state for one tracer, or returns `None` if another tracer
+    /// already owns it.
+    ///
+    /// Any configuration left over from a previous owner is cleared, and
+    /// delivery stays inactive until [`FlagsOwner::activate_delivery`].
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+        initialization_timeout: Duration,
+    ) -> Option<FlagsOwner> {
+        self.owned
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        self.clear();
+        self.set_settings(FlagsSettings {
+            delivery_active: false,
+            initialization_timeout,
+        });
+        Some(FlagsOwner {
+            state: Arc::clone(self),
+        })
     }
 
     /// The process-wide state wired to the tracer.
@@ -123,13 +154,53 @@ impl FlagsState {
         removed
     }
 
+    /// Clears the configuration, whatever path it came from.
+    fn clear(&self) {
+        if self.snapshot.swap(None).is_some() {
+            self.generation.send_modify(|g| *g = g.wrapping_add(1));
+        }
+    }
+
     /// Waits until a configuration is available, or `timeout` elapses.
     /// Returns whether a configuration is available.
-    pub(crate) async fn wait_for_configuration(&self, timeout: Duration) -> bool {
+    ///
+    /// Runs on any executor: OpenFeature calls provider initialization on the
+    /// caller's executor, which may not be Tokio or may have no Tokio timer,
+    /// so the deadline is enforced by a short-lived thread instead of
+    /// `tokio::time`.
+    pub(crate) async fn wait_for_configuration(self: &Arc<Self>, timeout: Duration) -> bool {
+        if self.snapshot.load().is_some() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        // Subscribe before arming the deadline so its wake-up cannot be missed.
         let mut rx = self.generation.subscribe();
-        let wait = rx.wait_for(|_| self.snapshot.load().is_some());
-        let result = tokio::time::timeout(timeout, wait).await;
-        matches!(result, Ok(Ok(_)))
+        if !self.wake_waiters_after(timeout) {
+            return self.snapshot.load().is_some();
+        }
+        let _ = rx
+            .wait_for(|_| self.snapshot.load().is_some() || Instant::now() >= deadline)
+            .await;
+        self.snapshot.load().is_some()
+    }
+
+    /// Notifies configuration waiters once `timeout` has elapsed, from a
+    /// detached thread that holds only a weak reference to this state.
+    /// Returns whether the thread could be started.
+    fn wake_waiters_after(self: &Arc<Self>, timeout: Duration) -> bool {
+        let state = Arc::downgrade(self);
+        let spawned = thread::Builder::new()
+            .name("dd-flags-init-timeout".to_string())
+            .spawn(move || {
+                thread::sleep(timeout);
+                if let Some(state) = state.upgrade() {
+                    state.generation.send_modify(|_| {});
+                }
+            });
+        if let Err(e) = &spawned {
+            crate::dd_warn!("Feature flags: could not start the initialization timer: {e}");
+        }
+        spawned.is_ok()
     }
 
     pub(crate) fn settings(&self) -> FlagsSettings {
@@ -150,6 +221,40 @@ impl FlagsState {
     /// Queue of exposures waiting to be sent by the exposure writer.
     pub(crate) fn exposures(&self) -> &ExposureQueue {
         &self.exposures
+    }
+}
+
+/// Ownership of a [`FlagsState`] by one tracer, from [`FlagsState::try_acquire`].
+///
+/// Dropping it stops serving flags (the configuration is cleared and delivery
+/// marked inactive) and lets another tracer acquire the state.
+pub(crate) struct FlagsOwner {
+    state: Arc<FlagsState>,
+}
+
+impl FlagsOwner {
+    /// The owned state.
+    pub(crate) fn state(&self) -> &Arc<FlagsState> {
+        &self.state
+    }
+
+    /// Marks that a flag configuration can now be delivered (Remote Config runs).
+    pub(crate) fn activate_delivery(&self) {
+        self.state.set_delivery_active(true);
+    }
+
+    /// Stops serving flags while keeping ownership: delivery becomes inactive
+    /// and the configuration is cleared, so evaluations return their defaults.
+    pub(crate) fn deactivate(&self) {
+        self.state.set_delivery_active(false);
+        self.state.clear();
+    }
+}
+
+impl Drop for FlagsOwner {
+    fn drop(&mut self) {
+        self.deactivate();
+        self.state.owned.store(false, Ordering::Release);
     }
 }
 
@@ -289,6 +394,82 @@ mod tests {
         };
         state.apply("p", empty_configuration());
         assert!(waiter.await.expect("join"));
+    }
+
+    /// A runtime without `enable_time`: `tokio::time` would panic on it.
+    fn runtime_without_timer() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn wait_for_configuration_does_not_need_a_tokio_timer() {
+        let runtime = runtime_without_timer();
+        let state = Arc::new(FlagsState::new());
+
+        let started = Instant::now();
+        assert!(!runtime.block_on(state.wait_for_configuration(Duration::from_millis(20))));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let applier = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                state.apply("p", empty_configuration());
+            })
+        };
+        assert!(runtime.block_on(state.wait_for_configuration(Duration::from_secs(5))));
+        applier.join().expect("join");
+    }
+
+    #[test]
+    fn only_one_owner_at_a_time() {
+        let state = Arc::new(FlagsState::new());
+        let owner = state
+            .try_acquire(Duration::from_millis(1234))
+            .expect("first owner");
+        assert!(state.try_acquire(DEFAULT_INITIALIZATION_TIMEOUT).is_none());
+        assert_eq!(
+            state.settings(),
+            FlagsSettings {
+                delivery_active: false,
+                initialization_timeout: Duration::from_millis(1234),
+            }
+        );
+
+        drop(owner);
+        assert!(state.try_acquire(DEFAULT_INITIALIZATION_TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn releasing_ownership_stops_serving_flags() {
+        let state = Arc::new(FlagsState::new());
+        let owner = state
+            .try_acquire(DEFAULT_INITIALIZATION_TIMEOUT)
+            .expect("owner");
+        owner.activate_delivery();
+        state.apply("p", empty_configuration());
+        assert!(state.settings().delivery_active);
+
+        owner.deactivate();
+        assert!(state.current().is_none());
+        assert!(!state.settings().delivery_active);
+
+        state.apply("p", empty_configuration());
+        drop(owner);
+        assert!(state.current().is_none());
+        assert!(!state.settings().delivery_active);
+    }
+
+    #[test]
+    fn acquiring_clears_a_stale_configuration() {
+        let state = Arc::new(FlagsState::new());
+        state.apply("stale", empty_configuration());
+        let _owner = state
+            .try_acquire(DEFAULT_INITIALIZATION_TIMEOUT)
+            .expect("owner");
+        assert!(state.current().is_none());
     }
 
     #[test]

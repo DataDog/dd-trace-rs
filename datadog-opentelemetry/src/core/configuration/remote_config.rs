@@ -368,13 +368,21 @@ impl fmt::Debug for RemoteConfigClientWorker {
 }
 
 impl RemoteConfigClientWorker {
+    /// Spawns the Remote Config client on `shared_runtime`.
+    ///
+    /// `subscribe_feature_flags` requests the `FFE_FLAGS` product. Only the
+    /// tracer that owns the process-wide feature flag state subscribes (see
+    /// `FlagsState::try_acquire`), so a second tracer never overwrites the
+    /// owner's flag configuration.
     pub fn start(
         config: Arc<Config>,
         shared_runtime: &Arc<BasicRuntime>,
+        subscribe_feature_flags: bool,
     ) -> Result<(), RemoteConfigClientError> {
         let endpoint = build_endpoint(&config)?;
+        let subscribe_feature_flags = feature_flags_subscribed(subscribe_feature_flags);
 
-        let registry = build_registry(&config)
+        let registry = build_registry(subscribe_feature_flags)
             .map_err(|e| RemoteConfigClientError::SpawnFailed(format!("parser registry: {e}")))?;
         let storage = ParsedFileStorage::with_registry(Arc::new(registry));
 
@@ -388,8 +396,8 @@ impl RemoteConfigClientWorker {
                 endpoint,
                 agentless: None,
             },
-            products: products(&config),
-            capabilities: capabilities(&config),
+            products: products(subscribe_feature_flags),
+            capabilities: capabilities(subscribe_feature_flags),
         };
 
         let fetcher = SingleChangesFetcher::new_no_agentless(
@@ -442,18 +450,18 @@ impl Worker for RemoteConfigClientWorker {
 
 /// Builds the parser registry for the products this tracer subscribes to.
 fn build_registry(
-    config: &Config,
+    subscribe_feature_flags: bool,
 ) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
     let registry = ParserRegistry::new().with::<ApmTracingConfig>()?;
-    with_feature_flags_parser(registry, config)
+    with_feature_flags_parser(registry, subscribe_feature_flags)
 }
 
 #[cfg(feature = "feature-flags")]
 fn with_feature_flags_parser(
     registry: ParserRegistry,
-    config: &Config,
+    subscribe_feature_flags: bool,
 ) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
-    if feature_flags_subscribed(config) {
+    if subscribe_feature_flags {
         return registry.with::<FfeFlagsConfig>();
     }
     Ok(registry)
@@ -462,15 +470,15 @@ fn with_feature_flags_parser(
 #[cfg(not(feature = "feature-flags"))]
 fn with_feature_flags_parser(
     registry: ParserRegistry,
-    _config: &Config,
+    _subscribe_feature_flags: bool,
 ) -> Result<ParserRegistry, libdd_remote_config::parse::AlreadyRegistered> {
     Ok(registry)
 }
 
 /// Remote Config products requested from the agent.
-fn products(config: &Config) -> Vec<RemoteConfigProduct> {
+fn products(subscribe_feature_flags: bool) -> Vec<RemoteConfigProduct> {
     let mut products = vec![RemoteConfigProduct::ApmTracing];
-    if feature_flags_subscribed(config) {
+    if subscribe_feature_flags {
         products.push(RemoteConfigProduct::FfeFlags);
     }
     products
@@ -480,21 +488,22 @@ fn products(config: &Config) -> Vec<RemoteConfigProduct> {
 ///
 /// `FfeFlagDependentFlagVariantKeyV1` is not advertised: the pinned
 /// `libdd-remote-config` has no such capability.
-fn capabilities(config: &Config) -> Vec<RemoteConfigCapabilities> {
+fn capabilities(subscribe_feature_flags: bool) -> Vec<RemoteConfigCapabilities> {
     let mut capabilities = vec![
         RemoteConfigCapabilities::ApmTracingSampleRate,
         RemoteConfigCapabilities::ApmTracingSampleRules,
         RemoteConfigCapabilities::ApmTracingEnabled,
     ];
-    if feature_flags_subscribed(config) {
+    if subscribe_feature_flags {
         capabilities.push(RemoteConfigCapabilities::FfeFlagConfigurationRules);
     }
     capabilities
 }
 
-/// Whether this tracer subscribes to feature flag configurations.
-fn feature_flags_subscribed(config: &Config) -> bool {
-    cfg!(feature = "feature-flags") && config.feature_flags_enabled()
+/// Whether this tracer subscribes to feature flag configurations: requested
+/// by the caller and compiled with the `feature-flags` feature.
+fn feature_flags_subscribed(requested: bool) -> bool {
+    cfg!(feature = "feature-flags") && requested
 }
 
 fn build_endpoint(config: &Config) -> Result<Endpoint, RemoteConfigClientError> {
@@ -937,28 +946,24 @@ mod tests {
         }
 
         #[test]
-        fn product_and_capability_requested_only_when_enabled() {
-            let mut builder = Config::builder();
-            builder.set_feature_flags_enabled(true);
-            let on = builder.build();
-            assert!(products(&on).contains(&RemoteConfigProduct::FfeFlags));
-            assert!(
-                capabilities(&on).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules)
-            );
-            let registry = build_registry(&on).unwrap();
+        fn product_and_capability_requested_only_when_subscribed() {
+            let on = feature_flags_subscribed(true);
+            assert!(on);
+            assert!(products(on).contains(&RemoteConfigProduct::FfeFlags));
+            assert!(capabilities(on).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules));
+            let registry = build_registry(on).unwrap();
             assert!(registry
                 .parse(RemoteConfigProduct::FfeFlags, UFC)
                 .unwrap()
                 .is_some());
 
-            let mut builder = Config::builder();
-            builder.set_feature_flags_enabled(false);
-            let off = builder.build();
-            assert!(!products(&off).contains(&RemoteConfigProduct::FfeFlags));
+            let off = feature_flags_subscribed(false);
+            assert!(!off);
+            assert!(!products(off).contains(&RemoteConfigProduct::FfeFlags));
             assert!(
-                !capabilities(&off).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules)
+                !capabilities(off).contains(&RemoteConfigCapabilities::FfeFlagConfigurationRules)
             );
-            let registry = build_registry(&off).unwrap();
+            let registry = build_registry(off).unwrap();
             assert!(registry
                 .parse(RemoteConfigProduct::FfeFlags, UFC)
                 .unwrap()

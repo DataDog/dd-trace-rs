@@ -417,16 +417,12 @@ use opentelemetry::{Key, KeyValue, Value};
 use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
 use opentelemetry_semantic_conventions::resource::{DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_NAME};
 
-#[cfg(feature = "feature-flags")]
-use crate::feature_flags::state::{FlagsSettings, FlagsState};
 use crate::{
     core::configuration::{Config, RemoteConfigUpdate},
     sampler::Sampler,
     span_processor::{DatadogSpanProcessor, TraceRegistry},
     text_map_propagator::DatadogPropagator,
 };
-#[cfg(feature = "feature-flags")]
-use std::time::Duration;
 
 /// Datadog telemetry handle
 ///
@@ -707,20 +703,6 @@ pub fn tracing() -> DatadogTracingBuilder {
     }
 }
 
-/// Publishes the feature flag settings resolved from `config` to the shared flags state.
-///
-/// `delivery_active` starts as `false` and is flipped to `true` only once the
-/// Remote Config client worker actually starts (see `DatadogSpanProcessor::new`).
-#[cfg(feature = "feature-flags")]
-fn configure_feature_flags(config: &Config) {
-    FlagsState::global().set_settings(FlagsSettings {
-        delivery_active: false,
-        initialization_timeout: Duration::from_millis(u64::from(
-            config.feature_flags_initialization_timeout_ms(),
-        )),
-    });
-}
-
 /// Create an instance of the tracer provider
 ///
 /// Returns a no-op tracer provider if initialization fails.
@@ -750,8 +732,6 @@ fn make_tracer(
         // disabled. The processor resolves the same service name from the provider's resource.
         resolve_service_name(&config, &dd_resource);
         core::startup_log::log_startup_configuration(&config);
-        #[cfg(feature = "feature-flags")]
-        configure_feature_flags(&config);
         tracer_provider_builder = tracer_provider_builder.with_resource(dd_resource);
         let propagator = DatadogPropagator::new(config.clone(), registry.clone());
 

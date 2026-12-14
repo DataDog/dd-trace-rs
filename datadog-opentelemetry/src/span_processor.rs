@@ -37,7 +37,12 @@ use opentelemetry::{
 use opentelemetry_sdk::Resource;
 
 #[cfg(feature = "feature-flags")]
-use crate::feature_flags::{exposures::ExposureWriterWorker, state::FlagsState};
+use crate::feature_flags::{
+    exposures::ExposureWriterWorker,
+    state::{FlagsOwner, FlagsState},
+};
+#[cfg(feature = "feature-flags")]
+use libdd_shared_runtime::BasicRuntime;
 use opentelemetry_sdk::{error::OTelSdkError, trace::SpanData};
 
 #[derive(Debug)]
@@ -492,6 +497,10 @@ pub(crate) struct DatadogSpanProcessor {
     resource: Arc<RwLock<Resource>>,
     config: Arc<Config>,
     telemetry_user: Mutex<Option<TelemetryUser<'static>>>,
+    /// Ownership of the process-wide feature flag state, when this tracer
+    /// delivers feature flags. Released at shutdown (or drop).
+    #[cfg(feature = "feature-flags")]
+    flags_owner: Mutex<Option<FlagsOwner>>,
 }
 
 impl std::fmt::Debug for DatadogSpanProcessor {
@@ -514,9 +523,22 @@ impl DatadogSpanProcessor {
         // existing runtime
         let span_exporter = DatadogExporter::new(config.clone(), agent_response_handler)?;
 
+        // Feature flag ownership is decided before Remote Config starts, so only
+        // the owning tracer subscribes to flag configurations.
+        #[cfg(feature = "feature-flags")]
+        let flags_owner = acquire_feature_flags(&config);
+        #[cfg(feature = "feature-flags")]
+        let subscribe_feature_flags = flags_owner.is_some();
+        #[cfg(not(feature = "feature-flags"))]
+        let subscribe_feature_flags = false;
+
         #[cfg_attr(not(feature = "feature-flags"), allow(unused_variables))]
         let rc_started = if config.remote_config_enabled() && config.enabled() {
-            match RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime()) {
+            match RemoteConfigClientWorker::start(
+                config.clone(),
+                span_exporter.shared_runtime(),
+                subscribe_feature_flags,
+            ) {
                 Ok(()) => true,
                 Err(e) => {
                     dd_error!(
@@ -529,23 +551,12 @@ impl DatadogSpanProcessor {
         } else {
             false
         };
+        // Without Remote Config no configuration can arrive: dropping the
+        // ownership releases the state for another tracer.
         #[cfg(feature = "feature-flags")]
-        if rc_started && config.feature_flags_enabled() {
-            let flags_state = FlagsState::global();
-            flags_state.set_delivery_active(true);
-            if config.feature_flags_exposures_enabled() {
-                if let Err(e) = ExposureWriterWorker::start(
-                    &config,
-                    flags_state,
-                    span_exporter.shared_runtime(),
-                ) {
-                    dd_error!(
-                        "ExposureWriterWorker.start: Failed to start exposure writer: {}",
-                        e
-                    );
-                }
-            }
-        }
+        let flags_owner = flags_owner
+            .filter(|_| rc_started)
+            .inspect(|owner| start_feature_flags(owner, &config, span_exporter.shared_runtime()));
         if config.telemetry_enabled() {
             if let Err(e) = TelemetryMetricsCollector::start(
                 registry.clone(),
@@ -566,6 +577,8 @@ impl DatadogSpanProcessor {
             resource,
             config,
             telemetry_user,
+            #[cfg(feature = "feature-flags")]
+            flags_owner: Mutex::new(flags_owner),
         })
     }
 
@@ -802,8 +815,17 @@ impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
         // runtime shutdown (`shutdown_async` stops every worker on the shared
         // runtime, and the exposure writer flushes in its `shutdown` hook), so
         // they need no separate trigger/wait.
+        //
+        // Feature flags stop being served right away. Ownership is only released
+        // when `_flags_owner` drops at the end of this call, after the exposure
+        // writer has stopped, so a new tracer cannot race the old writer.
         #[cfg(feature = "feature-flags")]
-        FlagsState::global().set_delivery_active(false);
+        let _flags_owner = self
+            .flags_owner
+            .lock()
+            .ok()
+            .and_then(|mut owner| owner.take())
+            .inspect(FlagsOwner::deactivate);
         self.span_exporter.trigger_shutdown();
         let telemetry_last_user = self
             .telemetry_user
@@ -845,6 +867,43 @@ impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
         // update config's service name and init telemetry once service name has been resolved
         resolve_service_name(&self.config, &dd_resource);
         init_telemetry(&self.config);
+    }
+}
+
+/// Claims the process-wide feature flag state for a tracer that delivers
+/// feature flags. Returns `None` when feature flags are off for this tracer or
+/// another tracer already owns them.
+#[cfg(feature = "feature-flags")]
+fn acquire_feature_flags(config: &Config) -> Option<FlagsOwner> {
+    if !(config.enabled() && config.remote_config_enabled() && config.feature_flags_enabled()) {
+        return None;
+    }
+    let initialization_timeout = std::time::Duration::from_millis(u64::from(
+        config.feature_flags_initialization_timeout_ms(),
+    ));
+    let owner = FlagsState::global().try_acquire(initialization_timeout);
+    if owner.is_none() {
+        crate::dd_warn!(
+            "Feature flags: another tracer in this process already delivers feature flags; this \
+             tracer does not fetch flag configurations or report exposures"
+        );
+    }
+    owner
+}
+
+/// Enables delivery for the owning tracer once Remote Config runs, and starts
+/// the exposure writer when exposures are enabled.
+#[cfg(feature = "feature-flags")]
+fn start_feature_flags(owner: &FlagsOwner, config: &Config, shared_runtime: &Arc<BasicRuntime>) {
+    owner.activate_delivery();
+    if !config.feature_flags_exposures_enabled() {
+        return;
+    }
+    if let Err(e) = ExposureWriterWorker::start(config, Arc::clone(owner.state()), shared_runtime) {
+        dd_error!(
+            "ExposureWriterWorker.start: Failed to start exposure writer: {}",
+            e
+        );
     }
 }
 
