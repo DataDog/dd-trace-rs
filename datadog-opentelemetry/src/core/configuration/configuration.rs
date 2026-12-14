@@ -146,15 +146,11 @@ impl OtlpProtocol {
 
 /// Parse a temporality preference string to Temporality enum
 fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporality> {
-    let s = s.trim().to_lowercase();
-    if s == "cumulative" {
-        Some(opentelemetry_sdk::metrics::Temporality::Cumulative)
-    } else if s == "delta" || s.is_empty() {
-        Some(opentelemetry_sdk::metrics::Temporality::Delta)
-    } else if s == "lowmemory" {
-        Some(opentelemetry_sdk::metrics::Temporality::LowMemory)
-    } else {
-        None
+    match s.trim().to_lowercase().as_str() {
+        "cumulative" => Some(opentelemetry_sdk::metrics::Temporality::Cumulative),
+        "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
+        "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
+        _ => None,
     }
 }
 
