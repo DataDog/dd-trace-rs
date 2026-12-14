@@ -252,7 +252,9 @@ impl Dial9Profiler {
                 _ => Ok(()),
             })
             .map_err(|err| match err {
-                TryForEachError::Decode(e) => anyhow::anyhow!("decoding dial9 segment: {e}"),
+                TryForEachError::Decode(e) => {
+                    anyhow::Error::new(e).context("decoding dial9 segment")
+                }
                 TryForEachError::User(e) => e,
             })?;
 
