@@ -78,7 +78,7 @@ impl ChainEntry<'_> {
 /// The frames of one stack trace, in leaf to root order.
 pub(crate) enum SymbolizedChain<'s> {
     /// Cached, symbolized frame slices (or an uncached address-only fallback when a maps refresh
-    /// was rate-limited).
+    /// was rate-limited or failed).
     Symbolized(Vec<ChainEntry<'s>>),
     /// Address-only frames.
     AddressOnly(Vec<ResolvedFrame>),
@@ -163,8 +163,8 @@ impl Symbolizer {
     /// heavily, so each distinct address is resolved (a blazesym walk per frame) exactly once,
     /// and every later sample reusing it pays only a map lookup.
     ///
-    /// A miss whose maps refresh was rate-limited is intentionally left uncached so a later
-    /// sample can retry once the refresh interval elapses.
+    /// A miss whose maps refresh was rate-limited or failed is intentionally left uncached so a
+    /// later sample can retry once the refresh interval elapses.
     fn cache_return_address(&mut self, return_address: u64) {
         if !self.cache.contains_key(&return_address)
             && let Some(resolved) = self.resolve_address(return_address)
@@ -191,20 +191,26 @@ impl Symbolizer {
     /// `return_address` on every resulting [`ResolvedFrame`].
     ///
     /// Returns `None` when the address is not covered by the current maps and a refresh is
-    /// skipped due to rate limiting, signaling that the caller should emit an address-only frame
-    /// without caching the miss.
+    /// skipped due to rate limiting or fails (returns empty maps), signaling that the caller
+    /// should emit an address-only frame without caching the miss.
     fn resolve_address(&mut self, return_address: u64) -> Option<Box<[ResolvedFrame]>> {
         let lookup_address = return_address.saturating_sub(1);
         if !Self::maps_contain(&self.maps, lookup_address) && !is_kernel_address(lookup_address) {
             if self
                 .last_maps_refresh
-                .is_none_or(|t| t.elapsed() >= MAPS_REFRESH_INTERVAL)
+                .is_some_and(|t| t.elapsed() < MAPS_REFRESH_INTERVAL)
             {
-                self.maps = read_proc_maps();
-                self.last_maps_refresh = Some(Instant::now());
-            } else {
                 return None;
             }
+
+            self.last_maps_refresh = Some(Instant::now());
+            let new_maps = read_proc_maps();
+
+            if new_maps.is_empty() {
+                return None;
+            }
+
+            self.maps = new_maps;
         }
 
         Some(ResolvedFrame::resolve_all(return_address, self))
