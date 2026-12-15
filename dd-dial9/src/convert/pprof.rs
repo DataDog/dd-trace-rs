@@ -85,14 +85,26 @@ pub(super) fn values_with_count(amount: i64, count: i64) -> Values {
     [amount, count]
 }
 
-/// Builds a numeric pprof label with no string component or unit.
-pub(super) fn num_label(key: &str, num: i64) -> api::Label<'_> {
+/// Builds a numeric pprof label with a non-empty `unit`.
+///
+/// If `num` can meaningfully be `0` (e.g. ids), `unit` must be non-empty, because pprof's proto3
+/// wire format omits default `0` fields, so a numeric label with a zero value and an empty unit is
+/// indistinguishable from an unset label. The latter being dropped by `google/pprof`.
+pub(super) fn num_label<'a>(key: &'a str, num: i64, unit: &'a str) -> api::Label<'a> {
+    debug_assert!(!unit.is_empty(), "num_label requires a non-empty unit");
+
     api::Label {
         key,
         str: "",
         num,
-        num_unit: "",
+        num_unit: unit,
     }
+}
+
+/// Builds a numeric pprof label carrying an identifier.
+pub(super) fn id_label(key: &str, num: i64) -> api::Label<'_> {
+    // See [num_label] for why we use a unit.
+    num_label(key, num, "id")
 }
 
 /// Builds a string pprof label.
@@ -185,15 +197,15 @@ pub(super) fn wake_labels(
     waking_worker: WorkerId,
 ) -> [api::Label<'static>; 3] {
     [
-        num_label(
+        id_label(
             LABEL_TASK_ID,
             i64::try_from(woken_task_id).unwrap_or(i64::MAX),
         ),
-        num_label(
+        id_label(
             LABEL_WAKER_TASK_ID,
             i64::try_from(waker_task_id).unwrap_or(i64::MAX),
         ),
-        num_label(
+        id_label(
             LABEL_WAKING_WORKER,
             i64::try_from(waking_worker).unwrap_or(i64::MAX),
         ),
@@ -269,6 +281,30 @@ mod tests {
         // No `state` label → the backend emits the `wake` point event type, which the UI renders
         // as a point-in-time diamond.
         assert!(labels.iter().all(|l| l.key != LABEL_STATE));
+
+        // Zero-valued IDs (runtime wakes, worker 0) carry a non-empty unit so pprof decoders
+        // preserve `0` rather than dropping the label or decoding it as an empty string.
+        let zero_labels = wake_labels(TaskId::from(9), TaskId::from(0), WorkerId::from(0));
+        for label in &zero_labels {
+            assert_eq!(label.num_unit, "id");
+            assert_eq!(label.str, "");
+        }
+        assert_eq!(
+            zero_labels
+                .iter()
+                .find(|l| l.key == LABEL_WAKER_TASK_ID)
+                .unwrap()
+                .num,
+            0
+        );
+        assert_eq!(
+            zero_labels
+                .iter()
+                .find(|l| l.key == LABEL_WAKING_WORKER)
+                .unwrap()
+                .num,
+            0
+        );
 
         // Ids above i64::MAX saturate to i64::MAX rather than wrapping negative.
         let clamped = wake_labels(
