@@ -291,7 +291,7 @@ mod tests {
                 "http://g:2/v1/logs",
             ),
             // A generic endpoint already ending in a signal path is still a base:
-            // the path is appended again, per the spec (like dd-trace-go).
+            // the path is appended again.
             (
                 "http/protobuf",
                 "",
