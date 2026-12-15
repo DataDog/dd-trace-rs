@@ -173,8 +173,6 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
     }
 }
 
-/// The setting that keeps SCA, when enabled, from working: it relies on
-/// the dependencies reported through telemetry.
 /// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
 fn apply_otel_sdk_disabled_to_tracing(
     mut enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -197,6 +195,8 @@ fn warn_if_overridden_by_otel_sdk_disabled(signal_enabled: &ConfigItem<bool>) {
     }
 }
 
+/// The setting that keeps SCA, when enabled, from working: it relies on
+/// the dependencies reported through telemetry.
 fn sca_disabled_by(config: &Config) -> Option<&'static str> {
     if config.appsec_sca_enabled() != Some(true) {
         None
@@ -5040,6 +5040,22 @@ mod tests {
     fn test_dd_trace_enabled_takes_precedence_over_otel_sdk_disabled() {
         let config =
             config_from_env(&[("OTEL_SDK_DISABLED", "true"), ("DD_TRACE_ENABLED", "true")]);
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn test_set_enabled_true_takes_precedence_over_otel_sdk_disabled() {
+        let mut builder = Config::builder_with_sources(&{
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("OTEL_SDK_DISABLED", "true")],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            sources
+        });
+        builder.set_enabled(true);
+        let config = builder.build();
+        assert!(config.otel_sdk_disabled());
         assert!(config.enabled());
     }
 
