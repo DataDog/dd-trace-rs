@@ -1,0 +1,13 @@
+_v: 1
+name: datadog-aws-sqs
+display_name: Amazon SQS
+description: Instruments AWS SDK for Rust Amazon SQS operations, propagating trace context on sends and linking received messages
+  to producer contexts.
+packages:
+- name: aws-sdk-sqs
+category:
+- messaging.consumer
+- messaging.producer
+systems:
+- aws.sqs
+creation_date: '2026-09-18'

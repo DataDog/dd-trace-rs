@@ -1,0 +1,12 @@
+_v: 1
+name: datadog-aws-sns
+display_name: Amazon SNS
+description: Instruments AWS SDK for Rust Amazon SNS operations, creating client spans and propagating trace context through
+  Publish and PublishBatch message attributes.
+packages:
+- name: aws-sdk-sns
+category:
+- messaging.producer
+systems:
+- aws.sns
+creation_date: 2026-09-18
