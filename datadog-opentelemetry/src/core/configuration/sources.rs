@@ -43,6 +43,25 @@ pub trait ConfigParser {
     fn parse(cfg: &str) -> Result<Self::Parsed, Self::ParseError>;
 }
 
+/// Parses a boolean following the OpenTelemetry rules: only a case-insensitive `true` is true.
+pub struct OtelBooleanFlag;
+
+impl ConfigParser for OtelBooleanFlag {
+    type Parsed = bool;
+
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<Self::Parsed, Self::ParseError> {
+        if cfg.eq_ignore_ascii_case("true") {
+            Ok(true)
+        } else if cfg.is_empty() || cfg.eq_ignore_ascii_case("false") {
+            Ok(false)
+        } else {
+            Err(format!("failed to parse configuration value {cfg} as an OpenTelemetry boolean. Allowed values are true/false, case-insensitive"))
+        }
+    }
+}
+
 pub struct BooleanFlag;
 
 impl ConfigParser for BooleanFlag {
