@@ -209,8 +209,8 @@ impl Symbolizer {
                 return None;
             }
 
-            self.last_maps_refresh = Some(Instant::now());
             let new_maps = read_proc_maps();
+            self.last_maps_refresh = Some(Instant::now());
 
             if new_maps.is_empty() {
                 return None;
