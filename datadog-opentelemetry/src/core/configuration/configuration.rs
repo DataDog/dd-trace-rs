@@ -2983,7 +2983,7 @@ impl ConfigBuilder {
 
     /// Enable or disable OpenTelemetry metrics export.
     ///
-    /// **Default**: `false`
+    /// **Default**: `true`
     ///
     /// Env variable: `DD_METRICS_OTEL_ENABLED`. `OTEL_SDK_DISABLED=true` overrides it.
     pub fn set_metrics_otel_enabled(&mut self, enabled: bool) -> &mut Self {
