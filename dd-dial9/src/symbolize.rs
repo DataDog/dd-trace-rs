@@ -152,7 +152,13 @@ impl Symbolizer {
     /// A symbolizer starting from the given maps, with an empty cache and no refresh yet.
     fn with_maps(maps: Vec<MapsEntry>) -> Self {
         Self {
-            blazesym: blazesym::symbolize::Symbolizer::new(),
+            // Disable auto-reload for in-process self-symbolization.
+            // The running process keeps executing its originally mapped inodes even if binaries are
+            // replaced or unlinked on disk, so reloading would either mismatch offsets against a
+            // newer binary or fail with ENOENT, and would otherwise stat() on every cache miss.
+            blazesym: blazesym::symbolize::Symbolizer::builder()
+                .enable_auto_reload(false)
+                .build(),
             maps,
             last_maps_refresh: None,
             cache: HashMap::new(),
