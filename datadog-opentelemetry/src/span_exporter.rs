@@ -368,6 +368,9 @@ fn build_trace_exporter(
         .set_language_interpreter("rustc")
         .set_service(&config.service())
         .set_output_format(TraceExporterOutputFormat::V04)
+        // `BasicRuntime` has no fork hooks: libdatadog's default (`true`) would only log a
+        // warning for every worker the exporter spawns.
+        .set_restart_after_fork(false)
         .enable_health_metrics()
         .enable_agent_rates_payload_version();
 
@@ -572,10 +575,35 @@ fn log_trace_exporter_error(e: &TraceExporterError) {
 #[cfg(test)]
 mod tests {
     use crate::{
-        core::log::test_capture::capture_at, log::LevelFilter,
-        span_exporter::log_trace_exporter_error,
+        configuration::Config,
+        core::log::test_capture::{capture, capture_at},
+        log::LevelFilter,
+        span_exporter::{build_shared_runtime, build_trace_exporter, log_trace_exporter_error},
     };
     use libdd_data_pipeline::trace_exporter::error::{InternalErrorKind, TraceExporterError};
+    use std::time::Duration;
+
+    #[test]
+    fn building_the_exporter_does_not_warn_about_fork_hooks() {
+        let config = Config::builder().build();
+        let runtime = build_shared_runtime().expect("runtime");
+
+        let events = capture(|| {
+            let exporter = build_trace_exporter(&config, &runtime).expect("exporter");
+            let _ = exporter.shutdown(Some(Duration::from_secs(1)));
+        });
+
+        // The exporter runs on `BasicRuntime`, which has no fork hooks, so asking it to restart
+        // workers after a fork only logs a warning for every worker it spawns: the agent info
+        // fetcher and telemetry here, three warnings in all before this was set. One remains:
+        // libdatadog's DogStatsD sink (health metrics) asks for fork hooks whatever the builder
+        // says, which has to be fixed there.
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| event.message.contains("restart_on_fork"))
+            .collect();
+        assert!(warnings.len() <= 1, "{warnings:?}");
+    }
 
     #[test]
     fn export_errors_reach_non_otel_tracing_layers_while_suppressed() {
