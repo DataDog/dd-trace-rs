@@ -53,7 +53,7 @@ use libdd_profiling::{api, internal};
 use self::pprof::{
     FRAME_PARKED, FRAME_POLLING, FRAME_SCHED_DELAY, LABEL_STATE, LABEL_TASK_ID, LABEL_THREAD_NAME,
     SAMPLE_SLOTS, STATE_PARKED, STATE_POLLING, STATE_SCHED_DELAY, Values, WorkerLaneBuf,
-    epoch_ns_to_system_time, num_label, str_label, synthetic_location, values, wake_labels,
+    epoch_ns_to_system_time, id_label, str_label, synthetic_location, values, wake_labels,
     wake_leaf_frame, worker_lane_name,
 };
 
@@ -367,7 +367,7 @@ impl Dial9Profiler {
         let duration = i64::try_from(end_ns - poll.start_ns).unwrap_or(i64::MAX);
         let mut lane_buf = WorkerLaneBuf::default();
         let labels = [
-            num_label(
+            id_label(
                 LABEL_TASK_ID,
                 i64::try_from(poll.task_id).unwrap_or(i64::MAX),
             ),
