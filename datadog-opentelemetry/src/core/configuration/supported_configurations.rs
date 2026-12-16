@@ -69,6 +69,10 @@ pub(crate) enum SupportedConfigurations {
     OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
     OTEL_EXPORTER_OTLP_PROTOCOL,
     OTEL_EXPORTER_OTLP_TIMEOUT,
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+    OTEL_EXPORTER_OTLP_TRACES_HEADERS,
+    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
+    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
     OTEL_LOGS_EXPORTER,
     OTEL_METRICS_EXPORTER,
     OTEL_METRIC_EXPORT_INTERVAL,
@@ -77,6 +81,7 @@ pub(crate) enum SupportedConfigurations {
     OTEL_RESOURCE_ATTRIBUTES,
     OTEL_SDK_DISABLED,
     OTEL_SERVICE_NAME,
+    OTEL_TRACES_EXPORTER,
     _DD_TRACE_STATS_COMPUTATION_EXPERIMENTAL_CLIENT_OBFUSCATION_ENABLED,
 
     /// Used for testing purposes only
@@ -158,6 +163,10 @@ impl SupportedConfigurations {
             SupportedConfigurations::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT => "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
             SupportedConfigurations::OTEL_EXPORTER_OTLP_PROTOCOL => "OTEL_EXPORTER_OTLP_PROTOCOL",
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TIMEOUT => "OTEL_EXPORTER_OTLP_TIMEOUT",
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT => "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_HEADERS => "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL => "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT => "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
             SupportedConfigurations::OTEL_LOGS_EXPORTER => "OTEL_LOGS_EXPORTER",
             SupportedConfigurations::OTEL_METRICS_EXPORTER => "OTEL_METRICS_EXPORTER",
             SupportedConfigurations::OTEL_METRIC_EXPORT_INTERVAL => "OTEL_METRIC_EXPORT_INTERVAL",
@@ -166,6 +175,7 @@ impl SupportedConfigurations {
             SupportedConfigurations::OTEL_RESOURCE_ATTRIBUTES => "OTEL_RESOURCE_ATTRIBUTES",
             SupportedConfigurations::OTEL_SDK_DISABLED => "OTEL_SDK_DISABLED",
             SupportedConfigurations::OTEL_SERVICE_NAME => "OTEL_SERVICE_NAME",
+            SupportedConfigurations::OTEL_TRACES_EXPORTER => "OTEL_TRACES_EXPORTER",
             SupportedConfigurations::_DD_TRACE_STATS_COMPUTATION_EXPERIMENTAL_CLIENT_OBFUSCATION_ENABLED => "_DD_TRACE_STATS_COMPUTATION_EXPERIMENTAL_CLIENT_OBFUSCATION_ENABLED",
             #[cfg(test)]
             SupportedConfigurations::DD_COMPLEX_STRUCT => "DD_COMPLEX_STRUCT",
@@ -208,6 +218,7 @@ impl SupportedConfigurations {
                 | SupportedConfigurations::OTEL_EXPORTER_OTLP_HEADERS
                 | SupportedConfigurations::OTEL_EXPORTER_OTLP_LOGS_HEADERS
                 | SupportedConfigurations::OTEL_EXPORTER_OTLP_METRICS_HEADERS
+                | SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_HEADERS
         )
     }
 }
