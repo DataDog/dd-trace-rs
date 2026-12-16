@@ -71,7 +71,7 @@ Requires
 * [`tracing`](https://docs.rs/tracing/0.1.44/tracing/)
 
 ```rust ,no_run
-use opentelemetry::trace::TracerProvider;
+use datadog_opentelemetry::opentelemetry::trace::TracerProvider;
 use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -92,10 +92,7 @@ tracer_provider
 
 #### Opentelemetry trace API
 
-Requires
-
-* [`opentelemetry`](https://docs.rs/opentelemetry/0.33.0/opentelemetry/) with the `trace` feature
-  enabled
+This example uses the `opentelemetry` re-export of this crate, so it needs no other dependency.
 
 ```rust ,no_run
 use std::time::Duration;
@@ -105,8 +102,8 @@ let tracer_provider = datadog_opentelemetry::tracing().init();
 
 // Your code
 // Now use standard OpenTelemetry APIs
-use opentelemetry::global;
-use opentelemetry::trace::Tracer;
+use datadog_opentelemetry::opentelemetry::global;
+use datadog_opentelemetry::opentelemetry::trace::Tracer;
 
 let tracer = global::tracer("my-service");
 let span = tracer.start("my-operation");
@@ -123,8 +120,6 @@ tracer_provider
 Requires
 
 * the `metrics` feature of this crate to be enabled
-* [`opentelemetry`](https://docs.rs/opentelemetry/0.33.0/opentelemetry/) with the `metrics` feature
-  enabled
 * [`tokio`](https://docs.rs/tokio)
 
 The metrics provider MUST be initialized within a tokio context
@@ -134,9 +129,9 @@ The metrics provider MUST be initialized within a tokio context
 let meter_provider = datadog_opentelemetry::metrics().init();
 
 // Use standard OpenTelemetry Metrics APIs
-use opentelemetry::global;
-use opentelemetry::metrics::Counter;
-use opentelemetry::KeyValue;
+use datadog_opentelemetry::opentelemetry::global;
+use datadog_opentelemetry::opentelemetry::metrics::Counter;
+use datadog_opentelemetry::opentelemetry::KeyValue;
 
 let meter = global::meter("my-service");
 let counter: Counter<u64> = meter.u64_counter("requests").build();
@@ -214,8 +209,8 @@ processors or exporters added to the tracer provider only see this original flag
 * Global API
 
 ```rust ,no_run
-use opentelemetry::global;
-use opentelemetry::trace::{TraceContextExt, Tracer};
+use datadog_opentelemetry::opentelemetry::global;
+use datadog_opentelemetry::opentelemetry::trace::{TraceContextExt, Tracer};
 
 global::tracer("my-service").in_span("my-operation", |cx| {
     datadog_telemetry_api::set_sampling_decision(
@@ -228,8 +223,8 @@ global::tracer("my-service").in_span("my-operation", |cx| {
 * Local API
 
 ```rust ,no_run
+use datadog_opentelemetry::opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 use datadog_telemetry_api::DatadogTelemetryApi;
-use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 
 let datadog_opentelemetry::TracingComponents {
     tracer_provider,
@@ -349,7 +344,7 @@ library
 ```rust
 #[derive(Debug)]
 struct MySpanProcessor;
-impl opentelemetry_sdk::trace::SpanProcessor for MySpanProcessor { ... }
+impl datadog_opentelemetry::opentelemetry_sdk::trace::SpanProcessor for MySpanProcessor { ... }
 
 // Custom otel tracer sdk options
 datadog_opentelemetry::tracing()
