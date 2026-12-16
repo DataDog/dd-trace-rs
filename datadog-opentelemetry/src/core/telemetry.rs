@@ -337,6 +337,9 @@ fn make_telemetry_worker(
                 telemetry_heartbeat_interval: Duration::from_secs_f64(
                     config.telemetry_heartbeat_interval(),
                 ),
+                telemetry_extended_heartbeat_interval: Duration::from_secs_f64(
+                    config.telemetry_extended_heartbeat_interval(),
+                ),
                 ..Default::default()
             });
         let inst = telemetry_session::sessions_from_runtime_id(config.runtime_id());
