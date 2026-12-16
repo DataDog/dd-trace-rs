@@ -132,7 +132,7 @@ pub struct Dial9Profiler {
     /// Interned `spawn_loc` strings seen across segments. Cardinality is bounded by the number of
     /// spawn call sites in the binary, so keeping them here avoids allocating a `String` per poll.
     spawn_locs: HashSet<Rc<str>>,
-    /// Epoch-nanosecond range spanned by the timestamped samples added so far, tracked so we can
+    /// Epoch-nanosecond range covered by the timestamped samples added so far, tracked so we can
     /// build a window `[start, end]` at serialization time.
     epoch_range: Option<(i64, i64)>,
     /// Cached layouts for the event types this converter handles, resolved once on first sight.
@@ -165,8 +165,8 @@ impl Dial9Profiler {
         &self.counters
     }
 
-    /// The trace-time span of the current upload window, in seconds (from the earliest to the
-    /// latest timestamped sample). Used to scale short-run diagnostics to a full window.
+    /// The trace-time span of the current upload window, in seconds (from the earliest interval
+    /// start to the latest sample end). Used to scale short-run diagnostics to a full window.
     pub(crate) fn window_span_secs(&self) -> Option<f64> {
         self.epoch_range
             .map(|(start, end)| end.abs_diff(start) as f64 / 1e9)
@@ -359,7 +359,7 @@ impl Dial9Profiler {
         ];
 
         let locations = synthetic_location(poll.spawn_loc.as_deref().unwrap_or(FRAME_POLLING));
-        self.add_sample(end_ns, locations, &values(duration), labels)?;
+        self.add_sample(poll.start_ns, end_ns, locations, &values(duration), labels)?;
         self.counters.poll_samples += 1;
 
         Ok(())
@@ -405,6 +405,7 @@ impl Dial9Profiler {
             ];
 
             self.add_sample(
+                start_ns,
                 park_end_ns,
                 synthetic_location(FRAME_PARKED),
                 &values(duration),
@@ -424,6 +425,7 @@ impl Dial9Profiler {
         ];
 
         self.add_sample(
+            park_end_ns,
             end_ns,
             synthetic_location(FRAME_SCHED_DELAY),
             &values(sched_wait_i64),
@@ -454,6 +456,7 @@ impl Dial9Profiler {
 
         self.add_sample(
             timestamp_ns,
+            timestamp_ns,
             locations,
             &values(1),
             wake_labels(woken_task_id, waker_task_id, worker),
@@ -465,16 +468,21 @@ impl Dial9Profiler {
 
     /// Adds one pprof sample with the given locations, values, and labels. Attaches the timeline
     /// timestamp derived from the monotonic clock (when a clock anchor is available).
+    ///
+    /// Extend the [`epoch_range`](Self::epoch_range), range of the profile to ensure it includes
+    /// `[start, end]`, if required.
     fn add_sample<'a, 'b>(
         &mut self,
-        monotonic_ns: u64,
+        start_ns: u64,
+        end_ns: u64,
         locations: Vec<api::Location<'a>>,
         values: &Values,
         labels: impl IntoIterator<Item = api::Label<'b>>,
     ) -> anyhow::Result<()> {
-        let timestamp = self
+        let epoch = self
             .clock
-            .and_then(|clock| NonZeroI64::new(clock.to_epoch_ns(monotonic_ns)));
+            .map(|clock| (clock.to_epoch_ns(start_ns), clock.to_epoch_ns(end_ns)));
+        let timestamp = epoch.and_then(|(_, end)| NonZeroI64::new(end));
 
         let sample = api::Sample {
             locations,
@@ -484,16 +492,19 @@ impl Dial9Profiler {
 
         self.profile.try_add_sample(sample, timestamp)?;
 
-        match timestamp {
-            Some(ts) => {
-                let ts = ts.get();
+        match (epoch, timestamp) {
+            (Some((start, _)), Some(end)) => {
+                let end = end.get();
+                let (start, end) = (start.min(end), start.max(end));
                 self.epoch_range = Some(
                     self.epoch_range
-                        .map(|(min, max)| (min.min(ts), max.max(ts)))
-                        .unwrap_or((ts, ts)),
+                        .map(|(min, max)| (min.min(start), max.max(end)))
+                        .unwrap_or((start, end)),
                 );
             }
-            None => self.counters.untimestamped_samples += 1,
+            // No clock anchor, or an end timestamp of exactly epoch 0: the sample is untimestamped
+            // (as before) and contributes nothing to the window.
+            _ => self.counters.untimestamped_samples += 1,
         }
         self.counters.samples += 1;
 
@@ -933,6 +944,28 @@ mod tests {
     }
 
     #[test]
+    fn a_single_interval_serializes_as_a_window_covering_it() {
+        // The window tracks interval starts as well as ends: a single poll from 100 to 250 must
+        // serialize as [100, 250] with a nonzero duration, not as the empty [250, 250] that
+        // tracking ends alone would produce (which excludes the entire recorded interval).
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+            },
+        );
+        profiler.finish_poll(worker, 250).unwrap();
+
+        let encoded = profiler.serialize().unwrap();
+        assert_eq!(system_time_ns(encoded.start), anchored(100));
+        assert_eq!(system_time_ns(encoded.end), anchored(250));
+    }
+
+    #[test]
     fn poll_end_without_start_is_ignored() {
         let mut profiler = anchored_profiler();
         profiler.finish_poll(WorkerId::from(3u64), 500).unwrap();
@@ -1037,10 +1070,11 @@ mod tests {
 
         // Two intervals tiling [1000, 4000]: the park ends 500ns early at 3500 (duration 2500),
         // and the kernel scheduling delay runs [3500, 4000]. They partition the span rather than
-        // overlapping, so the lane never stacks two bars over the same instant.
+        // overlapping, so the lane never stacks two bars over the same instant. The window spans
+        // the whole tiling, from the park's start at 1000 to the delay's end at 4000.
         assert_eq!(
             profiler.epoch_range,
-            Some((anchored(3_500), anchored(4_000)))
+            Some((anchored(1_000), anchored(4_000)))
         );
         assert!(profiler.pending_parks.is_empty());
         assert_eq!(
@@ -1067,8 +1101,8 @@ mod tests {
 
             assert_eq!(
                 profiler.epoch_range,
-                Some((anchored(4_000), anchored(4_000))),
-                "one sample, the park, ending at the unpark ({sched_wait:?})"
+                Some((anchored(1_000), anchored(4_000))),
+                "one sample, the park, covering [1000, 4000] ({sched_wait:?})"
             );
             assert_eq!(
                 *profiler.counters(),
@@ -1092,10 +1126,11 @@ mod tests {
         profiler.finish_park(worker, 1_200, Some(5_000)).unwrap();
 
         // The delay swallows the whole span, leaving a zero-length park that is dropped rather
-        // than emitted as a sample the backend would skip anyway.
+        // than emitted as a sample the backend would skip anyway. The surviving delay interval is
+        // [1000, 1200], so the window covers it from start to end.
         assert_eq!(
             profiler.epoch_range,
-            Some((anchored(1_200), anchored(1_200)))
+            Some((anchored(1_000), anchored(1_200)))
         );
         assert_eq!(
             *profiler.counters(),
@@ -1119,7 +1154,7 @@ mod tests {
 
         assert_eq!(
             profiler.epoch_range,
-            Some((anchored(3_500), anchored(4_000)))
+            Some((anchored(1_000), anchored(4_000)))
         );
     }
 
@@ -1140,7 +1175,11 @@ mod tests {
 
         add_event(&mut profiler, poll_end_event(250, 1));
         let encoded = profiler.serialize().unwrap();
-        assert_eq!(system_time_ns(encoded.start), anchored(250));
+        assert_eq!(
+            system_time_ns(encoded.start),
+            anchored(100),
+            "window starts at the interval's start"
+        );
         assert_eq!(system_time_ns(encoded.end), anchored(250));
         let profile = decode_pprof(&encoded);
         assert_eq!(profile.samples.len(), 1);
@@ -1199,8 +1238,8 @@ mod tests {
         let encoded = profiler.serialize().unwrap();
         assert_eq!(
             system_time_ns(encoded.start),
-            anchored(4_000),
-            "sample positioned at the interval end"
+            anchored(1_000),
+            "window starts at the interval's start"
         );
         assert_eq!(system_time_ns(encoded.end), anchored(4_000));
         let profile = decode_pprof(&encoded);
@@ -1209,10 +1248,11 @@ mod tests {
     }
 
     #[test]
-    fn profile_window_spans_the_sample_epoch_range() {
-        // The profile's [start, end] must come from the samples' epoch timestamps, not the
-        // wall-clock time of serialization — otherwise the backend clips the timeline and renders
-        // nothing. With the anchor below, monotonic ns map directly to epoch ns.
+    fn profile_window_spans_the_represented_activity() {
+        // The profile's [start, end] must cover the activity the samples represent — interval
+        // starts through interval ends — and must come from the samples' epoch timestamps rather
+        // than the wall-clock time of serialization, otherwise the backend clips the timeline and
+        // renders nothing. With the anchor below, monotonic ns map directly to epoch ns.
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
         profiler.pending_parks.insert(worker, 100);
@@ -1220,18 +1260,18 @@ mod tests {
         profiler.pending_parks.insert(worker, 2_000);
         profiler.finish_park(worker, 2_500, None).unwrap();
 
-        assert_eq!(profiler.window_span_secs(), Some(1_500.0 / 1e9));
+        assert_eq!(profiler.window_span_secs(), Some(2_400.0 / 1e9));
 
         let encoded = profiler.serialize().unwrap();
         assert_eq!(
             system_time_ns(encoded.start),
-            anchored(1_000),
-            "start = earliest sample"
+            anchored(100),
+            "start = earliest interval start"
         );
         assert_eq!(
             system_time_ns(encoded.end),
             anchored(2_500),
-            "end = latest sample"
+            "end = latest interval end"
         );
     }
 
@@ -1316,9 +1356,11 @@ mod tests {
             &mut profiler,
             unpark_event_with_sched_wait(2_000, 2, 42, None),
         );
+        // The wake sits inside the park interval, whose start at 1000 widens the window's lower
+        // bound beyond the wake's own end timestamp.
         assert_eq!(
             profiler.epoch_range,
-            Some((anchored(1_050), anchored(2_000)))
+            Some((anchored(1_000), anchored(2_000)))
         );
         assert_eq!(profiler.counters().samples, 2);
 
@@ -1365,15 +1407,15 @@ mod tests {
         profiler.pending_parks.insert(worker, 100);
         profiler.finish_park(worker, 150, None).unwrap();
         let a = profiler.serialize().unwrap();
-        assert_eq!(system_time_ns(a.start), anchored(150));
+        assert_eq!(system_time_ns(a.start), anchored(100));
 
         profiler.pending_parks.insert(worker, 200);
         profiler.finish_park(worker, 250, None).unwrap();
         let b = profiler.serialize().unwrap();
         assert_eq!(
             system_time_ns(b.start),
-            anchored(250),
-            "upload B starts at its own first sample"
+            anchored(200),
+            "upload B starts at its own first interval's start"
         );
         assert_eq!(
             system_time_ns(b.end),
