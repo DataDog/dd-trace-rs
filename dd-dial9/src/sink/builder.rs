@@ -406,19 +406,33 @@ mod tests {
 
     #[test]
     fn default_budget_is_scaled_to_flush_period() {
-        let defaults = GroupingConfig::default();
         let resolved = agent_builder("http://127.0.0.1:9")
             .flush_period(Duration::from_secs(60))
             .budget_period(Duration::from_secs(5))
             .resolve()
             .expect("default budget must resolve");
 
-        let expected = GroupingConfig::scale_to_upload_window(
-            defaults.budget_bytes.unwrap(),
-            resolved.grouping_config.budget_period_ns,
-            Duration::from_secs(60),
+        // 128 MiB * 5 s / 60 s = 11_184_810 bytes.
+        assert_eq!(
+            resolved.grouping_config.budget_bytes,
+            NonZeroU32::new(11_184_810)
         );
-        assert_eq!(resolved.grouping_config.budget_bytes, Some(expected));
+    }
+
+    #[test]
+    fn flush_period_at_or_below_budget_period_leaves_budget_unscaled() {
+        for flush in [Duration::from_secs(5), Duration::from_secs(2)] {
+            let resolved = agent_builder("http://127.0.0.1:9")
+                .flush_period(flush)
+                .budget_period(Duration::from_secs(5))
+                .budget_bytes(12_000)
+                .resolve()
+                .expect("must resolve");
+            assert_eq!(
+                resolved.grouping_config.budget_bytes,
+                NonZeroU32::new(12_000)
+            );
+        }
     }
 
     #[test]
@@ -586,5 +600,37 @@ mod tests {
         let (pid, nanos) = id.split_once('-').expect("pid-nanos shape");
         assert!(u64::from_str_radix(pid, 16).is_ok());
         assert!(u64::from_str_radix(nanos, 16).is_ok());
+    }
+
+    #[test]
+    fn invalid_tag_values_fail_resolve() {
+        let empty_svc = Dial9UploaderBuilder::new()
+            .service("")
+            .resolve()
+            .err()
+            .expect("empty service tag must be rejected");
+        assert!(empty_svc.to_string().contains("invalid `service` tag"));
+
+        let bad_env = agent_builder("http://127.0.0.1:9")
+            .env("x:")
+            .resolve()
+            .err()
+            .expect("colon-terminated env tag must be rejected");
+        assert!(bad_env.to_string().contains("invalid `env` tag"));
+    }
+
+    #[test]
+    #[cfg(feature = "stack-traces")]
+    fn stack_traces_knob_propagates_to_resolved_config() {
+        let default = agent_builder("http://127.0.0.1:9")
+            .resolve()
+            .expect("default must resolve");
+        assert!(!default.stack_traces);
+
+        let enabled = agent_builder("http://127.0.0.1:9")
+            .stack_traces(true)
+            .resolve()
+            .expect("stack_traces(true) must resolve");
+        assert!(enabled.stack_traces);
     }
 }
