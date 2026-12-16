@@ -115,29 +115,31 @@ impl Dial9UploaderBuilder {
     }
 
     /// Sets how long shutdown waits for the uploader thread to drain and flush before detaching it
-    /// (default: 5 s).
+    /// (default: 5 s; zero detaches immediately).
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
         self
     }
 
     /// Sets the grouping bucket width (default: 1 ms; see [`GroupingConfig::bucket_period`]).
-    /// Must be greater than zero.
+    /// Another way to look at it is as a sampling period once grouping is on. Must be greater than
+    /// zero.
     pub fn grouping_period(mut self, period: Duration) -> Self {
         self.grouping_period = Some(period);
         self
     }
 
     /// Sets the duration threshold below which events are grouped once the budget is consumed
-    /// (default: 1 ms; see [`GroupingConfig::grouping_duration_threshold`]). Another way to look at
-    /// it is as a sampling period once grouping is on. Must be greater than zero.
+    /// (default: 1 ms; see [`GroupingConfig::grouping_duration_threshold`]). Must be greater than
+    /// zero.
     pub fn grouping_threshold(mut self, threshold: Duration) -> Self {
         self.grouping_threshold = Some(threshold);
         self
     }
 
-    /// Sets the unscaled per-upload-window event-size budget in bytes. Normally calibrated against
-    /// libdatadog's compressed-profile cap. Override only for experimentation or exceptional
+    /// Sets the unscaled per-upload-window event-size budget in bytes (default: 128 MiB). Scaled
+    /// down by `budget_period / flush_period` for each budget period. Normally calibrated against
+    /// libdatadog's compressed-profile cap; override only for experimentation or exceptional
     /// workloads. Must be greater than zero.
     pub fn budget_bytes(mut self, bytes: u32) -> Self {
         self.budget_bytes = Some(bytes);
@@ -151,8 +153,8 @@ impl Dial9UploaderBuilder {
         self
     }
 
-    /// Disables budget-driven grouping so every event is emitted individually. Overrides
-    /// [`grouping_period`](Self::grouping_period),
+    /// Disables budget-driven grouping (wake coalescing remains active, as it is orthogonal to the
+    /// budget). Overrides [`grouping_period`](Self::grouping_period),
     /// [`grouping_threshold`](Self::grouping_threshold), [`budget_bytes`](Self::budget_bytes),
     /// and [`budget_period`](Self::budget_period).
     pub fn without_grouping(mut self) -> Self {
