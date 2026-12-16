@@ -9,28 +9,10 @@
 ))]
 use opentelemetry_sdk::Resource;
 
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
 use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
-pub(crate) const DEFAULT_OTLP_GRPC_PORT: u16 = 4317;
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
-pub(crate) const DEFAULT_OTLP_HTTP_PORT: u16 = 4318;
+const DEFAULT_OTLP_GRPC_PORT: u16 = 4317;
+const DEFAULT_OTLP_HTTP_PORT: u16 = 4318;
 
 /// Builds the OpenTelemetry Resource by merging Datadog config with provided resource.
 ///
@@ -128,12 +110,6 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
 
 /// Per the OTLP spec, only a base endpoint (generic `OTEL_EXPORTER_OTLP_ENDPOINT` or the default)
 /// gets the signal path appended, and only over HTTP. Signal-specific endpoints are used as-is.
-#[cfg(any(
-    feature = "metrics-grpc",
-    feature = "metrics-http",
-    feature = "logs-grpc",
-    feature = "logs-http"
-))]
 fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> String {
     match protocol {
         OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
@@ -166,20 +142,8 @@ pub(crate) fn get_otlp_metrics_endpoint(
         return Ok(append_http_signal_path(endpoint, protocol, "/v1/metrics"));
     }
 
-    let agent_url = config.trace_agent_url();
-    let host = agent_url
-        .parse::<hyper::http::Uri>()
-        .ok()
-        .and_then(|url| url.host().map(|h| h.to_string()))
-        .unwrap_or_else(|| "localhost".to_string());
-
-    let port = match protocol {
-        OtlpProtocol::Grpc => DEFAULT_OTLP_GRPC_PORT,
-        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
-    };
-
     Ok(append_http_signal_path(
-        &format!("http://{host}:{port}"),
+        &default_otlp_endpoint(config, protocol),
         protocol,
         "/v1/metrics",
     ))
@@ -217,20 +181,8 @@ pub(crate) fn get_otlp_logs_endpoint(
         return Ok(append_http_signal_path(endpoint, protocol, "/v1/logs"));
     }
 
-    let agent_url = config.trace_agent_url();
-    let host = agent_url
-        .parse::<hyper::http::Uri>()
-        .ok()
-        .and_then(|url| url.host().map(|h| h.to_string()))
-        .unwrap_or_else(|| "localhost".to_string());
-
-    let port = match protocol {
-        OtlpProtocol::Grpc => DEFAULT_OTLP_GRPC_PORT,
-        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
-    };
-
     Ok(append_http_signal_path(
-        &format!("http://{host}:{port}"),
+        &default_otlp_endpoint(config, protocol),
         protocol,
         "/v1/logs",
     ))
@@ -243,6 +195,168 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
         return timeout;
     }
     config.otlp_timeout()
+}
+
+/// The agent host with the default OTLP port of `protocol`.
+fn default_otlp_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
+    let host = config
+        .trace_agent_url()
+        .parse::<hyper::http::Uri>()
+        .ok()
+        .and_then(|url| url.host().map(|h| h.to_string()))
+        .unwrap_or_else(|| "localhost".to_string());
+    let port = match protocol {
+        OtlpProtocol::Grpc => DEFAULT_OTLP_GRPC_PORT,
+        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => DEFAULT_OTLP_HTTP_PORT,
+    };
+    format!("http://{host}:{port}")
+}
+
+/// OTLP trace export settings, with the same signal > generic > default precedence as metrics and
+/// logs.
+#[allow(dead_code)] // used by the trace export, not wired yet
+pub(crate) mod traces {
+    use std::time::Duration;
+
+    use percent_encoding::percent_decode_str;
+
+    use super::{append_http_signal_path, default_otlp_endpoint};
+    use crate::{configuration::OtlpProtocol, core::configuration::Config};
+
+    /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
+    /// (empty or only unsupported entries) leaves the native export in place.
+    pub(crate) fn enabled(config: &Config) -> bool {
+        let has = |name: &str| {
+            config
+                .otel_traces_exporter()
+                .split(',')
+                .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
+        };
+        has("otlp") && !has("none")
+    }
+
+    pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
+        config
+            .otlp_traces_protocol()
+            .or_else(|| config.otlp_protocol())
+            .unwrap_or(OtlpProtocol::HttpProtobuf)
+    }
+
+    pub(crate) fn endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
+        let endpoint = config.otlp_traces_endpoint();
+        if !endpoint.is_empty() {
+            return endpoint.to_string();
+        }
+        let base = match config.otlp_endpoint() {
+            "" => default_otlp_endpoint(config, protocol),
+            generic => generic.to_string(),
+        };
+        append_http_signal_path(&base, protocol, "/v1/traces")
+    }
+
+    pub(crate) fn timeout(config: &Config) -> Duration {
+        let ms = [config.otlp_traces_timeout(), config.otlp_timeout()]
+            .into_iter()
+            .find(|ms| *ms != 0);
+        Duration::from_millis(ms.unwrap_or(10_000).into())
+    }
+
+    /// The signal headers if set, else the generic ones: `k1=v1,k2=v2` with percent-encoded
+    /// values. Malformed entries are skipped.
+    pub(crate) fn headers(config: &Config) -> Vec<(String, String)> {
+        let headers = Some(config.otlp_traces_headers())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| config.otlp_headers());
+        headers
+            .split(',')
+            .filter_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                let key = key.trim();
+                let value = percent_decode_str(value.trim()).decode_utf8_lossy();
+                (!key.is_empty()).then(|| (key.to_string(), value.into_owned()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod traces_tests {
+    use super::*;
+
+    fn config(env: &str) -> Config {
+        let vars: Vec<_> = env
+            .split_whitespace()
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        Config::from_env_vars(&vars)
+    }
+
+    #[test]
+    fn traces_endpoint_and_protocol() {
+        // (env, expected endpoint, expected protocol)
+        for (env, endpoint, protocol) in [
+            ("", "http://localhost:4318/v1/traces", "http/protobuf"),
+            ("DD_TRACE_AGENT_URL=http://agent:8126", "http://agent:4318/v1/traces", "http/protobuf"),
+            // The signal variable wins and is used as-is.
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://s:1/x OTEL_EXPORTER_OTLP_ENDPOINT=http://g:2", "http://s:1/x", "http/protobuf"),
+            // The generic endpoint is a base: the suffix is appended and the base path is kept.
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318/otel", "http://c:4318/otel/v1/traces", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318/otel/", "http://c:4318/otel/v1/traces", "http/protobuf"),
+            // gRPC: no suffix, other default port; the signal protocol wins over the generic one.
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc OTEL_EXPORTER_OTLP_PROTOCOL=http/json", "http://localhost:4317", "grpc"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4317 OTEL_EXPORTER_OTLP_PROTOCOL=grpc", "http://c:4317", "grpc"),
+            // Empty values are unset.
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT= OTEL_EXPORTER_OTLP_TRACES_PROTOCOL= OTEL_EXPORTER_OTLP_ENDPOINT=http://g:2", "http://g:2/v1/traces", "http/protobuf"),
+        ] {
+            let config = config(env);
+            let got = traces::protocol(&config);
+            assert_eq!(got, protocol.parse().unwrap(), "{env}");
+            assert_eq!(traces::endpoint(&config, &got), endpoint, "{env}");
+        }
+    }
+
+    #[test]
+    fn traces_timeout_and_headers() {
+        let timeout = |env| traces::timeout(&config(env)).as_millis();
+        assert_eq!(timeout(""), 10_000);
+        assert_eq!(timeout("OTEL_EXPORTER_OTLP_TIMEOUT=2000"), 2000);
+        assert_eq!(
+            timeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT=1000 OTEL_EXPORTER_OTLP_TIMEOUT=2000"),
+            1000
+        );
+        // A signal timeout equal to the default still wins.
+        assert_eq!(
+            timeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT=10000 OTEL_EXPORTER_OTLP_TIMEOUT=2000"),
+            10_000
+        );
+
+        let headers = |env| traces::headers(&config(env));
+        let signal = "OTEL_EXPORTER_OTLP_TRACES_HEADERS=a=b%2Cc,k=x%20y,bad,=nokey OTEL_EXPORTER_OTLP_HEADERS=g=1";
+        assert_eq!(
+            headers(signal),
+            [("a".into(), "b,c".into()), ("k".into(), "x y".into())]
+        );
+        assert_eq!(
+            headers("OTEL_EXPORTER_OTLP_TRACES_HEADERS= OTEL_EXPORTER_OTLP_HEADERS=g=1"),
+            [("g".into(), "1".into())]
+        );
+    }
+
+    #[test]
+    fn traces_exporter_list() {
+        for (value, enabled) in [
+            ("otlp", true),
+            ("OTLP", true),
+            ("console,otlp", true),
+            ("none", false),
+            ("otlp,none", false),
+            ("", false),
+            ("invalid", false),
+        ] {
+            let env = format!("OTEL_TRACES_EXPORTER={value}");
+            assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
+        }
+    }
 }
 
 #[cfg(all(
