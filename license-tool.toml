@@ -1,6 +1,8 @@
 [overrides]
-# This crate is missing a repository URL in its metadata.
+# These crates are missing a repository URL in their metadata.
 "crunchy" = { origin = "https://github.com/AtheMathmo/crunchy" }
+"value-bag-serde1" = { origin = "https://github.com/sval-rs/value-bag" }
+"value-bag-sval2" = { origin = "https://github.com/sval-rs/value-bag" }
 
 # This crate is tagged incorrectly in its metadata.
 # https://github.com/pluots/stringmetrics/blob/v2.2.2/LICENSE

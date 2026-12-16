@@ -1224,6 +1224,29 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
 impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
 impl_config_value_provider!(option: String, f64, bool);
 
+const AGENTLESS_POLL_INTERVAL_DEFAULT_SECS: f64 = 30.0;
+const AGENTLESS_REQUEST_TIMEOUT_DEFAULT_SECS: f64 = 5.0;
+
+fn seconds_in_range(value: f64, max: f64, default: f64) -> std::time::Duration {
+    let secs = if value > 0.0 && value <= max {
+        value
+    } else {
+        default
+    };
+    std::time::Duration::from_secs_f64(secs)
+}
+
+/// Where the feature flags provider gets flag configurations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureFlagsSource {
+    /// Polled from the Datadog flag configuration CDN with `DD_API_KEY`.
+    Agentless,
+    /// Delivered by the Datadog Agent through Remote Config.
+    RemoteConfig,
+    /// No flag configuration is delivered.
+    Disabled,
+}
+
 #[derive(Clone)]
 /// Configuration for the Datadog Tracer
 ///
@@ -1393,6 +1416,25 @@ pub struct Config {
 
     /// Whether remote configuration is enabled
     remote_config_enabled: ConfigItem<bool>,
+
+    /// Feature flags kill switch
+    feature_flags_enabled: ConfigItem<bool>,
+    /// Where the feature flags provider gets flag configurations
+    feature_flags_configuration_source: ConfigItem<String>,
+    /// Base URL of a custom agentless flag configuration endpoint
+    feature_flags_agentless_base_url: ConfigItem<String>,
+    /// Agentless flag configuration poll interval (seconds)
+    feature_flags_agentless_poll_interval: ConfigItem<f64>,
+    /// Agentless flag configuration request timeout (seconds)
+    feature_flags_agentless_request_timeout: ConfigItem<f64>,
+    /// Datadog API key, used by agentless features
+    api_key: ConfigItem<String>,
+    /// Datadog site, used by agentless features
+    site: ConfigItem<String>,
+    /// Whether feature flag exposures are sent to Datadog
+    feature_flags_exposures_enabled: ConfigItem<bool>,
+    /// How long the feature flags provider waits for its first configuration (ms)
+    feature_flags_initialization_timeout_ms: ConfigItem<u32>,
 
     /// Interval by with remote configuration is polled (seconds)
     /// 5 seconds is the highest interval allowed by the spec
@@ -1654,6 +1696,23 @@ impl Config {
             wait_agent_info_ready: default.wait_agent_info_ready,
             extra_services_tracker: ExtraServicesTracker::new(),
             remote_config_enabled: cisu.update_bool(default.remote_config_enabled),
+            feature_flags_enabled: cisu.update_bool(default.feature_flags_enabled),
+            feature_flags_configuration_source: cisu
+                .update_non_empty_string(default.feature_flags_configuration_source, |s| {
+                    s.trim().to_ascii_lowercase()
+                }),
+            feature_flags_agentless_base_url: cisu
+                .update_non_empty_string(default.feature_flags_agentless_base_url, |s| s),
+            feature_flags_agentless_poll_interval: cisu
+                .update_parsed(default.feature_flags_agentless_poll_interval),
+            feature_flags_agentless_request_timeout: cisu
+                .update_parsed(default.feature_flags_agentless_request_timeout),
+            api_key: cisu.update_non_empty_string(default.api_key, |s| s),
+            site: cisu.update_non_empty_string(default.site, |s| s),
+            feature_flags_exposures_enabled: cisu
+                .update_bool(default.feature_flags_exposures_enabled),
+            feature_flags_initialization_timeout_ms: cisu
+                .update_parsed(default.feature_flags_initialization_timeout_ms),
             remote_config_poll_interval: cisu.update_parsed_with_transform::<f64, _>(
                 default.remote_config_poll_interval,
                 |interval: f64| interval.abs().min(RC_DEFAULT_POLL_INTERVAL),
@@ -1743,6 +1802,15 @@ impl Config {
             &self.trace_propagation_extract_first,
             &self.trace_baggage_tag_keys,
             &self.remote_config_enabled,
+            &self.feature_flags_enabled,
+            &self.feature_flags_configuration_source,
+            &self.feature_flags_agentless_base_url,
+            &self.feature_flags_agentless_poll_interval,
+            &self.feature_flags_agentless_request_timeout,
+            &self.api_key,
+            &self.site,
+            &self.feature_flags_exposures_enabled,
+            &self.feature_flags_initialization_timeout_ms,
             &self.remote_config_poll_interval,
             &self.datadog_tags_max_length,
             &self.otlp_endpoint,
@@ -2367,6 +2435,67 @@ impl Config {
         *self.remote_config_enabled.value()
     }
 
+    /// Where the feature flags provider gets flag configurations.
+    ///
+    /// `DD_FEATURE_FLAGS_CONFIGURATION_SOURCE` is `agentless` (the default) or
+    /// `remote_config`. `DD_FEATURE_FLAGS_ENABLED=false` or any other value
+    /// disables delivery.
+    pub fn feature_flags_source(&self) -> FeatureFlagsSource {
+        if !*self.feature_flags_enabled.value() {
+            return FeatureFlagsSource::Disabled;
+        }
+        match self.feature_flags_configuration_source.value().as_str() {
+            "agentless" => FeatureFlagsSource::Agentless,
+            "remote_config" => FeatureFlagsSource::RemoteConfig,
+            _ => FeatureFlagsSource::Disabled,
+        }
+    }
+
+    /// Base URL of a custom agentless flag configuration endpoint, if set
+    pub fn feature_flags_agentless_base_url(&self) -> Option<&str> {
+        Some(self.feature_flags_agentless_base_url.value().as_str()).filter(|s| !s.is_empty())
+    }
+
+    /// Agentless flag configuration poll interval. Values outside (0, 3600]
+    /// seconds fall back to the 30 second default instead of being clamped.
+    pub fn feature_flags_agentless_poll_interval(&self) -> std::time::Duration {
+        seconds_in_range(
+            *self.feature_flags_agentless_poll_interval.value(),
+            3600.0,
+            AGENTLESS_POLL_INTERVAL_DEFAULT_SECS,
+        )
+    }
+
+    /// Agentless flag configuration request timeout. Values outside (0, 300]
+    /// seconds fall back to the 5 second default instead of being clamped.
+    pub fn feature_flags_agentless_request_timeout(&self) -> std::time::Duration {
+        seconds_in_range(
+            *self.feature_flags_agentless_request_timeout.value(),
+            300.0,
+            AGENTLESS_REQUEST_TIMEOUT_DEFAULT_SECS,
+        )
+    }
+
+    /// Datadog API key, if set
+    pub fn api_key(&self) -> Option<&str> {
+        Some(self.api_key.value().as_str()).filter(|s| !s.is_empty())
+    }
+
+    /// Datadog site
+    pub fn site(&self) -> &str {
+        self.site.value()
+    }
+
+    /// Whether feature flag exposures are sent to Datadog
+    pub fn feature_flags_exposures_enabled(&self) -> bool {
+        *self.feature_flags_exposures_enabled.value()
+    }
+
+    /// How long the feature flags provider waits for its first configuration (ms)
+    pub fn feature_flags_initialization_timeout_ms(&self) -> u32 {
+        *self.feature_flags_initialization_timeout_ms.value()
+    }
+
     /// Get RC poll interval (seconds)
     pub fn remote_config_poll_interval(&self) -> f64 {
         *self.remote_config_poll_interval.value()
@@ -2466,6 +2595,32 @@ impl std::fmt::Debug for Config {
             .field("trace_baggage_tag_keys", &self.trace_baggage_tag_keys)
             .field("extra_services_tracker", &self.extra_services_tracker)
             .field("remote_config_enabled", &self.remote_config_enabled)
+            .field("feature_flags_enabled", &self.feature_flags_enabled)
+            .field(
+                "feature_flags_configuration_source",
+                &self.feature_flags_configuration_source,
+            )
+            .field(
+                "feature_flags_agentless_base_url",
+                &self.feature_flags_agentless_base_url,
+            )
+            .field(
+                "feature_flags_agentless_poll_interval",
+                &self.feature_flags_agentless_poll_interval,
+            )
+            .field(
+                "feature_flags_agentless_request_timeout",
+                &self.feature_flags_agentless_request_timeout,
+            )
+            .field("site", &self.site)
+            .field(
+                "feature_flags_exposures_enabled",
+                &self.feature_flags_exposures_enabled,
+            )
+            .field(
+                "feature_flags_initialization_timeout_ms",
+                &self.feature_flags_initialization_timeout_ms,
+            )
             .field(
                 "remote_config_poll_interval",
                 &self.remote_config_poll_interval,
@@ -2661,6 +2816,36 @@ fn default_config() -> Config {
             ]),
         ),
         extra_services_tracker: ExtraServicesTracker::new(),
+        feature_flags_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_ENABLED,
+            true,
+        ),
+        feature_flags_configuration_source: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_CONFIGURATION_SOURCE,
+            "agentless".to_string(),
+        ),
+        feature_flags_agentless_base_url: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL,
+            String::new(),
+        ),
+        feature_flags_agentless_poll_interval: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS,
+            AGENTLESS_POLL_INTERVAL_DEFAULT_SECS,
+        ),
+        feature_flags_agentless_request_timeout: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS,
+            AGENTLESS_REQUEST_TIMEOUT_DEFAULT_SECS,
+        ),
+        api_key: ConfigItem::new(SupportedConfigurations::DD_API_KEY, String::new()),
+        site: ConfigItem::new(SupportedConfigurations::DD_SITE, "datadoghq.com".to_string()),
+        feature_flags_exposures_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED,
+            true,
+        ),
+        feature_flags_initialization_timeout_ms: ConfigItem::new(
+            SupportedConfigurations::DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS,
+            10_000,
+        ),
         remote_config_enabled: ConfigItem::new(
             SupportedConfigurations::DD_REMOTE_CONFIGURATION_ENABLED,
             true,
@@ -3418,6 +3603,51 @@ impl ConfigBuilder {
         self.config
             .trace_stats_additional_tags_cardinality_limit
             .set_code(limit);
+        self
+    }
+
+    /// Enable or disable Datadog feature flags.
+    ///
+    /// **Default**: `true`
+    ///
+    /// Env variable: `DD_FEATURE_FLAGS_ENABLED`
+    pub fn set_feature_flags_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.config.feature_flags_enabled.set_code(enabled);
+        self
+    }
+
+    /// Where the feature flags provider gets flag configurations. Only
+    /// `remote_config` is supported; other values disable delivery.
+    ///
+    /// Env variable: `DD_FEATURE_FLAGS_CONFIGURATION_SOURCE`
+    pub fn set_feature_flags_configuration_source(&mut self, source: &str) -> &mut Self {
+        self.config
+            .feature_flags_configuration_source
+            .set_code(source.trim().to_ascii_lowercase());
+        self
+    }
+
+    /// Enable or disable sending feature flag exposures to Datadog.
+    ///
+    /// **Default**: `true`
+    ///
+    /// Env variable: `DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED`
+    pub fn set_feature_flags_exposures_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.config
+            .feature_flags_exposures_enabled
+            .set_code(enabled);
+        self
+    }
+
+    /// How long the feature flags provider waits for its first configuration, in milliseconds.
+    ///
+    /// **Default**: `10000`
+    ///
+    /// Env variable: `DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS`
+    pub fn set_feature_flags_initialization_timeout_ms(&mut self, timeout_ms: u32) -> &mut Self {
+        self.config
+            .feature_flags_initialization_timeout_ms
+            .set_code(timeout_ms);
         self
     }
 
@@ -4399,6 +4629,68 @@ mod tests {
         // Should be limited to 64
         let services = config.get_extra_services();
         assert_eq!(services.len(), 64);
+    }
+
+    #[test]
+    fn test_feature_flags_source_from_env() {
+        let source = |vars: &[(&str, &str)]| {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                vars.iter().copied(),
+                ConfigSourceOrigin::EnvVar,
+            ));
+            Config::builder_with_sources(&sources)
+                .build()
+                .feature_flags_source()
+        };
+        assert_eq!(source(&[]), FeatureFlagsSource::Agentless);
+        assert_eq!(
+            source(&[("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE", " Remote_Config ")]),
+            FeatureFlagsSource::RemoteConfig
+        );
+        assert_eq!(
+            source(&[("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE", "offline")]),
+            FeatureFlagsSource::Disabled
+        );
+        assert_eq!(
+            source(&[("DD_FEATURE_FLAGS_ENABLED", "false")]),
+            FeatureFlagsSource::Disabled
+        );
+    }
+
+    #[test]
+    fn test_feature_flags_agentless_intervals_fall_back_when_out_of_range() {
+        let config = |vars: &[(&str, &str)]| {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                vars.iter().copied(),
+                ConfigSourceOrigin::EnvVar,
+            ));
+            Config::builder_with_sources(&sources).build()
+        };
+        let poll = "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS";
+        let timeout = "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS";
+        let defaults = config(&[]);
+        assert_eq!(
+            defaults.feature_flags_agentless_poll_interval().as_secs(),
+            30
+        );
+        assert_eq!(
+            defaults.feature_flags_agentless_request_timeout().as_secs(),
+            5
+        );
+        let set = config(&[(poll, "0.5"), (timeout, "2")]);
+        assert_eq!(set.feature_flags_agentless_poll_interval().as_millis(), 500);
+        assert_eq!(set.feature_flags_agentless_request_timeout().as_secs(), 2);
+        let invalid = config(&[(poll, "3601"), (timeout, "0")]);
+        assert_eq!(
+            invalid.feature_flags_agentless_poll_interval().as_secs(),
+            30
+        );
+        assert_eq!(
+            invalid.feature_flags_agentless_request_timeout().as_secs(),
+            5
+        );
     }
 
     #[test]

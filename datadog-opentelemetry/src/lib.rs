@@ -396,7 +396,11 @@ mod ddtrace_transform;
 mod logs_reader;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http", docsrs))]
 mod metrics_reader;
+#[cfg(feature = "feature-flags")]
+#[cfg_attr(docsrs, doc(cfg(feature = "feature-flags")))]
+pub mod openfeature;
 mod otlp_utils;
+pub mod remote_config;
 mod span_exporter;
 mod spans_metrics;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
