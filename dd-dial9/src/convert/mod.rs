@@ -469,11 +469,12 @@ impl Dial9Profiler {
             return;
         }
 
-        // Rule 2: fall back to the open poll of this task.
+        // Rule 2: fall back to the most recently started open poll of this task.
         match self
             .pending_polls
             .values_mut()
-            .find(|poll| poll.task_id == task_id)
+            .filter(|poll| poll.task_id == task_id)
+            .max_by_key(|poll| poll.start_ns)
             .map(|poll| &mut poll.stack)
         {
             Some(slot) if slot.is_some() => self.counters.dropped_task_dumps += 1,
@@ -2391,5 +2392,51 @@ mod tests {
             "nothing is held without stack traces"
         );
         assert_eq!(profiler.counters().samples, 1);
+    }
+
+    #[test]
+    fn open_poll_fallback_prefers_most_recent_start_ns() {
+        let mut profiler = anchored_profiler();
+        let worker_a = WorkerId::from(1u64);
+        let worker_b = WorkerId::from(2u64);
+        profiler.pending_polls.insert(
+            worker_a,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        profiler.pending_polls.insert(
+            worker_b,
+            PendingPoll {
+                start_ns: 300,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        add_event(&mut profiler, dump_event(250, 7, &[0xabc]));
+
+        assert!(
+            profiler
+                .pending_polls
+                .get(&worker_a)
+                .unwrap()
+                .stack
+                .is_none()
+        );
+        assert_eq!(
+            profiler
+                .pending_polls
+                .get(&worker_b)
+                .unwrap()
+                .stack
+                .as_deref(),
+            Some(&[0xabc][..])
+        );
+        assert_eq!(profiler.counters().dropped_task_dumps, 0);
     }
 }
