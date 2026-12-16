@@ -2081,7 +2081,26 @@ mod tests {
             profiler.poll_buffer.is_empty(),
             "nothing is held without stack traces"
         );
-        assert!(!profiler.serialize().unwrap().buffer.is_empty());
+
+        let encoded = profiler.finish().unwrap();
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 2);
+        let g = profile
+            .samples
+            .iter()
+            .find(|s| sample_end_timestamp_ns(&profile, s) == Some(anchored(51_000)))
+            .expect("capture poll G sample");
+        let t = profile
+            .samples
+            .iter()
+            .find(|s| sample_end_timestamp_ns(&profile, s) == Some(anchored(51_005)))
+            .expect("spurious-wake poll T sample");
+        assert_eq!(g.location_ids.len(), 2, "G carries the 2-frame dump stack");
+        assert_eq!(
+            sample_frame_names(&profile, t),
+            vec!["polling"],
+            "T falls back to the synthetic frame"
+        );
     }
 
     #[test]
@@ -2187,11 +2206,16 @@ mod tests {
     fn serialize_flushes_stacked_holds_but_parks_do_not_flush_any() {
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
-        held_poll(&mut profiler, worker, 7, 100, 250, Some(vec![0xabc]));
+        // Use young timestamps (within the grace window) so serialize can only flush the hold
+        // because it already carries a stack, not because it is stale.
+        let t0 = now_monotonic();
+        let t = |off: u64| t0.saturating_add(off);
+
+        held_poll(&mut profiler, worker, 7, t(100), t(250), Some(vec![0xabc]));
         assert_eq!(profiler.counters().samples, 0, "nothing emitted yet");
 
-        profiler.pending_parks.insert(worker, 300);
-        profiler.finish_park(worker, 400, None).unwrap();
+        profiler.pending_parks.insert(worker, t(300));
+        profiler.finish_park(worker, t(400), None).unwrap();
         // The park emits its own sample, but the hold survived.
         assert!(profiler.poll_buffer.contains_key(&worker));
 
@@ -2199,8 +2223,8 @@ mod tests {
         // The stacked hold was flushed by serialize, timestamped at its own interval end; the
         // park sample extends the window to its own end.
         assert!(!encoded.buffer.is_empty());
-        assert_eq!(system_time_ns(encoded.start), anchored(250));
-        assert_eq!(system_time_ns(encoded.end), anchored(400));
+        assert_eq!(system_time_ns(encoded.start), anchored(t(250) as i64));
+        assert_eq!(system_time_ns(encoded.end), anchored(t(400) as i64));
         assert!(!profiler.poll_buffer.contains_key(&worker));
     }
 
@@ -2264,7 +2288,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "stack-traces")]
     fn a_dump_arriving_in_the_next_upload_attaches_to_the_carried_hold() {
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
@@ -2313,11 +2336,11 @@ mod tests {
     fn a_young_stackless_hold_survives_serialize_but_not_the_grace() {
         let mut profiler = anchored_profiler();
         let worker = WorkerId::from(1u64);
-        // A 10 ms margin inside/outside the grace so test execution time cannot flip the boundary.
-        let margin = HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64 - 10_000_000;
-        let end_ns = now_monotonic()
-            .saturating_sub(HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64)
-            + margin;
+        let grace_ns = HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64;
+        // Start 10 ms old (well inside the grace), then backdate 10 ms past the grace so test
+        // execution time cannot flip either side of the boundary.
+        let delta_ns = Duration::from_millis(10).as_nanos() as u64;
+        let end_ns = now_monotonic().saturating_sub(delta_ns);
         held_poll(&mut profiler, worker, 7, end_ns - 50, end_ns, None);
 
         profiler.serialize().unwrap();
@@ -2328,8 +2351,8 @@ mod tests {
 
         // Time passes beyond the grace (simulated by backdating the hold's end), and the next
         // serialize — not the worker, which stays idle — finally flushes it.
-        profiler.poll_buffer.get_mut(&worker).unwrap().end_ns = now_monotonic()
-            .saturating_sub(HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64 + margin);
+        profiler.poll_buffer.get_mut(&worker).unwrap().end_ns =
+            now_monotonic().saturating_sub(grace_ns + delta_ns);
         profiler.serialize().unwrap();
         assert!(
             !profiler.poll_buffer.contains_key(&worker),
@@ -2338,12 +2361,12 @@ mod tests {
     }
 
     #[test]
-    fn unsymbolized_profiler_does_not_populate_the_cache() {
+    fn unsymbolized_profiler_emits_address_only_frames() {
         let mut profiler = Dial9Profiler::new().unwrap();
         let chain = symbolized_chain(profiler.symbolizer.as_mut(), &[0x1, 0x2, 0x3]);
         assert!(
             matches!(chain, SymbolizedChain::AddressOnly(_)),
-            "no symbolizer, hence no cache and address-only frames"
+            "without a symbolizer, frames stay address-only"
         );
     }
 
