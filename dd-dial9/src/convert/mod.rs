@@ -191,16 +191,15 @@ impl Dial9Profiler {
 
     /// Creates an empty profiler that symbolizes callchain addresses via [`Symbolizer`].
     ///
-    /// Eagerly reads `/proc/self/maps` and initializes blazesym even when the `stack-traces`
-    /// feature is disabled (only DWARF warm-up is gated on that feature).
+    /// When the `stack-traces` feature is disabled, this behaves like [`Self::new`] and does not
+    /// initialize a symbolizer.
     pub fn with_symbolization() -> anyhow::Result<Self> {
-        Self::build(true)
+        Self::build(cfg!(feature = "stack-traces"))
     }
 
     fn build(symbolize: bool) -> anyhow::Result<Self> {
         let profile = internal::Profile::try_new(&SAMPLE_SLOTS, None)?;
         let mut symbolizer = symbolize.then(Symbolizer::new);
-        // Front-load DWARF parsing (no-op without the `stack-traces` feature).
         if let Some(state) = symbolizer.as_mut() {
             state.warm_up();
         }
@@ -2372,6 +2371,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "stack-traces")]
     fn symbolizing_profiler_resolves_live_function_address() {
         let mut profiler = Dial9Profiler::with_symbolization().unwrap();
         profiler.clock = Some(ClockAnchor {
@@ -2394,6 +2394,13 @@ mod tests {
                 .any(|f| f.contains("symbolizing_profiler_resolves_live_function_address")),
             "expected symbolized frame, got {frames:?}"
         );
+    }
+
+    #[test]
+    #[cfg(not(feature = "stack-traces"))]
+    fn without_stack_traces_with_symbolization_skips_symbolizer() {
+        let profiler = Dial9Profiler::with_symbolization().unwrap();
+        assert!(profiler.symbolizer.is_none());
     }
 
     #[test]
