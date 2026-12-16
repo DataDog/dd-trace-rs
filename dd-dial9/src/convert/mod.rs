@@ -84,15 +84,14 @@ impl ClockAnchor {
             .saturating_add(offset)
     }
 
-    /// Approximates the current dial9 monotonic time, by measuring the wall-clock time elapsed
-    /// since this anchor was taken. Both clock sources drift by only nanoseconds per second.
+    /// Approximates the current dial9 monotonic time from wall-clock time elapsed since this
+    /// anchor.
     fn now_monotonic_ns(self) -> u64 {
         let now_epoch_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        // Wall-clock elapsed since the anchor, clamped at zero: a backwards clock must not make
-        // held polls look younger than they are.
+        // Clamp backwards wall-clock steps (e.g. NTP) to zero instead of wrapping to `u64::MAX`.
         let since_anchor = now_epoch_ns.saturating_sub(self.epoch_ns);
         self.monotonic_ns.saturating_add(since_anchor)
     }
@@ -191,6 +190,9 @@ impl Dial9Profiler {
     }
 
     /// Creates an empty profiler that symbolizes callchain addresses via [`Symbolizer`].
+    ///
+    /// Eagerly reads `/proc/self/maps` and initializes blazesym even when the `stack-traces`
+    /// feature is disabled (only DWARF warm-up is gated on that feature).
     pub fn with_symbolization() -> anyhow::Result<Self> {
         Self::build(true)
     }
@@ -198,8 +200,7 @@ impl Dial9Profiler {
     fn build(symbolize: bool) -> anyhow::Result<Self> {
         let profile = internal::Profile::try_new(&SAMPLE_SLOTS, None)?;
         let mut symbolizer = symbolize.then(Symbolizer::new);
-        // Eagerly front-load the maps read and DWARF parsing. No-op when the `stack-traces`
-        // feature is not enabled.
+        // Front-load DWARF parsing (no-op without the `stack-traces` feature).
         if let Some(state) = symbolizer.as_mut() {
             state.warm_up();
         }
@@ -365,10 +366,10 @@ impl Dial9Profiler {
     /// Held polls with a stack or older than [`HELD_POLL_DUMP_SURVIVAL_DURATION`] are flushed into
     /// this upload. Younger stackless holds are carried into the next window.
     ///
-    /// Errors before serialization (stamping the window, building the fresh accumulator) leave the
-    /// per-upload state untouched so the caller may retry. The final pprof encoding consumes the
-    /// accumulator by nature of libdatadog's API, so a failure there discards this window's
-    /// samples.
+    /// Errors while stamping the window or resetting the accumulator leave the accumulator intact
+    /// so the caller may retry (though held polls flushed earlier in the call have already been
+    /// moved into it). The final pprof encoding consumes the accumulator by nature of libdatadog's
+    /// API, so a failure there discards this window's samples.
     pub fn serialize(&mut self) -> anyhow::Result<EncodedProfile> {
         self.serialize_inner(false)
     }
@@ -379,9 +380,9 @@ impl Dial9Profiler {
         self.serialize_inner(true)
     }
 
-    /// Whether any sample or held poll has been added since the last
-    /// [`serialize`](Self::serialize). Open polls/parks are deliberately ignored: without their
-    /// end event they emit no sample, and a closed channel means no end event will ever come.
+    /// Returns `true` when there are no accumulated samples and no held polls pending (including
+    /// any carried from a previous [`serialize`](Self::serialize)). Open polls/parks are
+    /// deliberately ignored: without their end event they emit no sample.
     pub fn is_empty(&self) -> bool {
         self.counters.samples == 0 && self.poll_buffer.is_empty()
     }
