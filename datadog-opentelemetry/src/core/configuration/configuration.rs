@@ -2937,6 +2937,18 @@ impl ConfigBuilder {
         self
     }
 
+    /// Interval in seconds for sending telemetry extended heartbeat messages.
+    ///
+    ///  **Default**: `86400.0`
+    ///
+    /// Env variable: `DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL`
+    pub fn set_telemetry_extended_heartbeat_interval(&mut self, seconds: f64) -> &mut Self {
+        self.config
+            .telemetry_extended_heartbeat_interval
+            .set_code(seconds.abs());
+        self
+    }
+
     /// Sets the hostname of the Datadog Agent.
     ///
     ///  **Default**: `localhost`

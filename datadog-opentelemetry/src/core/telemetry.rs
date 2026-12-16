@@ -331,21 +331,7 @@ fn make_telemetry_worker(
             config.tracer_version().to_string(),
         );
         builder.runtime_id = Some(config.runtime_id().to_string());
-        builder.config =
-            libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
-                trace_agent_url: Some(config.trace_agent_url().to_string()),
-                telemetry_heartbeat_interval: Duration::from_secs_f64(
-                    config.telemetry_heartbeat_interval(),
-                ),
-                telemetry_extended_heartbeat_interval: Duration::from_secs_f64(
-                    config.telemetry_extended_heartbeat_interval(),
-                ),
-                ..Default::default()
-            });
-        let inst = telemetry_session::sessions_from_runtime_id(config.runtime_id());
-        builder.config.session_id = inst.session_id;
-        builder.config.root_session_id = inst.root_session_id;
-        builder.config.parent_session_id = inst.parent_session_id;
+        builder.config = telemetry_config(config);
         builder.install_signature = config.install_signature();
         // builder.config.debug_enabled = true;
 
@@ -358,6 +344,27 @@ fn make_telemetry_worker(
     } else {
         custom_handle.ok_or_else(|| Error::msg("Custom telemetry handle not provided"))
     }
+}
+
+/// The libdd-telemetry configuration for the worker. libdd-telemetry does not read the
+/// environment, so every setting it needs comes from the tracer configuration.
+fn telemetry_config(config: &Config) -> libdd_telemetry::config::Config {
+    let mut telemetry_config =
+        libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
+            trace_agent_url: Some(config.trace_agent_url().to_string()),
+            telemetry_heartbeat_interval: Duration::from_secs_f64(
+                config.telemetry_heartbeat_interval(),
+            ),
+            telemetry_extended_heartbeat_interval: Duration::from_secs_f64(
+                config.telemetry_extended_heartbeat_interval(),
+            ),
+            ..Default::default()
+        });
+    let inst = telemetry_session::sessions_from_runtime_id(config.runtime_id());
+    telemetry_config.session_id = inst.session_id;
+    telemetry_config.root_session_id = inst.root_session_id;
+    telemetry_config.parent_session_id = inst.parent_session_id;
+    telemetry_config
 }
 
 fn trigger_stop_telemetry_inner(users: &AtomicUsize, telemetry_cell: &TelemetryCell) -> bool {
@@ -479,7 +486,7 @@ mod tests {
             configuration::{Config, ConfigurationProvider},
             telemetry::{
                 add_log_error_inner, dependencies, init_telemetry_inner,
-                notify_configuration_update_inner, report_dependencies,
+                notify_configuration_update_inner, report_dependencies, telemetry_config,
                 wait_telemetry_stopped_inner, TelemetryHandle, TelemetryMetric, TelemetryUser,
                 TELEMETRY,
             },
@@ -601,6 +608,56 @@ mod tests {
                 seq_id: None,
             }]
         }
+    }
+
+    #[test]
+    fn test_telemetry_config_from_tracer_config() {
+        let config = Config::builder()
+            .set_trace_agent_url("http://builder-agent:1234".into())
+            .set_telemetry_heartbeat_interval(5.0)
+            .set_telemetry_extended_heartbeat_interval(2.0)
+            .build();
+
+        let telemetry_config = telemetry_config(&config);
+
+        let endpoint = telemetry_config.endpoint().expect("endpoint is set");
+        assert_eq!(
+            endpoint.url().to_string(),
+            "http://builder-agent:1234/telemetry/proxy/api/v2/apmtelemetry"
+        );
+        assert_eq!(
+            telemetry_config.telemetry_heartbeat_interval,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            telemetry_config.telemetry_extended_heartbeat_interval,
+            Duration::from_secs(2)
+        );
+        assert!(telemetry_config.session_id.is_some());
+    }
+
+    #[test]
+    fn test_telemetry_config_defaults() {
+        let config = Config::builder().build();
+
+        let telemetry_config = telemetry_config(&config);
+
+        let endpoint = telemetry_config.endpoint().expect("endpoint is set");
+        assert_eq!(
+            endpoint.url().to_string(),
+            format!(
+                "{}/telemetry/proxy/api/v2/apmtelemetry",
+                config.trace_agent_url().trim_end_matches('/')
+            )
+        );
+        assert_eq!(
+            telemetry_config.telemetry_heartbeat_interval,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            telemetry_config.telemetry_extended_heartbeat_interval,
+            Duration::from_secs(86400)
+        );
     }
 
     #[test]
