@@ -118,7 +118,8 @@ pub(crate) struct Counters {
 /// parks.
 ///
 /// Interval events (polls and parks) are paired across uploads, so a poll or park that spans a
-/// segment or upload boundary is still reconstructed correctly.
+/// segment or upload boundary is still reconstructed correctly. If a segment fails to decode, its
+/// pending pairs are invalidated (see [`process_segment`](Self::process_segment)).
 ///
 /// At the end of the run call [`finish`](Self::finish) to serialize one last time and consume the
 /// profiler.
@@ -181,7 +182,18 @@ impl Dial9Profiler {
     /// [`EventLayouts`] and indexing directly into `raw.fields`, instead of deserializing into a
     /// typed enum. Event types the converter ignores (`QueueSampleEvent`, `TaskSpawnEvent`,
     /// `TaskTerminateEvent`, ...) are skipped without any deserialization at all.
+    ///
+    /// On error, the segment is abandoned: events decoded before the failure are kept, but pending
+    /// poll and park pairs are invalidated, since their closing events may sit in the lost part of
+    /// the segment.
     pub fn process_segment(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.process_segment_inner(bytes).inspect_err(|_| {
+            self.pending_polls.clear();
+            self.pending_parks.clear();
+        })
+    }
+
+    fn process_segment_inner(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         let mut decoder = Decoder::new(bytes)
             .ok_or_else(|| anyhow::anyhow!("not a dial9 trace segment (header magic missing)"))?;
 
@@ -1476,10 +1488,56 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_failure_keeps_the_partial_accumulator_and_pending_state() {
+    fn a_failed_segment_invalidates_pending_interval_pairs() {
+        // Decoding stops mid-segment, so the rest of its event stream is lost.
+        let mut profiler = anchored_profiler();
+
+        let bytes = encode_segment(&[
+            park_event(500, 1, 42),
+            unpark_event_with_sched_wait(600, 1, 42, None),
+            poll_start_event(1_000, 1, 7, "src/main.rs:10"),
+            park_event(2_000, 1, 42),
+            poll_end_event(3_000, 1),
+        ]);
+        let truncated = &bytes[..bytes.len() - 4];
+        assert!(
+            profiler.process_segment(truncated).is_err(),
+            "cut mid-event"
+        );
+
+        // The park/unpark pair decoded before the failure survived, but both pending pairs — the
+        // park at 2000 and the poll at 1000 — are invalidated.
+        assert_eq!(profiler.counters().samples, 1);
+        assert!(profiler.pending_polls.is_empty());
+        assert!(profiler.pending_parks.is_empty());
+
+        // A later segment's events must not pair with the invalidated pairs: the unpark would
+        // otherwise close the abandoned park, and the poll end the abandoned poll.
+        add_events(
+            &mut profiler,
+            &[
+                poll_end_event(4_000, 1),
+                unpark_event_with_sched_wait(4_000, 1, 42, None),
+            ],
+        );
+        assert_eq!(
+            profiler.counters().samples,
+            1,
+            "no fabricated samples from stale pairs"
+        );
+        assert_eq!(
+            profiler.epoch_range,
+            Some((anchored(500), anchored(600))),
+            "the completed sample is untouched"
+        );
+    }
+
+    #[test]
+    fn a_decode_failure_keeps_completed_samples_and_invalidates_pending_pairs() {
         // A segment that fails to decode partway must not discard what was decoded before the
         // failure (per-upload policy: the partial accumulator is still serialized and uploaded),
-        // and the profiler must stay usable for the next segment.
+        // and the profiler must stay usable for the next segment. Pending poll/park pairs, on the
+        // other hand, are invalidated.
         let bytes = encoded_segment();
         let truncated = &bytes[..bytes.len() - 4];
 
@@ -1487,17 +1545,14 @@ mod tests {
         let result = profiler.process_segment(truncated);
         assert!(result.is_err(), "truncation mid-event must fail to decode");
 
-        // Events decoded before the failure were applied — and are kept, not rolled back. The
-        // truncation cuts the final event, so the last complete one is a park: it stays pending,
-        // waiting for an `Unpark` from a later segment.
         let worker = WorkerId::from(1u64);
-        assert!(
-            profiler.pending_parks.contains_key(&worker),
-            "the park opened before the failure stays pending"
-        );
         assert!(
             profiler.counters().samples > 0,
             "samples decoded before the failure survived"
+        );
+        assert!(
+            profiler.pending_parks.is_empty(),
+            "the park pending at the failure is invalidated"
         );
 
         // The partial accumulator is still serializable, and the profiler continues with the next
