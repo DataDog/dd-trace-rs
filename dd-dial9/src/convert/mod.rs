@@ -211,6 +211,14 @@ impl Dial9Profiler {
                         .opt_str_at(layout.spawn_loc)?
                         .map(|loc| self.intern_spawn_loc(loc));
 
+                    // A second `PollStart` while a poll is still open on this worker means the open
+                    // poll lost its `PollEnd`. It's possible e.g. when a `block_in_place` is moved
+                    // to the a replacement thread but poll the blocking task under the same worker
+                    // id, although from a different thread, while the original poll is still in
+                    // progress.
+                    //
+                    // In this case, we discard the pending poll without emitting a sample for it,
+                    // mirroring dial9's viewer behavior.
                     self.pending_polls.insert(
                         worker_id,
                         PendingPoll {
