@@ -182,6 +182,10 @@ impl Dial9UploaderBuilder {
                 let uri: Uri = url
                     .parse()
                     .with_context(|| format!("{url:?} is not a valid agent URL"))?;
+                anyhow::ensure!(
+                    uri.scheme().is_some(),
+                    "{url:?} must include a scheme (e.g. http://)"
+                );
                 EndpointSpec::agent(uri)?
             }
             Endpoint::Agentless { site, api_key } => EndpointSpec::agentless(site, api_key)?,
@@ -477,6 +481,15 @@ mod tests {
     #[test]
     fn malformed_url_fails_resolve() {
         assert!(agent_builder("not a url").resolve().is_err());
+    }
+
+    #[test]
+    fn schemeless_agent_url_fails_resolve() {
+        let err = agent_builder("127.0.0.1:8126")
+            .resolve()
+            .err()
+            .expect("scheme-less agent URL must be rejected");
+        assert!(err.to_string().contains("scheme"));
     }
 
     #[test]
