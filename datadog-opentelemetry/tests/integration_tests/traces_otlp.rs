@@ -337,3 +337,24 @@ async fn test_native_export_unchanged_without_otlp() {
         "no OTLP request expected without `otlp` exporter, but received: {got:?}"
     );
 }
+
+/// `OTEL_SDK_DISABLED=true` maps to `enabled = false` (see the config tests), which must win over
+/// `OTEL_TRACES_EXPORTER=otlp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disabled_tracing_does_not_export_over_otlp() {
+    let mut collector = MockCollector::start().await;
+
+    let mut cfg = Config::builder();
+    cfg.set_enabled(false)
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url));
+
+    std::thread::spawn(move || emit_one_sampled_span(cfg));
+
+    let got = tokio::time::timeout(Duration::from_secs(3), collector.next_trace_request()).await;
+    assert!(
+        matches!(got, Ok(None) | Err(_)),
+        "no OTLP request expected when tracing is disabled, but received: {got:?}"
+    );
+}
