@@ -170,49 +170,7 @@ impl Dial9UploaderBuilder {
 
     /// Validates all builder fields and resolves defaults into a [`ResolvedUploaderConfig`].
     pub(super) fn resolve(self) -> Result<ResolvedUploaderConfig> {
-        let endpoint = self.endpoint.unwrap_or_else(|| Endpoint::Agent {
-            url: DEFAULT_AGENT_URL.to_string(),
-        });
-        let service = self
-            .service
-            .context("no service name set; call `Dial9UploaderBuilder::service`")?;
-
-        let endpoint = match endpoint {
-            Endpoint::Agent { url } => {
-                let uri: Uri = url
-                    .parse()
-                    .with_context(|| format!("{url:?} is not a valid agent URL"))?;
-                anyhow::ensure!(
-                    uri.scheme().is_some(),
-                    "{url:?} must include a scheme (e.g. http://)"
-                );
-                EndpointSpec::agent(uri)?
-            }
-            Endpoint::Agentless { site, api_key } => EndpointSpec::agentless(site, api_key)?,
-        };
-
-        let mut tags = vec![
-            Tag::new("service", &service).context("invalid `service` tag")?,
-            Tag::new("language", "rust").context("invalid `language` tag")?,
-            Tag::new("runtime", "tokio").context("invalid `runtime` tag")?,
-            Tag::new("runtime-id", runtime_id()).context("invalid `runtime-id` tag")?,
-        ];
-
-        if let Some(env) = &self.env {
-            tags.push(Tag::new("env", env).context("invalid `env` tag")?);
-        }
-
-        if let Some(version) = &self.version {
-            tags.push(Tag::new("version", version).context("invalid `version` tag")?);
-        }
-
-        let family = self.family.unwrap_or_else(|| "rust".to_string());
-
-        let config = UploaderConfig {
-            endpoint,
-            tags,
-            family,
-        };
+        let tags = self.resolve_tags()?;
 
         let queue_byte_limit = self.queue_byte_limit.unwrap_or(DEFAULT_QUEUE_BYTE_LIMIT);
         anyhow::ensure!(
@@ -227,42 +185,16 @@ impl Dial9UploaderBuilder {
         );
 
         let shutdown_timeout = self.shutdown_timeout.unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT);
-
-        let grouping_config = if self.grouping_disabled {
-            GroupingConfig::disabled()
-        } else {
-            let defaults = GroupingConfig::default();
-            let mut grouping_config = GroupingConfig::new(
-                self.grouping_period
-                    .unwrap_or_else(|| defaults.bucket_period()),
-                self.grouping_threshold
-                    .unwrap_or_else(|| defaults.grouping_duration_threshold()),
-            )?;
-
-            if let Some(budget_period) = self.budget_period {
-                grouping_config = grouping_config.with_budget_period(budget_period)?;
-            }
-
-            let unscaled_budget = match self.budget_bytes {
-                Some(bytes) => NonZeroU32::new(bytes)
-                    .context("grouping budget bytes must be greater than zero")?,
-                None => defaults
-                    .budget_bytes
-                    .expect("default GroupingConfig has a budget"),
-            };
-
-            // Scale the per-upload-window budget down to one budget period.
-            grouping_config.budget_bytes = Some(GroupingConfig::scale_to_upload_window(
-                unscaled_budget,
-                grouping_config.budget_period_ns,
-                flush_period,
-            ));
-
-            grouping_config
-        };
+        let grouping_config = self.resolve_grouping(flush_period)?;
+        let endpoint = resolve_endpoint(self.endpoint)?;
+        let family = self.family.unwrap_or_else(|| "rust".to_string());
 
         Ok(ResolvedUploaderConfig {
-            config,
+            config: UploaderConfig {
+                endpoint,
+                tags,
+                family,
+            },
             queue_byte_limit,
             upload_timeout: UPLOAD_TIMEOUT,
             flush_period,
@@ -271,6 +203,86 @@ impl Dial9UploaderBuilder {
             #[cfg(feature = "stack-traces")]
             stack_traces: self.stack_traces,
         })
+    }
+
+    fn resolve_tags(&self) -> Result<Vec<Tag>> {
+        let service = self
+            .service
+            .as_deref()
+            .context("no service name set; call `Dial9UploaderBuilder::service`")?;
+
+        let mut tags = vec![
+            Tag::new("service", service).context("invalid `service` tag")?,
+            Tag::new("language", "rust").context("invalid `language` tag")?,
+            Tag::new("runtime", "tokio").context("invalid `runtime` tag")?,
+            Tag::new("runtime-id", runtime_id()).context("invalid `runtime-id` tag")?,
+        ];
+
+        if let Some(env) = &self.env {
+            tags.push(Tag::new("env", env).context("invalid `env` tag")?);
+        }
+
+        if let Some(version) = &self.version {
+            tags.push(Tag::new("version", version).context("invalid `version` tag")?);
+        }
+
+        Ok(tags)
+    }
+
+    fn resolve_grouping(&self, flush_period: Duration) -> Result<GroupingConfig> {
+        if self.grouping_disabled {
+            return Ok(GroupingConfig::disabled());
+        }
+
+        let defaults = GroupingConfig::default();
+        let mut grouping_config = GroupingConfig::new(
+            self.grouping_period
+                .unwrap_or_else(|| defaults.bucket_period()),
+            self.grouping_threshold
+                .unwrap_or_else(|| defaults.grouping_duration_threshold()),
+        )?;
+
+        if let Some(budget_period) = self.budget_period {
+            grouping_config = grouping_config.with_budget_period(budget_period)?;
+        }
+
+        let unscaled_budget = match self.budget_bytes {
+            Some(bytes) => {
+                NonZeroU32::new(bytes).context("grouping budget bytes must be greater than zero")?
+            }
+            None => defaults
+                .budget_bytes
+                .expect("default GroupingConfig has a budget"),
+        };
+
+        // Scale the per-upload-window budget down to one budget period.
+        grouping_config.budget_bytes = Some(GroupingConfig::scale_to_upload_window(
+            unscaled_budget,
+            grouping_config.budget_period_ns,
+            flush_period,
+        ));
+
+        Ok(grouping_config)
+    }
+}
+
+fn resolve_endpoint(endpoint: Option<Endpoint>) -> Result<EndpointSpec> {
+    let endpoint = endpoint.unwrap_or_else(|| Endpoint::Agent {
+        url: DEFAULT_AGENT_URL.to_string(),
+    });
+
+    match endpoint {
+        Endpoint::Agent { url } => {
+            let uri: Uri = url
+                .parse()
+                .with_context(|| format!("{url:?} is not a valid agent URL"))?;
+            anyhow::ensure!(
+                uri.scheme().is_some(),
+                "{url:?} must include a scheme (e.g. http://)"
+            );
+            EndpointSpec::agent(uri)
+        }
+        Endpoint::Agentless { site, api_key } => EndpointSpec::agentless(site, api_key),
     }
 }
 
