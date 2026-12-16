@@ -18,11 +18,11 @@
 //! This converter targets the Datadog `rust` timeline family which defines the vocabulary for this
 //! profiler:
 //!
-//! | dial9 interval          | pprof value | `state` label   | renders as                                             |
-//! |-------------------------|-------------|-----------------|--------------------------------------------------------|
-//! | poll (task active)      | `wall-time` | `polling`       | teal "Polling a Future" activity band, collated        |
-//! | park (worker idle)      | `wall-time` | `parked`        | gray idle band, collated                               |
-//! | kernel scheduling delay | `wall-time` | `sched_delay`   | pink "Kernel Scheduling Delay" activity band, collated |
+//! | dial9 interval          | pprof value | `state` label |
+//! |-------------------------|-------------|---------------|
+//! | poll (task active)      | `wall-time` | `polling`     |
+//! | park (worker idle)      | `wall-time` | `parked`      |
+//! | kernel scheduling delay | `wall-time` | `sched_delay` |
 //!
 //! Self-contained instantaneous events (task wakes, see [`Dial9Profiler::add_wake`]) are emitted as
 //! point-in-time samples: a `wall-time` value of 1 ns with no `state` label. The backend maps
