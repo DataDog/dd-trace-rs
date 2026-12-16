@@ -7,8 +7,8 @@
 //! event (or per reconstructed interval). Intervals are reconstructed from event pairs:
 //! `PollStart`/`PollEnd` and `WorkerPark`/`WorkerUnpark`. Since pprof has no native interval type,
 //! these events get a synthetic stack (for polls, the task's `spawn_loc` falling back to
-//! `"polling"`). See [`Dial9Profiler::finish_poll`] and [`Dial9Profiler::finish_park`] for more
-//! details.
+//! `"polling"`), unless a `TaskDumpEvent` attaches a captured stack trace to the poll. See
+//! [`Dial9Profiler::finish_poll`] and [`Dial9Profiler::finish_park`] for more details.
 //!
 //! For now, CPU and memory profiling are ignored (prefer standard profilers like the Full Host
 //! Profiler for that).
@@ -30,6 +30,13 @@
 //! UI renders as discrete point-in-time diamonds. The `waiting` and `blocked` states are reserved
 //! by the backend for future task-level states.
 //!
+//! ## Symbolization
+//!
+//! dial9 records raw instruction pointers. A profiler built with
+//! [`Dial9Profiler::with_symbolization`] resolves callchain addresses via
+//! [`crate::symbolize::Symbolizer`]. Unresolved addresses (or profilers built with
+//! [`Dial9Profiler::new`]) fall back to address-only pprof locations.
+//!
 //! ## Non-worker polls
 //!
 //! Polls tagged with [`WorkerId::UNKNOWN`] (polling outside a Tokio worker thread) are dropped.
@@ -44,7 +51,7 @@ mod pprof;
 
 use std::num::NonZeroI64;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use decode::{Decode, EventLayouts, TaskId, WorkerId};
 use dial9::format::decoder::{Decoder, TryForEachError};
@@ -54,9 +61,10 @@ use libdd_profiling::{api, internal};
 use self::pprof::{
     FRAME_PARKED, FRAME_POLLING, FRAME_SCHED_DELAY, LABEL_STATE, LABEL_TASK_ID, LABEL_THREAD_NAME,
     SAMPLE_SLOTS, STATE_PARKED, STATE_POLLING, STATE_SCHED_DELAY, Values, WorkerLaneBuf,
-    epoch_ns_to_system_time, id_label, str_label, synthetic_location, values, wake_labels,
-    wake_leaf_frame, worker_lane_name,
+    epoch_ns_to_system_time, id_label, str_label, synthetic_frame, synthetic_location, values,
+    wake_labels, wake_leaf_frame, worker_lane_name,
 };
+use crate::symbolize::{SymbolizedChain, Symbolizer, symbolized_chain};
 
 /// Anchors dial9's monotonic clock to the Unix epoch, derived from a `ClockSyncEvent`.
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +83,31 @@ impl ClockAnchor {
             .unwrap_or(i64::MAX)
             .saturating_add(offset)
     }
+
+    /// Approximates the current dial9 monotonic time, by measuring the wall-clock time elapsed
+    /// since this anchor was taken. Both clock sources drift by only nanoseconds per second.
+    fn now_monotonic_ns(self) -> u64 {
+        let now_epoch_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        // Wall-clock elapsed since the anchor, clamped at zero: a backwards clock must not make
+        // held polls look younger than they are.
+        let since_anchor = now_epoch_ns.saturating_sub(self.epoch_ns);
+        self.monotonic_ns.saturating_add(since_anchor)
+    }
+}
+
+/// How long a stackless held poll stays eligible to receive its `TaskDumpEvent` across uploads
+/// before [`Dial9Profiler::serialize`] flushes it.
+const HELD_POLL_DUMP_SURVIVAL_DURATION: Duration = Duration::from_secs(1);
+
+/// A finished poll held back for one poll event so a late `TaskDumpEvent` (emitted during the
+/// task's next poll) can still attach to it.
+#[derive(Debug)]
+struct FinalizedPoll {
+    poll: PendingPoll,
+    end_ns: u64,
 }
 
 /// A poll in progress, awaiting its matching `PollEnd` to form a wall-time interval.
@@ -84,6 +117,8 @@ struct PendingPoll {
     task_id: TaskId,
     /// Interned spawn call site, used as the fallback frame for the poll sample.
     spawn_loc: Option<Rc<str>>,
+    /// Raw callchain attached from a `TaskDumpEvent`, symbolized on flush.
+    stack: Option<Vec<u64>>,
 }
 
 /// A compressed pprof profile ready for upload.
@@ -100,6 +135,8 @@ pub(crate) struct Counters {
     /// (present in aggregate/flamegraph views), but carries no `end_timestamp_ns` label, so the
     /// backend silently drops it from the timeline view with no other visible signal.
     pub(crate) untimestamped_samples: usize,
+    /// `TaskDumpEvent`s that attached to no poll (no matching poll, or it already had a stack).
+    pub(crate) dropped_task_dumps: usize,
     /// Individual poll samples emitted in the current window.
     pub(crate) poll_samples: usize,
     /// Individual park samples emitted in the current window.
@@ -114,23 +151,26 @@ pub(crate) struct Counters {
 ///
 /// The profiler is a long-lived object: one instance serves a whole run (typically owned by the
 /// uploader thread). [`process_segment`](Self::process_segment) feeds it sealed segment after
-/// sealed segment and [`serialize`](Self::serialize) is called once per upload window. Some state
-/// survives serialization: the clock anchor, interned spawn locations, and unfinished polls and
-/// parks.
+/// sealed segment and [`serialize`](Self::serialize) is called once per upload window.
 ///
 /// Interval events (polls and parks) are paired across uploads, so a poll or park that spans a
 /// segment or upload boundary is still reconstructed correctly. If a segment fails to decode, its
 /// pending pairs are invalidated (see [`process_segment`](Self::process_segment)).
 ///
-/// At the end of the run call [`finish`](Self::finish) to serialize one last time and consume the
-/// profiler.
+/// At the end of the run call [`finish`](Self::finish) to flush held polls, serialize one last
+/// time, and consume the profiler.
 pub struct Dial9Profiler {
     profile: internal::Profile,
     clock: Option<ClockAnchor>,
     /// Polls awaiting their `PollEnd`, keyed by worker.
     pending_polls: HashMap<WorkerId, PendingPoll>,
+    /// Last finished poll, per worker. Kept for one poll event to catch a late `TaskDumpEvent`.
+    /// Always empty when the `stack-traces` feature is disabled.
+    poll_buffer: HashMap<WorkerId, FinalizedPoll>,
     /// Start timestamp of each worker's in-progress park, awaiting its matching `WorkerUnpark`.
     pending_parks: HashMap<WorkerId, u64>,
+    /// Optional in-process symbolizer. `None` emits address-only locations.
+    symbolizer: Option<Symbolizer>,
     /// Interned `spawn_loc` strings seen across segments. Cardinality is bounded by the number of
     /// spawn call sites in the binary, so keeping them here avoids allocating a `String` per poll.
     spawn_locs: HashSet<Rc<str>>,
@@ -145,15 +185,32 @@ pub struct Dial9Profiler {
 }
 
 impl Dial9Profiler {
-    /// Creates an empty profiler.
+    /// Creates an empty profiler (stacks are emitted unsymbolized).
     pub fn new() -> anyhow::Result<Self> {
+        Self::build(false)
+    }
+
+    /// Creates an empty profiler that symbolizes callchain addresses via [`Symbolizer`].
+    pub fn with_symbolization() -> anyhow::Result<Self> {
+        Self::build(true)
+    }
+
+    fn build(symbolize: bool) -> anyhow::Result<Self> {
         let profile = internal::Profile::try_new(&SAMPLE_SLOTS, None)?;
+        let mut symbolizer = symbolize.then(Symbolizer::new);
+        // Eagerly front-load the maps read and DWARF parsing. No-op when the `stack-traces`
+        // feature is not enabled.
+        if let Some(state) = symbolizer.as_mut() {
+            state.warm_up();
+        }
 
         Ok(Self {
             profile,
             clock: None,
             pending_polls: HashMap::new(),
+            poll_buffer: HashMap::new(),
             pending_parks: HashMap::new(),
+            symbolizer,
             spawn_locs: HashSet::new(),
             epoch_range: None,
             layouts: EventLayouts::default(),
@@ -238,6 +295,7 @@ impl Dial9Profiler {
                             start_ns: raw.timestamp_ns,
                             task_id,
                             spawn_loc,
+                            stack: None,
                         },
                     );
 
@@ -279,6 +337,14 @@ impl Dial9Profiler {
 
                     self.add_wake(worker, timestamp_ns, waker_task_id, woken_task_id)
                 }
+                "TaskDumpEvent" => {
+                    let layout = self.layouts.task_dump(&raw)?;
+                    let task_id = raw.task_id_at(layout.task_id)?;
+                    let callchain = raw.callchain_at(layout.callchain)?;
+
+                    self.attach_task_dump(raw.timestamp_ns, task_id, &callchain);
+                    Ok(())
+                }
                 // Currently ignored by the converter (queue samples, spawn/terminate, runtime
                 // metrics, allocs, custom events, future additions).
                 _ => Ok(()),
@@ -296,11 +362,49 @@ impl Dial9Profiler {
     /// Serializes the samples accumulated since the previous call into a compressed pprof profile,
     /// then resets the per-upload data.
     ///
+    /// Held polls with a stack or older than [`HELD_POLL_DUMP_SURVIVAL_DURATION`] are flushed into
+    /// this upload. Younger stackless holds are carried into the next window.
+    ///
     /// Errors before serialization (stamping the window, building the fresh accumulator) leave the
     /// per-upload state untouched so the caller may retry. The final pprof encoding consumes the
     /// accumulator by nature of libdatadog's API, so a failure there discards this window's
     /// samples.
     pub fn serialize(&mut self) -> anyhow::Result<EncodedProfile> {
+        self.serialize_inner(false)
+    }
+
+    /// End-of-run variant of [`serialize`](Self::serialize): flushes all held polls, serializes
+    /// one last time, and consumes the profiler.
+    pub fn finish(mut self) -> anyhow::Result<EncodedProfile> {
+        self.serialize_inner(true)
+    }
+
+    /// Whether any sample or held poll has been added since the last
+    /// [`serialize`](Self::serialize). Open polls/parks are deliberately ignored: without their
+    /// end event they emit no sample, and a closed channel means no end event will ever come.
+    pub fn is_empty(&self) -> bool {
+        self.counters.samples == 0 && self.poll_buffer.is_empty()
+    }
+
+    /// Shared body of [`serialize`](Self::serialize) and [`finish`](Self::finish).
+    fn serialize_inner(&mut self, final_flush: bool) -> anyhow::Result<EncodedProfile> {
+        // Approximate "now" on the dial9 monotonic clock, for the survival rule below. `None` when
+        // no clock anchor is available: ages cannot be computed, so the grace rule is skipped.
+        let now_monotonic_ns = self.clock.map(ClockAnchor::now_monotonic_ns);
+        for worker_id in self.poll_buffer.keys().copied().collect::<Vec<_>>() {
+            if self.poll_buffer.get(&worker_id).is_some_and(|held| {
+                final_flush
+                    || held.poll.stack.is_some()
+                    || now_monotonic_ns.is_some_and(|now| {
+                        held.end_ns
+                            <= now
+                                .saturating_sub(HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64)
+                    })
+            }) {
+                self.flush_poll(worker_id)?;
+            }
+        }
+
         let (end_time, duration) = self
             .epoch_range
             .map(|(min, max)| -> anyhow::Result<_> {
@@ -319,25 +423,63 @@ impl Dial9Profiler {
         profile.serialize_into_compressed_pprof(end_time, duration)
     }
 
-    /// End-of-run variant of [`serialize`](Self::serialize): serializes one last time and consumes
-    /// the profiler.
-    pub fn finish(mut self) -> anyhow::Result<EncodedProfile> {
-        self.serialize()
-    }
-
-    /// Whether any sample has been added since the last [`serialize`](Self::serialize). Open
-    /// polls/parks are deliberately ignored: without their end event they emit no sample, and a
-    /// closed channel means no end event will ever come.
-    pub fn is_empty(&self) -> bool {
-        self.counters.samples == 0
-    }
-
     /// Resets the per-upload-window state after a window's profile has been extracted: the
     /// fresh accumulator's epoch range and diagnostic counters. Called by
     /// [`serialize`](Self::serialize) once the previous window is safely out.
     fn reset_window(&mut self) {
         self.epoch_range = None;
         self.counters = Counters::default();
+    }
+
+    /// Runs `f` with `callchain` resolved, temporarily taking `self.symbolizer` so the returned
+    /// [`SymbolizedChain`] can borrow its cache alongside `&mut self`.
+    fn with_symbolized_callchain<R>(
+        &mut self,
+        callchain: &[u64],
+        f: impl FnOnce(&mut Self, SymbolizedChain<'_>) -> R,
+    ) -> R {
+        let mut symbolizer = self.symbolizer.take();
+        let chain = symbolized_chain(symbolizer.as_mut(), callchain);
+        let result = f(self, chain);
+        self.symbolizer = symbolizer;
+
+        result
+    }
+
+    /// Attaches a `TaskDumpEvent` callchain to the held poll whose interval contains its capture
+    /// timestamp, falling back to the task's in-progress poll. Unattached dumps are counted in
+    /// [`Counters::dropped_task_dumps`].
+    fn attach_task_dump(&mut self, timestamp_ns: u64, task_id: TaskId, callchain: &[u64]) {
+        // Rule 1: the held poll of this task whose interval contains the capture timestamp.
+        let held = self.poll_buffer.values_mut().find(|held| {
+            held.poll.task_id == task_id
+                && held.poll.start_ns <= timestamp_ns
+                && timestamp_ns <= held.end_ns
+        });
+
+        if let Some(slot) = held.map(|held| &mut held.poll.stack) {
+            // A matched poll that already carries a chain means this is a later chain of the
+            // same capture: drop it rather than re-matching elsewhere.
+            if slot.is_some() {
+                self.counters.dropped_task_dumps += 1;
+            } else {
+                *slot = Some(callchain.to_vec());
+            }
+
+            return;
+        }
+
+        // Rule 2: fall back to the open poll of this task.
+        match self
+            .pending_polls
+            .values_mut()
+            .find(|poll| poll.task_id == task_id)
+            .map(|poll| &mut poll.stack)
+        {
+            Some(slot) if slot.is_some() => self.counters.dropped_task_dumps += 1,
+            Some(slot) => *slot = Some(callchain.to_vec()),
+            None => self.counters.dropped_task_dumps += 1,
+        }
     }
 
     /// Interns a `spawn_loc` string across segments so repeated polls from the same spawn call site
@@ -352,25 +494,49 @@ impl Dial9Profiler {
         interned
     }
 
-    /// Closes a poll interval on `PollEnd`, emitting a wall-time sample positioned at the interval
-    /// end. Ignored if no matching `PollStart` was seen.
+    /// Closes a poll interval on `PollEnd`, buffering it when `stack-traces` is enabled. Ignored
+    /// if no matching `PollStart` was seen.
     ///
-    /// The stack is reduced to `spawn_loc` (or [`FRAME_POLLING`] when absent/empty).
+    /// Without a task dump, the stack is reduced to `spawn_loc` (or [`FRAME_POLLING`] when
+    /// absent/empty).
     fn finish_poll(&mut self, worker_id: WorkerId, end_ns: u64) -> anyhow::Result<()> {
         let Some(poll) = self.pending_polls.remove(&worker_id) else {
             return Ok(());
         };
 
+        self.flush_poll(worker_id)?;
+
         if end_ns <= poll.start_ns {
             return Ok(());
         }
 
-        let duration = i64::try_from(end_ns - poll.start_ns).unwrap_or(i64::MAX);
+        let held = FinalizedPoll { poll, end_ns };
+        #[cfg(feature = "stack-traces")]
+        self.poll_buffer.insert(worker_id, held);
+        #[cfg(not(feature = "stack-traces"))]
+        self.flush_held_poll(worker_id, held)?;
+
+        Ok(())
+    }
+
+    /// Emits `worker_id`'s held poll, if any.
+    fn flush_poll(&mut self, worker_id: WorkerId) -> anyhow::Result<()> {
+        let Some(held) = self.poll_buffer.remove(&worker_id) else {
+            return Ok(());
+        };
+
+        self.flush_held_poll(worker_id, held)
+    }
+
+    /// Emits one held poll's wall-time sample.
+    fn flush_held_poll(&mut self, worker_id: WorkerId, held: FinalizedPoll) -> anyhow::Result<()> {
+        let duration =
+            i64::try_from(held.end_ns.saturating_sub(held.poll.start_ns)).unwrap_or(i64::MAX);
         let mut lane_buf = WorkerLaneBuf::default();
         let labels = [
             id_label(
                 LABEL_TASK_ID,
-                i64::try_from(poll.task_id).unwrap_or(i64::MAX),
+                i64::try_from(held.poll.task_id).unwrap_or(i64::MAX),
             ),
             str_label(
                 LABEL_THREAD_NAME,
@@ -379,11 +545,39 @@ impl Dial9Profiler {
             str_label(LABEL_STATE, STATE_POLLING),
         ];
 
-        let locations = synthetic_location(poll.spawn_loc.as_deref().unwrap_or(FRAME_POLLING));
-        self.add_sample(poll.start_ns, end_ns, locations, &values(duration), labels)?;
-        self.counters.poll_samples += 1;
+        let fallback_frame = held.poll.spawn_loc.as_deref().unwrap_or(FRAME_POLLING);
 
-        Ok(())
+        let Some(stack) = held.poll.stack else {
+            let locations = synthetic_location(fallback_frame);
+            self.add_sample(
+                held.poll.start_ns,
+                held.end_ns,
+                locations,
+                &values(duration),
+                labels,
+            )?;
+            self.counters.poll_samples += 1;
+
+            return Ok(());
+        };
+
+        self.with_symbolized_callchain(&stack, |profiler, chain| {
+            let mut locations = chain.locations();
+            if locations.is_empty() {
+                locations.push(synthetic_frame(fallback_frame));
+            }
+
+            profiler.add_sample(
+                held.poll.start_ns,
+                held.end_ns,
+                locations,
+                &values(duration),
+                labels,
+            )?;
+            profiler.counters.poll_samples += 1;
+
+            Ok(())
+        })
     }
 
     /// Closes a park interval, emitting a sample positioned at the interval end. Ignored if no
@@ -539,7 +733,9 @@ mod tests {
 
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use dial9::__trace_format::{InternedString, TraceEvent, encoder::Encoder};
+    use dial9::__trace_format::{
+        InternedString, TraceEvent, encoder::Encoder, types::InternedStackFrames,
+    };
     use libdd_profiling_protobuf::prost_impls as pproto;
 
     const TEST_EPOCH_BASE: i64 = 1_700_000_000_000_000_000;
@@ -556,6 +752,15 @@ mod tests {
     /// The epoch timestamp [`anchored_profiler`]'s clock maps `monotonic_ns` to.
     fn anchored(monotonic_ns: i64) -> i64 {
         TEST_EPOCH_BASE + monotonic_ns
+    }
+
+    /// The current monotonic timestamp under [`anchored_profiler`]'s clock anchor.
+    fn now_monotonic() -> u64 {
+        (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64)
+            .saturating_sub(TEST_EPOCH_BASE as u64)
     }
 
     fn system_time_ns(t: SystemTime) -> i64 {
@@ -690,6 +895,14 @@ mod tests {
         target_worker: u8,
     }
 
+    #[derive(TraceEvent)]
+    struct TaskDumpEvent {
+        #[traceevent(timestamp)]
+        timestamp_ns: u64,
+        task_id: u64,
+        callchain: InternedStackFrames,
+    }
+
     #[derive(Clone)]
     enum Event {
         PollStart {
@@ -718,6 +931,11 @@ mod tests {
             waker_task_id: u64,
             woken_task_id: u64,
             target_worker: u8,
+        },
+        Dump {
+            timestamp_ns: u64,
+            task_id: u64,
+            callchain: Vec<u64>,
         },
     }
 
@@ -781,6 +999,37 @@ mod tests {
             woken_task_id,
             target_worker,
         }
+    }
+
+    fn dump_event(timestamp_ns: u64, task_id: u64, callchain: &[u64]) -> Event {
+        Event::Dump {
+            timestamp_ns,
+            task_id,
+            callchain: callchain.to_vec(),
+        }
+    }
+
+    /// Inserts a held poll directly, standing in for a decoded `PollStart`+`PollEnd` pair.
+    fn held_poll(
+        profiler: &mut Dial9Profiler,
+        worker: WorkerId,
+        task_id: u64,
+        start_ns: u64,
+        end_ns: u64,
+        stack: Option<Vec<u64>>,
+    ) {
+        profiler.poll_buffer.insert(
+            worker,
+            FinalizedPoll {
+                poll: PendingPoll {
+                    start_ns,
+                    task_id: TaskId::from(task_id),
+                    spawn_loc: None,
+                    stack,
+                },
+                end_ns,
+            },
+        );
     }
 
     fn encode_segment(events: &[Event]) -> Vec<u8> {
@@ -853,6 +1102,19 @@ mod tests {
                         target_worker: *target_worker,
                     })
                     .unwrap(),
+                Event::Dump {
+                    timestamp_ns,
+                    task_id,
+                    callchain,
+                } => {
+                    let callchain = enc.intern_stack_frames(callchain).unwrap();
+                    enc.write(&TaskDumpEvent {
+                        timestamp_ns: *timestamp_ns,
+                        task_id: *task_id,
+                        callchain,
+                    })
+                    .unwrap();
+                }
             }
         }
         enc.finish()
@@ -937,11 +1199,13 @@ mod tests {
                 start_ns: 100,
                 task_id: TaskId::from(7),
                 spawn_loc: None,
+                stack: None,
             },
         );
         profiler.finish_poll(worker, 250).unwrap();
 
         assert!(profiler.pending_polls.is_empty());
+        #[cfg(not(feature = "stack-traces"))]
         assert_eq!(
             *profiler.counters(),
             Counters {
@@ -950,8 +1214,10 @@ mod tests {
                 ..Default::default()
             }
         );
+        #[cfg(feature = "stack-traces")]
+        assert!(profiler.poll_buffer.contains_key(&worker));
 
-        let encoded = profiler.serialize().unwrap();
+        let encoded = profiler.finish().unwrap();
         let profile = decode_pprof(&encoded);
         assert_eq!(profile.samples.len(), 1);
         let sample = &profile.samples[0];
@@ -977,6 +1243,7 @@ mod tests {
                 start_ns: 100,
                 task_id: TaskId::from(7),
                 spawn_loc: None,
+                stack: None,
             },
         );
         profiler.finish_poll(worker, 250).unwrap();
@@ -1005,10 +1272,12 @@ mod tests {
                     start_ns: 100,
                     task_id: TaskId::from(7),
                     spawn_loc: None,
+                    stack: None,
                 },
             );
             profiler.finish_poll(worker, end_ns).unwrap();
             assert!(profiler.pending_polls.is_empty());
+            assert!(profiler.poll_buffer.is_empty());
             assert_eq!(*profiler.counters(), Counters::default());
         }
     }
@@ -1651,5 +1920,476 @@ mod tests {
             vec!["src/api/handler.rs:42"]
         );
         assert_eq!(sample_frame_names(&profile, by_task(9)), vec!["polling"]);
+    }
+
+    #[test]
+    fn task_dump_inside_a_poll_attaches_its_stack_to_the_poll_sample() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        // A `TaskDump` for the polled task, decoded between its `PollStart` and `PollEnd`: its
+        // callchain (leaf-first) must be attached to the pending poll.
+        add_event(&mut profiler, dump_event(150, 7, &[0xabc, 0xdef]));
+        let poll = profiler.pending_polls.get(&worker).unwrap();
+        let stack = poll.stack.as_ref().expect("dump stack attached to poll");
+        assert_eq!(stack, &[0xabc, 0xdef]);
+
+        // The poll sample's locations are only the real dump frames (no synthetic root appended).
+        let chain = symbolized_chain(None, stack);
+        let locations = chain.locations();
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].address, 0xabc);
+        assert_eq!(locations[1].address, 0xdef);
+        assert_eq!(profiler.counters().dropped_task_dumps, 0);
+
+        profiler.finish_poll(worker, 250).unwrap();
+        assert!(profiler.pending_polls.is_empty());
+        let encoded = profiler.finish().unwrap();
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 1);
+        assert_eq!(profile.samples[0].location_ids.len(), 2);
+    }
+
+    #[test]
+    fn empty_task_dump_callchain_falls_back_to_synthetic_frame() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        let spawn_loc = profiler.intern_spawn_loc("src/main.rs:42");
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: Some(spawn_loc),
+                stack: None,
+            },
+        );
+
+        add_event(&mut profiler, dump_event(150, 7, &[]));
+        profiler.finish_poll(worker, 250).unwrap();
+        let encoded = profiler.finish().unwrap();
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 1);
+        assert_eq!(
+            sample_frame_names(&profile, &profile.samples[0]),
+            vec!["src/main.rs:42"]
+        );
+    }
+
+    #[test]
+    fn task_dump_without_a_matching_pending_poll_is_ignored() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        // A dump for a *different* task must not attach to task 7's poll — and, since a dump is
+        // only ever used to populate a poll's stack, it must not emit any sample of its own.
+        add_event(&mut profiler, dump_event(150, 9, &[0xabc]));
+        assert!(profiler.pending_polls.get(&worker).unwrap().stack.is_none());
+        assert_eq!(profiler.counters().samples, 0);
+        assert_eq!(profiler.counters().dropped_task_dumps, 1);
+    }
+
+    #[test]
+    fn only_the_first_dump_inside_a_poll_is_attached() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        // Several chains for one yield (e.g. a `tokio::join!`) arrive as several `TaskDump`
+        // events inside the same poll: the first is attached, the rest are dropped.
+        add_event(&mut profiler, dump_event(150, 7, &[0xabc]));
+        add_event(&mut profiler, dump_event(160, 7, &[0xdef]));
+        let poll = profiler.pending_polls.get(&worker).unwrap();
+        let stack = poll.stack.as_ref().expect("first dump attached");
+        assert_eq!(stack, &[0xabc]);
+        assert_eq!(profiler.counters().dropped_task_dumps, 1);
+    }
+
+    #[test]
+    fn spurious_wake_dump_attaches_to_the_held_capture_poll() {
+        // A giant poll G of task 7 yields at its sleep -> capture stamped with G's start; the
+        // immediately following spurious-wake poll T (same task) emits the dump. The dump must
+        // land on G — the poll that captured the frames — not on T.
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        held_poll(&mut profiler, worker, 7, 1_000, 51_000, None);
+
+        // The spurious-wake poll opens and the dump (ts = G.start + 2 ns, the capture stamp)
+        // arrives inside it.
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 51_002,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        add_event(&mut profiler, dump_event(1_002, 7, &[0xabc, 0xdef]));
+
+        let held = profiler.poll_buffer.get(&worker).unwrap();
+        let stack = held
+            .poll
+            .stack
+            .as_ref()
+            .expect("dump attached to the held capture poll");
+        assert_eq!(stack[0], 0xabc);
+        assert!(profiler.pending_polls.get(&worker).unwrap().stack.is_none());
+        assert_eq!(profiler.counters().dropped_task_dumps, 0);
+
+        // T's own PollEnd flushes G (with the real frames); T itself — stackless — is held for
+        // one more poll event with stack traces on, flushed immediately with them off.
+        profiler.finish_poll(worker, 51_005).unwrap();
+        #[cfg(feature = "stack-traces")]
+        {
+            let held = profiler.poll_buffer.get(&worker).unwrap();
+            assert_eq!(held.poll.start_ns, 51_002);
+            assert!(
+                held.poll.stack.is_none(),
+                "the spurious poll stays stackless"
+            );
+        }
+        #[cfg(not(feature = "stack-traces"))]
+        assert!(
+            profiler.poll_buffer.is_empty(),
+            "nothing is held without stack traces"
+        );
+        assert!(!profiler.serialize().unwrap().buffer.is_empty());
+    }
+
+    #[test]
+    fn real_resume_dump_falls_back_to_the_open_poll() {
+        // Capture poll G ends -> held; spurious poll T opens and ends -> G is flushed, T held; the
+        // next real resume poll P2 opens, and the dump (ts = G.start) arrives inside it.
+        // Containment against held T fails (ts < T.start), so the fallback attaches to the open
+        // P2 — the real resume at the captured suspension point.
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        profiler.finish_poll(worker, 150).unwrap();
+        held_poll(&mut profiler, worker, 7, 200, 250, None);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 300,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        add_event(&mut profiler, dump_event(100, 7, &[0xabc]));
+
+        let open = profiler.pending_polls.get(&worker).unwrap();
+        let stack = open
+            .stack
+            .as_ref()
+            .expect("dump fell back to the open poll");
+        assert_eq!(stack[0], 0xabc);
+    }
+
+    #[test]
+    fn second_chain_of_a_capture_is_never_rematched_against_the_open_poll() {
+        // Two dumps with the same capture timestamp: the first fills the held poll, the second is
+        // a later chain of the same multi-chain capture — it must not fall through to the open
+        // poll of the same task, which describes a different suspension.
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        held_poll(&mut profiler, worker, 7, 100, 150, None);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 200,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        add_event(&mut profiler, dump_event(120, 7, &[0xabc]));
+        add_event(&mut profiler, dump_event(120, 7, &[0xdef]));
+
+        let held = profiler.poll_buffer.get(&worker).unwrap();
+        assert_eq!(held.poll.stack.as_ref().unwrap()[0], 0xabc);
+        assert!(profiler.pending_polls.get(&worker).unwrap().stack.is_none());
+        assert_eq!(profiler.counters().dropped_task_dumps, 1);
+    }
+
+    #[test]
+    fn dump_attaches_to_a_held_poll_on_another_worker() {
+        // The emission poll migrated to worker B, but the capture poll is still held on worker A:
+        // the held scan covers all workers, so the dump lands on A's held poll, not B's open one.
+        let mut profiler = anchored_profiler();
+        let worker_a = WorkerId::from(1u64);
+        let worker_b = WorkerId::from(2u64);
+        held_poll(&mut profiler, worker_a, 7, 100, 150, None);
+        profiler.pending_polls.insert(
+            worker_b,
+            PendingPoll {
+                start_ns: 200,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+
+        add_event(&mut profiler, dump_event(110, 7, &[0xabc]));
+
+        let held = profiler.poll_buffer.get(&worker_a).unwrap();
+        assert_eq!(held.poll.stack.as_ref().unwrap()[0], 0xabc);
+        assert!(
+            profiler
+                .pending_polls
+                .get(&worker_b)
+                .unwrap()
+                .stack
+                .is_none()
+        );
+        assert_eq!(profiler.counters().dropped_task_dumps, 0);
+    }
+
+    #[test]
+    fn serialize_flushes_stacked_holds_but_parks_do_not_flush_any() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        held_poll(&mut profiler, worker, 7, 100, 250, Some(vec![0xabc]));
+        assert_eq!(profiler.counters().samples, 0, "nothing emitted yet");
+
+        profiler.pending_parks.insert(worker, 300);
+        profiler.finish_park(worker, 400, None).unwrap();
+        // The park emits its own sample, but the hold survived.
+        assert!(profiler.poll_buffer.contains_key(&worker));
+
+        let encoded = profiler.serialize().unwrap();
+        // The stacked hold was flushed by serialize, timestamped at its own interval end; the
+        // park sample extends the window to its own end.
+        assert!(!encoded.buffer.is_empty());
+        assert_eq!(system_time_ns(encoded.start), anchored(250));
+        assert_eq!(system_time_ns(encoded.end), anchored(400));
+        assert!(!profiler.poll_buffer.contains_key(&worker));
+    }
+
+    #[test]
+    #[cfg(feature = "stack-traces")]
+    fn a_young_poll_spanning_an_upload_boundary_is_carried_until_flushed() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        let t0 = now_monotonic();
+        let t = |off: u64| t0.saturating_add(off);
+
+        // Upload A: the poll opened but did not end before the seal — no wall sample for it.
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: t(100),
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        profiler.serialize().unwrap();
+        assert!(
+            profiler.pending_polls.contains_key(&worker),
+            "open poll survives the seal"
+        );
+        assert_eq!(profiler.counters().samples, 0);
+
+        // Upload B: the poll ends; the young stackless hold is carried, not flushed.
+        profiler.finish_poll(worker, t(250)).unwrap();
+        profiler.serialize().unwrap();
+        assert!(
+            profiler.poll_buffer.contains_key(&worker),
+            "stackless hold carried"
+        );
+        assert_eq!(profiler.counters().samples, 0);
+
+        // Upload C: the worker's next poll flushes the carried hold at its own end timestamp.
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: t(300),
+                task_id: TaskId::from(8),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        profiler.finish_poll(worker, t(350)).unwrap();
+        let encoded = profiler.serialize().unwrap();
+        assert_eq!(system_time_ns(encoded.start), anchored(t(250) as i64));
+        assert_eq!(system_time_ns(encoded.end), anchored(t(250) as i64));
+        assert!(
+            profiler.poll_buffer.contains_key(&worker),
+            "the 300..350 poll is now the held one"
+        );
+
+        // finish() flushes the still-carried last hold of the run into a fresh accumulator.
+        let encoded = profiler.finish().unwrap();
+        assert_eq!(system_time_ns(encoded.start), anchored(t(350) as i64));
+        assert_eq!(system_time_ns(encoded.end), anchored(t(350) as i64));
+    }
+
+    #[test]
+    #[cfg(feature = "stack-traces")]
+    fn a_dump_arriving_in_the_next_upload_attaches_to_the_carried_hold() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        let t0 = now_monotonic();
+        let t = |off: u64| t0.saturating_add(off);
+
+        held_poll(&mut profiler, worker, 7, t(100), t(150), None);
+        profiler.serialize().unwrap();
+        assert!(profiler.poll_buffer.contains_key(&worker));
+
+        add_event(&mut profiler, dump_event(t(120), 7, &[0xabc]));
+        let held = profiler.poll_buffer.get(&worker).unwrap();
+        let stack = held
+            .poll
+            .stack
+            .as_ref()
+            .expect("dump attached to the carried hold");
+        assert_eq!(stack[0], 0xabc);
+
+        // The stacked hold can receive nothing more, so serialize flushes it into upload B.
+        let encoded = profiler.serialize().unwrap();
+        assert_eq!(system_time_ns(encoded.start), anchored(t(150) as i64));
+        assert_eq!(system_time_ns(encoded.end), anchored(t(150) as i64));
+        assert!(!profiler.poll_buffer.contains_key(&worker));
+        assert_eq!(profiler.counters().dropped_task_dumps, 0);
+    }
+
+    #[test]
+    fn a_stale_stackless_hold_is_flushed_by_serialize() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        held_poll(&mut profiler, worker, 7, 100, 150, None);
+        assert!(!profiler.is_empty(), "the hold is pending data");
+
+        let encoded = profiler.serialize().unwrap();
+        assert!(
+            !profiler.poll_buffer.contains_key(&worker),
+            "a hold past the grace is flushed, not carried"
+        );
+        assert_eq!(system_time_ns(encoded.start), anchored(150));
+        assert_eq!(system_time_ns(encoded.end), anchored(150));
+        assert!(profiler.is_empty(), "accumulator and hold both reset");
+    }
+
+    #[test]
+    fn a_young_stackless_hold_survives_serialize_but_not_the_grace() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        // A 10 ms margin inside/outside the grace so test execution time cannot flip the boundary.
+        let margin = HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64 - 10_000_000;
+        let end_ns = now_monotonic()
+            .saturating_sub(HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64)
+            + margin;
+        held_poll(&mut profiler, worker, 7, end_ns - 50, end_ns, None);
+
+        profiler.serialize().unwrap();
+        assert!(
+            profiler.poll_buffer.contains_key(&worker),
+            "a hold inside the grace is still carried"
+        );
+
+        // Time passes beyond the grace (simulated by backdating the hold's end), and the next
+        // serialize — not the worker, which stays idle — finally flushes it.
+        profiler.poll_buffer.get_mut(&worker).unwrap().end_ns = now_monotonic()
+            .saturating_sub(HELD_POLL_DUMP_SURVIVAL_DURATION.as_nanos() as u64 + margin);
+        profiler.serialize().unwrap();
+        assert!(
+            !profiler.poll_buffer.contains_key(&worker),
+            "a hold past the grace is flushed by the next serialize"
+        );
+    }
+
+    #[test]
+    fn unsymbolized_profiler_does_not_populate_the_cache() {
+        let mut profiler = Dial9Profiler::new().unwrap();
+        let chain = symbolized_chain(profiler.symbolizer.as_mut(), &[0x1, 0x2, 0x3]);
+        assert!(
+            matches!(chain, SymbolizedChain::AddressOnly(_)),
+            "no symbolizer, hence no cache and address-only frames"
+        );
+    }
+
+    #[test]
+    fn symbolizing_profiler_resolves_live_function_address() {
+        let mut profiler = Dial9Profiler::with_symbolization().unwrap();
+        profiler.clock = Some(ClockAnchor {
+            monotonic_ns: 0,
+            epoch_ns: TEST_EPOCH_BASE as u64,
+        });
+        let worker = WorkerId::from(1u64);
+        let addr = (symbolizing_profiler_resolves_live_function_address as *const () as usize
+            as u64)
+            .saturating_add(1);
+        held_poll(&mut profiler, worker, 7, 100, 250, Some(vec![addr]));
+
+        let encoded = profiler.finish().unwrap();
+        let profile = decode_pprof(&encoded);
+        assert_eq!(profile.samples.len(), 1);
+        let frames = sample_frame_names(&profile, &profile.samples[0]);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.contains("symbolizing_profiler_resolves_live_function_address")),
+            "expected symbolized frame, got {frames:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "stack-traces"))]
+    fn without_stack_traces_polls_flush_immediately() {
+        let mut profiler = anchored_profiler();
+        let worker = WorkerId::from(1u64);
+        profiler.pending_polls.insert(
+            worker,
+            PendingPoll {
+                start_ns: 100,
+                task_id: TaskId::from(7),
+                spawn_loc: None,
+                stack: None,
+            },
+        );
+        profiler.finish_poll(worker, 250).unwrap();
+        assert!(
+            profiler.poll_buffer.is_empty(),
+            "nothing is held without stack traces"
+        );
+        assert_eq!(profiler.counters().samples, 1);
     }
 }
