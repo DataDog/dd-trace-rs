@@ -400,6 +400,7 @@ mod metrics_reader;
 #[cfg_attr(docsrs, doc(cfg(feature = "feature-flags")))]
 pub mod openfeature;
 mod otlp_utils;
+pub mod remote_config;
 mod span_exporter;
 mod spans_metrics;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]

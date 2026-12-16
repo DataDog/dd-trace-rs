@@ -13,7 +13,10 @@ use std::{
 
 use crate::{
     core::{
-        configuration::{remote_config::RemoteConfigClientWorker, BaggageTagKeyFilter, Config},
+        configuration::{
+            remote_config::{RemoteConfigClientError, RemoteConfigClientWorker},
+            BaggageTagKeyFilter, Config,
+        },
         constants::{
             RL_EFFECTIVE_RATE, SAMPLING_AGENT_RATE_TAG_KEY, SAMPLING_DECISION_MAKER_TAG_KEY,
             SAMPLING_KNUTH_RATE_TAG_KEY, SAMPLING_RULE_RATE_TAG_KEY,
@@ -21,7 +24,7 @@ use crate::{
         sampling::{mechanism, SamplingDecision},
         telemetry::{init_telemetry, wait_telemetry_stopped, TelemetryUser},
     },
-    create_dd_resource, dd_debug, dd_error,
+    create_dd_resource, dd_debug, dd_error, dd_warn,
     propagation::tracecontext::{ot_extract_rv, ot_set_rv_th},
     resolve_service_name,
     span_exporter::{DatadogExporter, DatadogExporterError, DatadogExporterInitError},
@@ -511,12 +514,20 @@ impl DatadogSpanProcessor {
         // existing runtime
         let span_exporter = DatadogExporter::new(config.clone(), agent_response_handler)?;
 
+        #[cfg(feature = "feature-flags")]
+        crate::openfeature::register_remote_config(&config);
         #[cfg_attr(not(feature = "feature-flags"), allow(unused_variables))]
         let rc_started = config.remote_config_enabled()
             && config.enabled()
             && match RemoteConfigClientWorker::start(config.clone(), span_exporter.shared_runtime())
             {
                 Ok(()) => true,
+                Err(RemoteConfigClientError::AlreadyRunning) => {
+                    // An earlier tracer in this process already polls the Agent.
+                    // A second client would report the same runtime ID.
+                    dd_warn!("RemoteConfigClientWorker.start: a Remote Config client is already running in this process; not starting another");
+                    true
+                }
                 Err(e) => {
                     dd_error!(
                         "RemoteConfigClientWorker.start: Failed to start remote config client: {}",

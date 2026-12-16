@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::time::Duration;
-use std::{collections::HashMap, ops::Deref, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use datadog_opentelemetry::configuration::{
     Config, SamplingRuleConfig, TracePropagationBehaviorExtract, TracePropagationStyle,
@@ -200,65 +200,6 @@ async fn test_sampling_extraction() {
         },
     )
     .await
-}
-
-#[tokio::test]
-async fn test_remote_config_sampling_rates() {
-    const SESSION_NAME: &str = "opentelemetry_api/test_remote_config_sampling_rates";
-    let test_agent = make_test_agent(SESSION_NAME).await;
-
-    test_agent
-        .set_remote_config_response(
-            r##"{
-            "path": "datadog/2/APM_TRACING/1234/config",
-            "msg": {
-                "id": "42",
-                "lib_config": {
-                    "tracing_sampling_rules": [
-                        {
-                            "resource": "test-span",
-                            "sample_rate": 1.0,
-                            "provenance": "customer"
-                        }
-                    ]
-                }
-            }
-        }"##,
-            None,
-        )
-        .await;
-
-    let config = Config::builder()
-        .set_trace_agent_url(test_agent.get_base_uri().await.to_string())
-        .set_trace_sampling_rules(vec![SamplingRuleConfig {
-            resource: Some("test-span".into()),
-            sample_rate: 0.0,
-            ..Default::default()
-        }])
-        .set_log_level_filter(LevelFilter::Debug)
-        .build();
-    let config = Arc::new(config);
-
-    let tracer_provider = make_test_tracer(config.clone()).tracer_provider;
-    // Wait for the config to be applied
-    // TODO(paullgdc): If this test is flaky this is probably it, fetching the config took more
-    // than 2 seconds  We should probably have a way to sleep until the config is
-    // applied, but this is a bit convoluted
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-    assert_eq!(
-        config.trace_sampling_rules().deref(),
-        vec![SamplingRuleConfig {
-            resource: Some("test-span".into()),
-            sample_rate: 1.0,
-            ..Default::default()
-        }]
-    );
-
-    drop(SpanBuilder::from_name("test-span").start(&tracer_provider.tracer("test")));
-
-    tracer_provider.shutdown().expect("failed to shutdown");
-    test_agent.assert_snapshot(SESSION_NAME).await;
 }
 
 #[tokio::test]

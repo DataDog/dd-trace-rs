@@ -27,6 +27,10 @@ use std::sync::Arc;
 use libdd_shared_runtime::BasicRuntime;
 
 use crate::core::configuration::{Config, FeatureFlagsSource};
+use crate::remote_config::{
+    self, ParseError, ProductListener, RegisterError, RemoteConfigCapabilities,
+    RemoteConfigContent, RemoteConfigProduct,
+};
 use state::FlagsState;
 
 /// Default for `DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS`.
@@ -37,6 +41,61 @@ pub(crate) const DEFAULT_INITIALIZATION_TIMEOUT_MS: u64 = 10_000;
 /// Returns without waiting for the request to complete.
 pub fn flush() {
     FlagsState::global().request_flush();
+}
+
+/// `FFE_FLAGS` payload: a Universal Flag Configuration, compiled once by libdd-ffe.
+///
+/// libdd-ffe is built without its own Remote Config integration, which targets
+/// a different `libdd-remote-config` release, so the parser lives here.
+struct FfeFlagsConfig(Arc<libdd_ffe::rules_based::Configuration>);
+
+impl std::fmt::Debug for FfeFlagsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfeFlagsConfig").finish_non_exhaustive()
+    }
+}
+
+impl RemoteConfigContent for FfeFlagsConfig {
+    const PRODUCT: RemoteConfigProduct = RemoteConfigProduct::FfeFlags;
+
+    fn parse(data: &[u8]) -> Result<Self, ParseError> {
+        let ufc = libdd_ffe::rules_based::UniversalFlagConfig::from_json(data.to_vec())?;
+        Ok(Self(Arc::new(
+            libdd_ffe::rules_based::Configuration::from_server_response(ufc),
+        )))
+    }
+}
+
+/// Writes delivered flag configurations into [`FlagsState`].
+struct FlagsListener(Arc<FlagsState>);
+
+impl ProductListener<FfeFlagsConfig> for FlagsListener {
+    fn apply(&self, path: &str, config: &FfeFlagsConfig) -> Result<(), String> {
+        self.0.apply(path, Arc::clone(&config.0));
+        Ok(())
+    }
+
+    fn remove(&self, path: &str) {
+        self.0.remove(path);
+    }
+}
+
+/// Subscribes the tracer's Remote Config client to `FFE_FLAGS`.
+///
+/// Goes through the same public hook an external crate would use. Called by
+/// the span processor before the client starts.
+pub(crate) fn register_remote_config(config: &Config) {
+    if config.feature_flags_source() != FeatureFlagsSource::RemoteConfig {
+        return;
+    }
+    match remote_config::register_product::<FfeFlagsConfig>(
+        vec![RemoteConfigCapabilities::FfeFlagConfigurationRules],
+        FlagsListener(FlagsState::global()),
+    ) {
+        // A later tracer in the same process reuses the first registration.
+        Ok(()) | Err(RegisterError::AlreadyRegistered(_)) => {}
+        Err(e) => crate::dd_error!("Feature flags: {e}"),
+    }
 }
 
 /// Called by the span processor once the tracer runtime runs.
