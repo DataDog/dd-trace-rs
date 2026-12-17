@@ -34,7 +34,8 @@ struct CapturedRequest {
     body: String,
 }
 
-/// A mock server that serves the agent `/info` endpoint and captures OTLP `/v1/traces` POSTs.
+/// A mock server that serves the agent `/info` endpoint and captures every request it receives
+/// (OTLP `/v1/traces` and native `/v0.4/traces` alike).
 struct MockCollector {
     base_url: String,
     rx: mpsc::UnboundedReceiver<CapturedRequest>,
@@ -79,6 +80,31 @@ impl MockCollector {
                 Err(_) => return None,
             }
         }
+    }
+
+    /// Waits for the next request whose path contains `needle`, with a timeout.
+    async fn next_request_with_path(&mut self, needle: &str) -> Option<CapturedRequest> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, self.rx.recv()).await {
+                Ok(Some(req)) if req.path.contains(needle) => return Some(req),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Returns the paths of all requests received, stopping once the collector has been idle for a
+    /// short grace period (the server records a request just after answering it).
+    async fn drain_paths(&mut self) -> Vec<String> {
+        let mut paths = Vec::new();
+        while let Ok(Some(req)) =
+            tokio::time::timeout(Duration::from_millis(500), self.rx.recv()).await
+        {
+            paths.push(req.path);
+        }
+        paths
     }
 }
 
@@ -328,33 +354,46 @@ async fn test_native_export_unchanged_without_otlp() {
         .set_otel_traces_exporter("console".to_string())
         .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url));
 
-    std::thread::spawn(move || emit_one_sampled_span(cfg));
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
 
-    // The native export goes to the agent, nothing is sent to the OTLP endpoint.
-    let got = tokio::time::timeout(Duration::from_secs(3), collector.next_trace_request()).await;
+    // The native export goes to the agent...
     assert!(
-        matches!(got, Ok(None) | Err(_)),
-        "no OTLP request expected without `otlp` exporter, but received: {got:?}"
+        collector
+            .next_request_with_path("/v0.4/traces")
+            .await
+            .is_some(),
+        "expected a native /v0.4/traces request"
+    );
+    // ...and nothing is sent to the OTLP endpoint.
+    let paths = collector.drain_paths().await;
+    assert!(
+        !paths.iter().any(|p| p.contains("/v1/traces")),
+        "no OTLP request expected without `otlp` exporter, but received: {paths:?}"
     );
 }
 
-/// `OTEL_SDK_DISABLED=true` maps to `enabled = false` (see the config tests), which must win over
-/// `OTEL_TRACES_EXPORTER=otlp`.
+/// `OTEL_TRACES_EXPORTER=none` disables tracing: nothing is exported, neither over OTLP nor to the
+/// Datadog agent, even though an OTLP endpoint is configured.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_disabled_tracing_does_not_export_over_otlp() {
+async fn test_traces_exporter_none_does_not_export() {
     let mut collector = MockCollector::start().await;
 
     let mut cfg = Config::builder();
-    cfg.set_enabled(false)
-        .set_trace_agent_url(collector.base_url.clone())
-        .set_otel_traces_exporter("otlp".to_string())
+    cfg.set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("none".to_string())
         .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url));
 
-    std::thread::spawn(move || emit_one_sampled_span(cfg));
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
 
-    let got = tokio::time::timeout(Duration::from_secs(3), collector.next_trace_request()).await;
+    let paths = collector.drain_paths().await;
     assert!(
-        matches!(got, Ok(None) | Err(_)),
-        "no OTLP request expected when tracing is disabled, but received: {got:?}"
+        !paths
+            .iter()
+            .any(|p| p.contains("/v1/traces") || p.contains("/v0.4/traces")),
+        "no trace export expected with exporter `none`, but received: {paths:?}"
     );
 }
