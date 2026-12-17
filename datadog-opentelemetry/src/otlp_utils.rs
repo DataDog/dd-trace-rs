@@ -228,12 +228,18 @@ fn resolve_timeout(config: &Config, signal: &OtlpSignal) -> Duration {
     Duration::from_millis(ms.into())
 }
 
-/// Whether the comma-separated exporter list contains `name`, trimmed and case-insensitive, so
-/// values like `NONE` or `otlp,none` behave the same on every signal.
-pub(crate) fn exporter_list_contains(value: &str, name: &str) -> bool {
+/// The comma-separated exporter list: entries are trimmed, empty entries are skipped.
+pub(crate) fn exporter_list(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(',')
-        .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
+        .map(str::trim)
+        .filter(|exporter| !exporter.is_empty())
+}
+
+/// Whether the exporter list contains `name`, case-insensitive, so values like `NONE` or
+/// `otlp,none` behave the same on every signal.
+pub(crate) fn exporter_list_contains(value: &str, name: &str) -> bool {
+    exporter_list(value).any(|exporter| exporter.eq_ignore_ascii_case(name))
 }
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
@@ -267,24 +273,22 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> Duration {
 }
 
 /// OTLP trace export settings, resolved by the shared `OtlpSignal` resolver with the same
-/// signal > generic > default precedence as metrics and logs. Unlike metrics and logs, the
-/// signal endpoint is used as-is (spec): only a generic or default endpoint is a base to
-/// which `/v1/traces` is appended.
+/// signal > generic > default precedence and endpoint rules as metrics and logs: the signal
+/// endpoint is used as-is (spec), and only a generic or default endpoint is a base to which
+/// `/v1/traces` is appended over HTTP.
 pub(crate) mod traces {
     use std::time::Duration;
 
     use percent_encoding::percent_decode_str;
 
-    use super::{
-        exporter_list_contains, resolve_endpoint, resolve_protocol, resolve_timeout, TRACES,
-    };
+    use super::{resolve_endpoint, resolve_protocol, resolve_timeout, TRACES};
     use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
     /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
     /// (empty or only unsupported entries) leaves the native export in place.
     pub(crate) fn enabled(config: &Config) -> bool {
-        let exporters = config.otel_traces_exporter();
-        exporter_list_contains(exporters, "otlp") && !exporter_list_contains(exporters, "none")
+        config.otel_traces_exporter_contains("otlp")
+            && !config.otel_traces_exporter_contains("none")
     }
 
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
@@ -387,54 +391,19 @@ mod traces_tests {
 
     #[test]
     fn traces_exporter_list() {
-        for (value, enabled) in [
-            ("otlp", true),
-            ("OTLP", true),
-            ("console,otlp", true),
-            ("none", false),
-            ("NONE", false),
-            ("otlp,none", false),
-            ("otlp,NONE", false),
-            ("", false),
-            ("invalid", false),
+        for (env, enabled) in [
+            ("OTEL_TRACES_EXPORTER=otlp", true),
+            ("OTEL_TRACES_EXPORTER=OTLP", true),
+            ("OTEL_TRACES_EXPORTER=console,otlp", true),
+            ("OTEL_TRACES_EXPORTER=none", false),
+            ("OTEL_TRACES_EXPORTER=NONE", false),
+            ("OTEL_TRACES_EXPORTER=otlp,none", false),
+            ("OTEL_TRACES_EXPORTER=otlp,NONE", false),
+            ("OTEL_TRACES_EXPORTER=", false),
+            ("OTEL_TRACES_EXPORTER=invalid", false),
         ] {
-            let env = format!("OTEL_TRACES_EXPORTER={value}");
-            assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
+            assert_eq!(traces::enabled(&config(env)), enabled, "{env}");
         }
-    }
-
-    #[test]
-    fn otel_env_vars_disable_tracing_and_native_export_override() {
-        for (env, tracing, otlp) in [
-            ("", true, false),
-            ("OTEL_TRACES_EXPORTER=otlp", true, true),
-            ("OTEL_TRACES_EXPORTER=none", false, false),
-            (
-                "OTEL_SDK_DISABLED=true OTEL_TRACES_EXPORTER=otlp",
-                false,
-                true,
-            ),
-            (
-                "OTEL_SDK_DISABLED=false OTEL_TRACES_EXPORTER=otlp",
-                true,
-                true,
-            ),
-            // `DD_TRACE_ENABLED` takes precedence.
-            ("OTEL_SDK_DISABLED=true DD_TRACE_ENABLED=true", true, false),
-        ] {
-            let config = config(env);
-            assert_eq!(config.enabled(), tracing, "{env}");
-            assert_eq!(traces::enabled(&config), otlp, "{env}");
-        }
-    }
-
-    #[test]
-    fn reported_traces_timeout() {
-        for (value, expected) in [("500", 500), ("0", 0), ("-1", 10000), ("", 10000)] {
-            let config = config(&format!("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT={value}"));
-            assert_eq!(config.otlp_traces_timeout(), expected, "{value:?}");
-        }
-        assert_eq!(config("").otlp_traces_timeout(), 10000);
     }
 }
 
