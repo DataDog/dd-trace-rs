@@ -241,9 +241,9 @@ impl GroupState {
     /// state: the backend maps them to the generic `wall` event (point diamonds).
     pub(super) const fn state_label(self) -> Option<&'static str> {
         match self {
-            GroupState::Polling => Some("polling"),
-            GroupState::Parked => Some("parked"),
-            GroupState::SchedDelay => Some("sched_delay"),
+            GroupState::Polling => Some(super::pprof::STATE_POLLING),
+            GroupState::Parked => Some(super::pprof::STATE_PARKED),
+            GroupState::SchedDelay => Some(super::pprof::STATE_SCHED_DELAY),
             GroupState::Wake => None,
         }
     }
