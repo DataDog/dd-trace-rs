@@ -910,7 +910,11 @@ impl GroupingState {
             *remaining = ((*remaining).min(0) + credit).min(budget);
         }
 
-        self.next_budget_rollover_ns = Some(now_ns.saturating_add(period_ns));
+        // Advance the previous deadline by the elapsed periods. `now_ns` is the time of the check,
+        // but it shouldn't necessarily be the start of the new period, or it could unduly carry
+        // more debt over than necessary.
+        self.next_budget_rollover_ns =
+            Some(rollover_ns.saturating_add(elapsed_periods.saturating_mul(period_ns)));
     }
 }
 
@@ -1155,8 +1159,8 @@ mod tests {
     #[test]
     fn budget_reloads_on_a_trace_time_period() {
         // A budget of two wake samples over a 1 µs budget period: exhausting the budget engages
-        // grouping until `now + period`, after which `should_group` reloads before entering
-        // grouping.
+        // grouping until the next period boundary on the anchored schedule, after which
+        // `should_group` reloads before entering grouping.
         let cost = estimate_sample_cost(0, 0);
         let mut state = GroupingState::new(GroupingConfig {
             budget_bytes: NonZeroU32::new(2 * cost),
@@ -1184,13 +1188,11 @@ mod tests {
             "overspend from period 1 is deducted from period 2"
         );
 
-        // Next reload is one period later (2_000 + 1_000 = 3_000), not immediately.
+        // Next reload is one period later (old deadline 1_100 + 1_000 = 2_100), not immediately:
+        // a check at 2_050 must not reload a second time within the same period.
         state.charge_sample(cost);
-        assert!(
-            state.should_group(2_500),
-            "not due yet (next reload at 3_000)"
-        );
-        assert!(!state.should_group(3_100), "second period reloaded");
+        assert!(state.should_group(2_050), "not due yet (next reload at 2_100)");
+        assert!(!state.should_group(2_500), "second period reloaded");
         assert_eq!(
             state.remaining_budget_bytes(),
             Some(u64::from(2 * cost)),
@@ -1212,11 +1214,12 @@ mod tests {
         state.charge_sample(350);
         assert!(state.should_group(500));
 
-        // Period 2 (1 elapsed period, +100 -> remaining = -150): grouping stays engaged.
+        // Period 2 (1 elapsed period, +100 -> remaining = -150): grouping stays engaged. The
+        // schedule advances to 2_100 (the old deadline 1_100 plus one period), not 1_200 + 1_000.
         assert!(state.should_group(1_200));
         assert_eq!(state.remaining_budget_bytes(), Some(0));
 
-        // Idle across 2 periods (rollover at 2_200, now = 3_500 -> 2 elapsed periods, +200 ->
+        // Idle across 2 periods (rollover at 2_100, now = 3_500 -> 2 elapsed periods, +200 ->
         // remaining = 50).
         assert!(!state.should_group(3_500));
         assert_eq!(state.remaining_budget_bytes(), Some(50));
@@ -1225,6 +1228,34 @@ mod tests {
         // pooling).
         assert!(!state.should_group(50_000));
         assert_eq!(state.remaining_budget_bytes(), Some(100));
+    }
+
+    #[test]
+    fn a_noop_check_does_not_delay_the_rollover_schedule() {
+        // A late check that spends no budget must not push the next deadline back: re-anchoring
+        // on the check timestamp defers a full period of credit, so debt that should have been
+        // repaid keeps grouping engaged.
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(100),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Anchor period 1 at t = 100 (rollover at 1_100) and overspend by 250 bytes (remaining =
+        // -250).
+        assert!(!state.should_group(100));
+        state.charge_sample(350);
+
+        // Extra no-op check at t = 2_000, between the missed deadline (1_100) and its deadline
+        // + period (2_100): 1 elapsed period, +100 -> remaining = -150, next rollover at 2_100
+        // (not 3_000).
+        assert!(state.should_group(2_000));
+        assert_eq!(state.remaining_budget_bytes(), Some(0));
+
+        // At t = 3_100 the same state must match the no-extra-check case: 2 elapsed periods
+        // since 2_100, +200 -> remaining = 50 (not 50 bytes of debt).
+        assert!(!state.should_group(3_100));
+        assert_eq!(state.remaining_budget_bytes(), Some(50));
     }
 
     #[test]
