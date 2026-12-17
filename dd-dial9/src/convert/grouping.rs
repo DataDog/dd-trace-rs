@@ -12,8 +12,8 @@
 //! - The budget covers `budget_period`, which may be (and by default is) shorter than the upload
 //!   window. It is scaled down by `budget_period / upload_window`
 //!   ([`GroupingConfig::scale_to_upload_window`]) so that the upload window is still bounded by
-//!   roughly one unscaled total budget (`budget_bytes`). Whatever the ratio, each budget period
-//!   gets a fresh budget.
+//!   roughly one unscaled total budget (`budget_bytes`). At each period boundary, unused surplus is
+//!   discarded, while debt carries over into the next period.
 //!
 //! As long as some budget is left, events are registered individually. Once it is consumed, the
 //! profiler enters grouped mode for the remainder of the budget period. Buckets are kept per
@@ -877,6 +877,9 @@ impl GroupingState {
     /// Reloads the budget when the current budget period has elapsed (see
     /// [`GroupingConfig::budget_period`]).
     ///
+    /// Unused surplus from the previous period is discarded (so quiet periods cannot pool into
+    /// later bursts). Negative debt from overspending carries over.
+    ///
     /// Open buckets are deliberately left open: they close on their key's next push,
     /// or at the upload window's drain, so no absorbed sub-event is lost.
     ///
@@ -885,9 +888,13 @@ impl GroupingState {
     /// [`reset_window`](Self::reset_window)), so there is nothing to reload before the first
     /// period ends.
     fn roll_budget_if_due(&mut self, now_ns: u64) {
+        let Some(budget) = self.config.budget_bytes else {
+            return;
+        };
+
+        let period_ns = self.config.budget_period_ns.get();
         let Some(rollover_ns) = self.next_budget_rollover_ns else {
-            self.next_budget_rollover_ns =
-                Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
+            self.next_budget_rollover_ns = Some(now_ns.saturating_add(period_ns));
             return;
         };
 
@@ -895,9 +902,15 @@ impl GroupingState {
             return;
         }
 
-        self.remaining_bytes = self.config.budget_bytes.map(|b| i64::from(b.get()));
-        self.next_budget_rollover_ns =
-            Some(now_ns.saturating_add(self.config.budget_period_ns.get()));
+        let elapsed_periods = (now_ns - rollover_ns) / period_ns + 1;
+        let budget = i64::from(budget.get());
+        let credit = budget * elapsed_periods as i64;
+
+        if let Some(remaining) = &mut self.remaining_bytes {
+            *remaining = ((*remaining).min(0) + credit).min(budget);
+        }
+
+        self.next_budget_rollover_ns = Some(now_ns.saturating_add(period_ns));
     }
 }
 
@@ -1162,22 +1175,56 @@ mod tests {
         // Before the period end: still grouped.
         assert!(state.should_group(500));
 
-        // Past the period end (100 + 1_000): reloads and avoids entering grouping.
+        // Past the period end (100 + 1_000): reloads and avoids entering grouping, carrying over
+        // the one-sample overspend from period 1 (`-cost + 2 * cost = cost`).
         assert!(!state.should_group(2_000), "budget reloaded");
         assert_eq!(
             state.remaining_budget_bytes(),
-            Some(u64::from(2 * cost)),
-            "full budget again"
+            Some(u64::from(cost)),
+            "overspend from period 1 is deducted from period 2"
         );
 
         // Next reload is one period later (2_000 + 1_000 = 3_000), not immediately.
-        state.charge_sample(cost);
         state.charge_sample(cost);
         assert!(
             state.should_group(2_500),
             "not due yet (next reload at 3_000)"
         );
         assert!(!state.should_group(3_100), "second period reloaded");
+        assert_eq!(
+            state.remaining_budget_bytes(),
+            Some(u64::from(2 * cost)),
+            "no overspend in period 2, so full budget is available in period 3"
+        );
+    }
+
+    #[test]
+    fn heavy_overspend_keeps_grouping_engaged_until_paid_back() {
+        let mut state = GroupingState::new(GroupingConfig {
+            budget_bytes: NonZeroU32::new(100),
+            budget_period_ns: NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN),
+            ..GroupingConfig::default()
+        });
+
+        // Anchor period 1 at t = 100 (rollover at 1_100) and overspend by 250 bytes (remaining =
+        // -250).
+        assert!(!state.should_group(100));
+        state.charge_sample(350);
+        assert!(state.should_group(500));
+
+        // Period 2 (1 elapsed period, +100 -> remaining = -150): grouping stays engaged.
+        assert!(state.should_group(1_200));
+        assert_eq!(state.remaining_budget_bytes(), Some(0));
+
+        // Idle across 2 periods (rollover at 2_200, now = 3_500 -> 2 elapsed periods, +200 ->
+        // remaining = 50).
+        assert!(!state.should_group(3_500));
+        assert_eq!(state.remaining_budget_bytes(), Some(50));
+
+        // Idle across many periods caps the reloaded balance at one period's budget (no surplus
+        // pooling).
+        assert!(!state.should_group(50_000));
+        assert_eq!(state.remaining_budget_bytes(), Some(100));
     }
 
     #[test]
