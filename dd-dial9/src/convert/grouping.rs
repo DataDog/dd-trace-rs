@@ -605,4 +605,33 @@ mod tests {
         let sample = bucket.into_sample(WorkerId::from(3), GroupState::Polling);
         assert_eq!(sample.stack, Some(vec![1, 2]));
     }
+
+    #[test]
+    fn bucket_attach_dump_promotes_longer_unstacked_over_shorter_stacked() {
+        let mut bucket = Bucket::new(0, 1_000, 100);
+        bucket.retain_if_longest(SubPoll {
+            task_id: TaskId::from(1),
+            start_ns: 100,
+            end_ns: 200,
+            stack: Some(vec![0x1]),
+        });
+        bucket.absorb(300);
+        bucket.retain_if_longest(SubPoll {
+            task_id: TaskId::from(2),
+            start_ns: 200,
+            end_ns: 500,
+            stack: None,
+        });
+
+        // A dump landing on the shorter stacked poll does not attach.
+        assert!(!bucket.attach_dump(150, TaskId::from(1), &[0x9]));
+
+        // A dump landing on the longer stackless poll attaches and replaces the shorter stack.
+        assert!(bucket.attach_dump(350, TaskId::from(2), &[0x2, 0x3]));
+        // Once promoted, a subsequent dump on the same poll does not overwrite it.
+        assert!(!bucket.attach_dump(350, TaskId::from(2), &[0x4]));
+
+        let sample = bucket.into_sample(WorkerId::from(0), GroupState::Polling);
+        assert_eq!(sample.stack, Some(vec![0x2, 0x3]));
+    }
 }
