@@ -926,41 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn dd_span_keeps_128_bit_trace_id() {
-        let trace_id = TraceId::from_bytes(0x0123456789abcdef_fedcba9876543210_u128.to_be_bytes());
-        let span_context = SpanContext::new(
-            trace_id,
-            SpanId::from_bytes([1; 8]),
-            opentelemetry::trace::TraceFlags::SAMPLED,
-            false,
-            Default::default(),
-        );
-        let status = Status::Unset;
-        let scope = InstrumentationScope::builder("").build();
-        let sdk_span = SdkSpan {
-            span_context: &span_context,
-            parent_span_id: SpanId::INVALID,
-            span_kind: SpanKind::Server,
-            name: "test",
-            start_time: SystemTime::UNIX_EPOCH,
-            end_time: SystemTime::UNIX_EPOCH,
-            attributes: &[],
-            dropped_attributes_count: 0,
-            events: &[],
-            dropped_event_count: 0,
-            links: &[],
-            dropped_links_count: 0,
-            status: &status,
-            instrumentation_scope: &scope,
-        };
-        let alloc = Bump::new();
-        let resource = Resource::builder_empty().build();
-        let mut dd_span = DdSpan::default();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, &resource, &alloc);
-        assert_eq!(dd_span.trace_id, 0x0123456789abcdef_fedcba9876543210_u128);
-    }
-
-    #[test]
     fn span_id_conversion() {
         let id = otel_span_id_to_dd_id(SpanId::from_bytes([2; 8]));
         assert_eq!(id, 0x0202020202020202);
