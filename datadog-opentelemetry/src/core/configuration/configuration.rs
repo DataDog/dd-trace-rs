@@ -1304,6 +1304,10 @@ pub struct Config {
     /// Results in dropped spans not being sent to the agent
     trace_stats_computation_enabled: ConfigItem<bool>,
 
+    /// Whether OTLP trace export keeps OpenTelemetry semantics instead of the Datadog mapping.
+    /// Has no effect when traces are not exported over OTLP.
+    trace_otel_semantics_enabled: ConfigItem<bool>,
+
     /// Maximum number of distinct client-side stats aggregation keys per flush period.
     /// Aggregates beyond this limit are collapsed into an overflow bucket.
     trace_stats_cardinality_limit: ConfigItem<usize>,
@@ -1595,6 +1599,7 @@ impl Config {
             log_level_filter: cisu.update_parsed(default.log_level_filter),
             trace_stats_computation_enabled: cisu
                 .update_bool(default.trace_stats_computation_enabled),
+            trace_otel_semantics_enabled: cisu.update_bool(default.trace_otel_semantics_enabled),
             trace_stats_cardinality_limit: cisu
                 .update_parsed(default.trace_stats_cardinality_limit),
             trace_stats_resource_cardinality_limit: cisu
@@ -1734,6 +1739,7 @@ impl Config {
             &self.otel_sdk_disabled,
             &self.log_level_filter,
             &self.trace_stats_computation_enabled,
+            &self.trace_otel_semantics_enabled,
             &self.trace_report_hostname,
             &self.trace_startup_logs,
             &self.hostname,
@@ -1954,6 +1960,11 @@ impl Config {
         *self
             .trace_stats_computation_experimental_client_obfuscation_enabled
             .value()
+    }
+
+    /// Returns whether OTLP trace export keeps OpenTelemetry semantics.
+    pub fn trace_otel_semantics_enabled(&self) -> bool {
+        *self.trace_otel_semantics_enabled.value()
     }
 
     /// Returns whether client-side trace stats computation is enabled.
@@ -2487,6 +2498,10 @@ impl std::fmt::Debug for Config {
                 &self.trace_stats_computation_enabled,
             )
             .field(
+                "trace_otel_semantics_enabled",
+                &self.trace_otel_semantics_enabled,
+            )
+            .field(
                 "trace_propagation_behavior_extract",
                 &self.trace_propagation_behavior_extract,
             )
@@ -2603,6 +2618,10 @@ fn default_config() -> Config {
         trace_stats_computation_enabled: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_STATS_COMPUTATION_ENABLED,
             true,
+        ),
+        trace_otel_semantics_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_OTEL_SEMANTICS_ENABLED,
+            false,
         ),
         trace_stats_cardinality_limit: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_STATS_CARDINALITY_LIMIT,
@@ -2872,6 +2891,13 @@ impl ConfigBuilder {
             if !exporter.eq_ignore_ascii_case("otlp") && !exporter.eq_ignore_ascii_case("none") {
                 dd_warn!("OTEL_TRACES_EXPORTER: unsupported exporter '{exporter}' ignored");
             }
+        }
+
+        // OTel semantics classify client 4xx and 5xx responses as errors; changing the default
+        // keeps any value set by the user.
+        if crate::otlp_utils::traces::otel_semantics(&config) {
+            config.trace_http_client_error_statuses.default_value =
+                HttpErrorStatuses::range(400..=599);
         }
 
         // resolve dogstatsd_agent_url
@@ -3487,6 +3513,17 @@ impl ConfigBuilder {
     /// Env variable: `DD_LOG_LEVEL`
     pub fn set_log_level_filter(&mut self, filter: LevelFilter) -> &mut Self {
         self.config.log_level_filter.set_code(filter);
+        self
+    }
+
+    /// Keep OpenTelemetry semantics, instead of the Datadog attribute mapping, when exporting
+    /// traces over OTLP. Has no effect when traces are not exported over OTLP.
+    ///
+    /// **Default**: `false`
+    ///
+    /// Env variable: `DD_TRACE_OTEL_SEMANTICS_ENABLED`
+    pub fn set_trace_otel_semantics_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.config.trace_otel_semantics_enabled.set_code(enabled);
         self
     }
 
@@ -4470,6 +4507,19 @@ mod tests {
             ])
             .as_deref()
         );
+    }
+
+    #[test]
+    fn test_otel_semantics_enabled_config() {
+        assert!(!Config::builder().build().trace_otel_semantics_enabled());
+
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("DD_TRACE_OTEL_SEMANTICS_ENABLED", "true")],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+        assert!(config.trace_otel_semantics_enabled());
     }
 
     #[test]

@@ -90,6 +90,7 @@ pub struct PreSampledSpan<'a> {
     pub resource: &'a opentelemetry_sdk::Resource,
     pub alloc: &'a Bump,
     span_attrs: AttributeIndices,
+    otel_semantics: bool,
 }
 
 impl<'a> PreSampledSpan<'a> {
@@ -107,7 +108,14 @@ impl<'a> PreSampledSpan<'a> {
             resource,
             alloc,
             span_attrs: AttributeIndices::from_attribute_slice(attributes),
+            otel_semantics: false,
         }
+    }
+
+    /// Resolves the name and resource as exported over OTLP with OTel semantics.
+    pub fn with_otel_semantics(mut self, otel_semantics: bool) -> Self {
+        self.otel_semantics = otel_semantics;
+        self
     }
 }
 
@@ -157,6 +165,10 @@ impl<'a> OtelSpan<'a> for PreSampledSpan<'a> {
 
     fn otel_resource(&self) -> &'a opentelemetry_sdk::Resource {
         self.resource
+    }
+
+    fn otel_semantics(&self) -> bool {
+        self.otel_semantics
     }
 }
 
@@ -218,6 +230,7 @@ pub struct OtelSamplingData<'a> {
     span_kind: opentelemetry::trace::SpanKind,
     attributes: &'a [KeyValue],
     resource: &'a RwLock<opentelemetry_sdk::Resource>,
+    otel_semantics: bool,
 }
 
 impl<'a> OtelSamplingData<'a> {
@@ -246,7 +259,14 @@ impl<'a> OtelSamplingData<'a> {
             span_kind,
             attributes,
             resource,
+            otel_semantics: false,
         }
+    }
+
+    /// Resolves the name and resource as exported over OTLP with OTel semantics.
+    pub fn with_otel_semantics(mut self, otel_semantics: bool) -> Self {
+        self.otel_semantics = otel_semantics;
+        self
     }
 }
 
@@ -276,7 +296,8 @@ impl SamplingData for OtelSamplingData<'_> {
             self.attributes,
             &resource_guard,
             &alloc,
-        );
+        )
+        .with_otel_semantics(self.otel_semantics);
         f(s, &span)
     }
 }
@@ -501,6 +522,21 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_http_method_resource_under_otel_semantics() {
+        let attrs = vec![
+            KeyValue::new("http.request.method", "PROPFIND"),
+            KeyValue::new("http.route", "/"),
+        ];
+        let resource = create_empty_resource();
+        let alloc = Bump::new();
+        let span = PreSampledSpan::new("test", SpanKind::Server, &attrs, &resource, &alloc);
+        assert_eq!(span.resource(), "PROPFIND /");
+
+        let span = span.with_otel_semantics(true);
+        assert_eq!(span.resource(), "HTTP /");
+    }
+
+    #[test]
     fn test_env_from_attributes() {
         let attrs = vec![KeyValue::new("datadog.env", "production")];
         let resource = create_empty_resource();
@@ -539,7 +575,7 @@ mod tests {
         };
         let alloc = Bump::new();
         let mut dd_span = DdSpan::default();
-        otel_span_to_dd_span(&mut dd_span, &sdk_span, resource, &alloc);
+        otel_span_to_dd_span(&mut dd_span, &sdk_span, resource, &alloc, false);
         dd_span
             .meta
             .get(&SpanStr::from_str(key))

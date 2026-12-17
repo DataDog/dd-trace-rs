@@ -59,6 +59,7 @@ fn bench_span_transformation<M: criterion::measurement::Measurement + Measuremen
                             &input_span,
                             &input_resource,
                             &arena,
+                            false,
                         );
                         black_box(&dd_span);
                         // Return the span to the pool, as dropping the exporter's
