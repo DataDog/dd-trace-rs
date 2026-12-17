@@ -6,6 +6,7 @@ members = [
     "datadog-opentelemetry",
     "datadog-opentelemetry/examples/propagator",
     "datadog-opentelemetry/examples/simple_tracing",
+    "datadog-opentelemetry/examples/feature_flags",
     "datadog-telemetry-api",
     "tools",
 ]
@@ -42,6 +43,13 @@ libdd-shared-runtime = { version = "8.0.0", default-features = false }
 libdd-remote-config = { version = "9.0.0", default-features = false, features = [
     "client",
 ] }
+# Feature Flagging & Experimentation evaluator. Not yet published to crates.io in a
+# version compatible with the libdd-* crates above, so it is pinned to the
+# libdatadog commit that released them. Only its evaluator and exposure
+# primitives are used (no remote-config feature), so it shares no types with
+# the crates.io libdd-* dependencies.
+# TODO(feature-flags): switch to a crates.io release before publishing.
+libdd-ffe = { git = "https://github.com/DataDog/libdatadog", rev = "4a37a383b470f36fe514e44f19b88150dc08b124", default-features = false }
 libdd-heap-allocator = { package = "libdd-profiling-heap-allocator", version = "1.2.0", default-features = false }
 # The opentelemetry versions are pinned temporarily, because 0.33.1 introduces
 # an issue that breaks our system tests. This can be relaxed once

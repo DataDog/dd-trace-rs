@@ -17,6 +17,8 @@ use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 
 mod datadog_telemetry_api;
+#[cfg(feature = "feature-flags")]
+mod feature_flags;
 mod logs;
 mod mapping_snapshot;
 mod metrics;

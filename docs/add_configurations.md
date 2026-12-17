@@ -20,7 +20,7 @@ Each configuration entry in `supported-configurations.json` follows this structu
 "DD_CONFIG_NAME": [
   {
     "version": "A",
-    "type": "string|integer|decimal|boolean|array|map",
+    "type": "string|int|decimal|boolean|array|map",
     "default": "default value as string",
     "propertyKeys": [
       "internal_property_name"
@@ -39,7 +39,7 @@ Each configuration entry in `supported-configurations.json` follows this structu
 - **version**: The implementation version of the configuration (available on the FPD). If there is a
   difference with an existing one, it is a different version and you must create a new one on the
   FPD.
-- **type**: Data type - one of: `string`, `integer`, `decimal`, `boolean`, `array`, or `map`. For
+- **type**: Data type - one of: `string`, `int`, `decimal`, `boolean`, `array`, or `map`. For
   now, it is only informative.
 - **default**: Default value as a string (even for non-string types). Also currently only
   informative.

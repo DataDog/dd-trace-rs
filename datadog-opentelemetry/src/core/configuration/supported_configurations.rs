@@ -14,6 +14,9 @@ pub(crate) enum SupportedConfigurations {
     DD_DOGSTATSD_PORT,
     DD_DOGSTATSD_URL,
     DD_ENV,
+    DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS,
+    DD_FEATURE_FLAGS_ENABLED,
+    DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED,
     DD_HOSTNAME,
     DD_INSTRUMENTATION_INSTALL_ID,
     DD_INSTRUMENTATION_INSTALL_TIME,
@@ -103,6 +106,9 @@ impl SupportedConfigurations {
             SupportedConfigurations::DD_DOGSTATSD_PORT => "DD_DOGSTATSD_PORT",
             SupportedConfigurations::DD_DOGSTATSD_URL => "DD_DOGSTATSD_URL",
             SupportedConfigurations::DD_ENV => "DD_ENV",
+            SupportedConfigurations::DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS => "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS",
+            SupportedConfigurations::DD_FEATURE_FLAGS_ENABLED => "DD_FEATURE_FLAGS_ENABLED",
+            SupportedConfigurations::DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED => "DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED",
             SupportedConfigurations::DD_HOSTNAME => "DD_HOSTNAME",
             SupportedConfigurations::DD_INSTRUMENTATION_INSTALL_ID => "DD_INSTRUMENTATION_INSTALL_ID",
             SupportedConfigurations::DD_INSTRUMENTATION_INSTALL_TIME => "DD_INSTRUMENTATION_INSTALL_TIME",
@@ -180,6 +186,9 @@ impl SupportedConfigurations {
 
     pub fn aliases(&self) -> &[&'static str] {
         match self {
+            SupportedConfigurations::DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED => {
+                &["DD_FFE_INTAKE_ENABLED"]
+            }
             SupportedConfigurations::DD_REMOTE_CONFIGURATION_ENABLED => {
                 &["DD_REMOTE_CONFIG_ENABLED"]
             }
@@ -214,6 +223,7 @@ impl SupportedConfigurations {
 
 pub(crate) fn is_alias_deprecated(name: &str) -> bool {
     match name {
+        "DD_FFE_INTAKE_ENABLED" => true,
         "DD_REMOTE_CONFIG_ENABLED" => true,
         #[cfg(test)]
         "DD_NONEXISTANT_CONFIGURATION_DEPRECATED_ALIAS" => true,
