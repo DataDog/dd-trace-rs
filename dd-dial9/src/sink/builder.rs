@@ -6,7 +6,7 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _};
 use http::Uri;
 use libdd_common::tag::Tag;
 
