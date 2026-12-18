@@ -1367,6 +1367,8 @@ pub struct Config {
     appsec_sca_enabled: ConfigItem<Option<bool>>,
     /// Interval by which telemetry events are flushed (seconds)
     telemetry_heartbeat_interval: ConfigItem<f64>,
+    /// Interval by which telemetry extended heartbeat events are sent (seconds)
+    telemetry_extended_heartbeat_interval: ConfigItem<f64>,
 
     /// Partial flush
     trace_partial_flush_enabled: ConfigItem<bool>,
@@ -1609,6 +1611,10 @@ impl Config {
                 default.telemetry_heartbeat_interval,
                 |interval: f64| interval.abs(),
             ),
+            telemetry_extended_heartbeat_interval: cisu.update_parsed_with_transform::<f64, _>(
+                default.telemetry_extended_heartbeat_interval,
+                |interval: f64| interval.abs(),
+            ),
             trace_propagation_behavior_extract: cisu
                 .update_parsed(default.trace_propagation_behavior_extract),
             // OTEL_PROPAGATORS is an alias/fallback for DD_TRACE_PROPAGATION_STYLE. An empty
@@ -1731,6 +1737,7 @@ impl Config {
             &self.telemetry_dependency_collection_enabled,
             &self.appsec_sca_enabled,
             &self.telemetry_heartbeat_interval,
+            &self.telemetry_extended_heartbeat_interval,
             &self.trace_partial_flush_enabled,
             &self.trace_partial_flush_min_spans,
             &self.trace_propagation_behavior_extract,
@@ -2052,6 +2059,11 @@ impl Config {
     /// Returns the telemetry heartbeat interval in seconds.
     pub fn telemetry_heartbeat_interval(&self) -> f64 {
         *self.telemetry_heartbeat_interval.value()
+    }
+
+    /// Returns the telemetry extended heartbeat interval in seconds.
+    pub fn telemetry_extended_heartbeat_interval(&self) -> f64 {
+        *self.telemetry_extended_heartbeat_interval.value()
     }
 
     /// Returns whether OpenTelemetry metrics export is enabled.
@@ -2388,7 +2400,7 @@ impl Config {
             service_name: Some(self.service().to_owned()),
             service_env: self.env().map(str::to_owned),
             service_version: self.version().map(str::to_owned),
-            container_id: libdd_common::entity_id::get_container_id().map(str::to_owned),
+            container_id: libdd_host_identity::entity_id::get_container_id().map(str::to_owned),
             // Advertise that this process publishes per-thread OTel context records. The default
             // metadata leaves `attribute_keys` empty, so we only advertise the implicit index-0 key
             // (`datadog.local_root_span_id`); add more here if `thread_ctx` starts encoding extra
@@ -2607,6 +2619,10 @@ fn default_config() -> Config {
         telemetry_heartbeat_interval: ConfigItem::new(
             SupportedConfigurations::DD_TELEMETRY_HEARTBEAT_INTERVAL,
             60.0,
+        ),
+        telemetry_extended_heartbeat_interval: ConfigItem::new(
+            SupportedConfigurations::DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL,
+            86400.0,
         ),
         trace_partial_flush_enabled: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PARTIAL_FLUSH_ENABLED,
@@ -2962,6 +2978,18 @@ impl ConfigBuilder {
     pub fn set_telemetry_heartbeat_interval(&mut self, seconds: f64) -> &mut Self {
         self.config
             .telemetry_heartbeat_interval
+            .set_code(seconds.abs());
+        self
+    }
+
+    /// Interval in seconds for sending telemetry extended heartbeat messages.
+    ///
+    ///  **Default**: `86400.0`
+    ///
+    /// Env variable: `DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL`
+    pub fn set_telemetry_extended_heartbeat_interval(&mut self, seconds: f64) -> &mut Self {
+        self.config
+            .telemetry_extended_heartbeat_interval
             .set_code(seconds.abs());
         self
     }
@@ -4801,6 +4829,7 @@ mod tests {
                 ("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false"),
                 ("DD_TELEMETRY_LOG_COLLECTION_ENABLED", "false"),
                 ("DD_TELEMETRY_HEARTBEAT_INTERVAL", "42"),
+                ("DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL", "2"),
             ],
             ConfigSourceOrigin::EnvVar,
         ));
@@ -4809,6 +4838,7 @@ mod tests {
         assert!(!config.telemetry_enabled());
         assert!(!config.telemetry_log_collection_enabled());
         assert_eq!(config.telemetry_heartbeat_interval(), 42.0);
+        assert_eq!(config.telemetry_extended_heartbeat_interval(), 2.0);
     }
 
     #[test]
