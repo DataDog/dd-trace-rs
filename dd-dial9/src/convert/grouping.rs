@@ -41,7 +41,7 @@ const LOCATION_COST: u32 = 48;
 /// Estimated size contribution of one label.
 const LABEL_COST: u32 = 32;
 
-const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
+pub(crate) const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
 const DEFAULT_BUDGET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(5_000_000_000).unwrap();
 const DEFAULT_BUCKET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
 const DEFAULT_GROUPING_THRESHOLD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();

@@ -12,7 +12,7 @@ use libdd_common::tag::Tag;
 use super::{
     DEFAULT_FLUSH_PERIOD, DEFAULT_QUEUE_BYTE_LIMIT, DEFAULT_SHUTDOWN_TIMEOUT, UPLOAD_TIMEOUT,
 };
-use crate::convert::grouping::GroupingConfig;
+use crate::convert::grouping::{DEFAULT_BUDGET_BYTES, GroupingConfig};
 use crate::export::{DEFAULT_AGENT_URL, Endpoint, EndpointSpec, UploaderConfig};
 
 /// Validated, default-resolved uploader configuration produced by
@@ -251,9 +251,7 @@ impl Dial9UploaderBuilder {
             Some(bytes) => {
                 NonZeroU32::new(bytes).context("grouping budget bytes must be greater than zero")?
             }
-            None => defaults
-                .budget_bytes
-                .expect("default GroupingConfig has a budget"),
+            None => DEFAULT_BUDGET_BYTES,
         };
 
         // Scale the per-upload-window budget down to one budget period.
