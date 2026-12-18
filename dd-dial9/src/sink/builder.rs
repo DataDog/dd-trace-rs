@@ -6,8 +6,7 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _};
-use http::Uri;
+use anyhow::Context as _;
 use libdd_common::tag::Tag;
 
 use super::{
@@ -171,7 +170,7 @@ impl Dial9UploaderBuilder {
     }
 
     /// Validates all builder fields and resolves defaults into a [`ResolvedUploaderConfig`].
-    pub(super) fn resolve(self) -> Result<ResolvedUploaderConfig> {
+    pub(super) fn resolve(self) -> anyhow::Result<ResolvedUploaderConfig> {
         let tags = self.resolve_tags()?;
 
         let queue_byte_limit = self.queue_byte_limit.unwrap_or(DEFAULT_QUEUE_BYTE_LIMIT);
@@ -207,7 +206,7 @@ impl Dial9UploaderBuilder {
         })
     }
 
-    fn resolve_tags(&self) -> Result<Vec<Tag>> {
+    fn resolve_tags(&self) -> anyhow::Result<Vec<Tag>> {
         let service = self
             .service
             .as_deref()
@@ -231,7 +230,7 @@ impl Dial9UploaderBuilder {
         Ok(tags)
     }
 
-    fn resolve_grouping(&self, flush_period: Duration) -> Result<GroupingConfig> {
+    fn resolve_grouping(&self, flush_period: Duration) -> anyhow::Result<GroupingConfig> {
         if self.grouping_disabled {
             return Ok(GroupingConfig::disabled());
         }
@@ -268,19 +267,18 @@ impl Dial9UploaderBuilder {
     }
 }
 
-fn resolve_endpoint(endpoint: Option<Endpoint>) -> Result<EndpointSpec> {
+fn resolve_endpoint(endpoint: Option<Endpoint>) -> anyhow::Result<EndpointSpec> {
     let endpoint = endpoint.unwrap_or_else(|| Endpoint::Agent {
         url: DEFAULT_AGENT_URL.to_string(),
     });
 
     match endpoint {
         Endpoint::Agent { url } => {
-            let uri: Uri = url
-                .parse()
+            let uri = libdd_common::parse_uri(&url)
                 .with_context(|| format!("{url:?} is not a valid agent URL"))?;
             anyhow::ensure!(
-                uri.scheme().is_some(),
-                "{url:?} must include a scheme (e.g. http://)"
+                matches!(uri.scheme_str(), Some("http" | "https" | "unix")),
+                "{url:?} must use an http://, https://, or unix:// scheme"
             );
             EndpointSpec::agent(uri)
         }
@@ -518,6 +516,42 @@ mod tests {
             .err()
             .expect("scheme-less agent URL must be rejected");
         assert!(err.to_string().contains("scheme"));
+    }
+
+    #[test]
+    fn unix_socket_agent_url_resolves() {
+        let resolved = agent_builder("unix:///var/run/datadog/apm.socket")
+            .resolve()
+            .expect("unix socket agent URL must resolve");
+
+        let EndpointSpec::Agent(endpoint) = resolved.config.endpoint else {
+            panic!("expected Agent endpoint");
+        };
+        assert_eq!(endpoint.url.scheme_str(), Some("unix"));
+        assert_eq!(endpoint.url.path(), "/profiling/v1/input");
+        let path = libdd_common::connector::uds::socket_path_from_uri(&endpoint.url)
+            .expect("unix socket URI must decode back to the socket path");
+        assert_eq!(path, std::path::Path::new("/var/run/datadog/apm.socket"));
+    }
+
+    #[test]
+    fn empty_unix_socket_url_fails_resolve() {
+        assert!(agent_builder("unix://").resolve().is_err());
+    }
+
+    #[test]
+    fn unsupported_agent_url_scheme_fails_resolve() {
+        for url in [
+            "ftp://127.0.0.1:8126",
+            "file:///tmp/profile.out",
+            r"windows:\\.\pipe\dd-agent",
+        ] {
+            let err = agent_builder(url)
+                .resolve()
+                .err()
+                .unwrap_or_else(|| panic!("{url:?} must be rejected"));
+            assert!(err.to_string().contains("scheme"), "err: {err}");
+        }
     }
 
     #[test]
