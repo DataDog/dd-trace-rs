@@ -70,7 +70,7 @@ pub fn create_meter_provider(
         return SdkMeterProvider::builder().build();
     }
 
-    let mut endpoint = match get_otlp_metrics_endpoint(&config, &protocol) {
+    let endpoint = match get_otlp_metrics_endpoint(&config, &protocol) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             dd_warn!(
@@ -81,19 +81,12 @@ pub fn create_meter_provider(
         }
     };
 
-    if matches!(protocol, OtlpProtocol::HttpProtobuf) && !endpoint.ends_with("/v1/metrics") {
-        endpoint = endpoint.trim_end_matches('/').to_string();
-        if !endpoint.is_empty() {
-            endpoint.push_str("/v1/metrics");
-        }
-    }
-
     let temporality = config
         .otel_metrics_temporality_preference()
         .unwrap_or(opentelemetry_sdk::metrics::Temporality::Delta);
     let timeout = Duration::from_millis(get_otlp_metrics_timeout(&config) as u64);
 
-    let exporter = match build_exporter(protocol, endpoint.clone(), timeout, temporality) {
+    let exporter = match build_exporter(protocol, endpoint, timeout, temporality) {
         Ok(exporter) => exporter,
         Err(err) => {
             dd_warn!(

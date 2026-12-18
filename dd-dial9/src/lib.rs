@@ -21,3 +21,5 @@ mod debug_archive;
 mod export;
 #[allow(dead_code)]
 mod stack_curation;
+#[allow(dead_code)]
+mod symbolize;

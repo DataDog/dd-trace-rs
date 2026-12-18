@@ -19,6 +19,7 @@
 //! don't use for performance reasons).
 use std::borrow::Cow;
 use std::fmt;
+use std::num::TryFromIntError;
 
 use anyhow::anyhow;
 
@@ -27,13 +28,27 @@ use dial9::format::decoder::RawEvent;
 use dial9::format::types::{FieldValueRef, InternedString};
 
 /// Worker thread identifier, as encoded on the dial9 wire. `255` marks non-worker threads and `254`
-/// the blocking pool
+/// the blocking pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WorkerId(pub(crate) u64);
+
+impl WorkerId {
+    /// Sentinel ID of events issued from non-worker threads (e.g. `block_on` outside the worker
+    /// pool).
+    pub(crate) const UNKNOWN: Self = Self(255);
+}
 
 impl From<WorkerId> for u64 {
     fn from(w: WorkerId) -> Self {
         w.0
+    }
+}
+
+impl TryFrom<WorkerId> for i64 {
+    type Error = TryFromIntError;
+
+    fn try_from(w: WorkerId) -> Result<Self, Self::Error> {
+        i64::try_from(w.0)
     }
 }
 
@@ -51,6 +66,14 @@ pub(crate) struct TaskId(pub(crate) u64);
 impl From<TaskId> for u64 {
     fn from(t: TaskId) -> Self {
         t.0
+    }
+}
+
+impl TryFrom<TaskId> for i64 {
+    type Error = TryFromIntError;
+
+    fn try_from(t: TaskId) -> Result<Self, Self::Error> {
+        i64::try_from(t.0)
     }
 }
 
@@ -296,6 +319,9 @@ pub(crate) trait Decode {
 
     /// Reads the `worker_id` field at pre-resolved index `idx` as a [`WorkerId`].
     fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError>;
+
+    /// Reads a task ID field at pre-resolved index `idx` as a [`TaskId`].
+    fn task_id_at(&self, idx: usize) -> Result<TaskId, FieldDecodeError>;
 }
 
 impl<'a, 'f> Decode for RawEvent<'a, 'f> {
@@ -366,6 +392,11 @@ impl<'a, 'f> Decode for RawEvent<'a, 'f> {
     #[inline]
     fn worker_id_at(&self, idx: usize) -> Result<WorkerId, FieldDecodeError> {
         Ok(WorkerId::from(self.u64_at(idx)?))
+    }
+
+    #[inline]
+    fn task_id_at(&self, idx: usize) -> Result<TaskId, FieldDecodeError> {
+        Ok(TaskId::from(self.u64_at(idx)?))
     }
 }
 
