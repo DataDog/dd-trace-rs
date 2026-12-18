@@ -17,10 +17,11 @@ use libdd_library_config::tracer_metadata::ThreadLocalMetadata;
 #[cfg(target_os = "linux")]
 use libdd_library_config::tracer_metadata::TracerMetadata;
 
+use libdd_sampling::ParsedSpanSamplingRules;
 use rustc_version_runtime::version;
 
 use super::query_string_obfuscation::QueryStringObfuscation;
-use super::{ParsedSamplingRules, SamplingRuleConfig};
+use super::{ParsedSamplingRules, SamplingRuleConfig, SpanSamplingRuleConfig};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
     OtelBooleanFlag,
@@ -930,6 +931,15 @@ impl HttpErrorStatuses {
     }
 }
 
+impl ConfigParser for ParsedSpanSamplingRules {
+    type Parsed = Self;
+    type ParseError = <Self as FromStr>::Err;
+
+    fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        s.parse()
+    }
+}
+
 impl ConfigParser for HttpErrorStatuses {
     type Parsed = Self;
     type ParseError = String;
@@ -1221,7 +1231,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
+impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, ParsedSpanSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
 impl_config_value_provider!(option: String, f64, bool);
 
 #[derive(Clone)]
@@ -1292,6 +1302,10 @@ pub struct Config {
     /// Maximum number of spans to sample per second
     /// Only applied if trace_sampling_rules are matched
     trace_rate_limit: ConfigItem<i32>,
+
+    /// A list of span sampling rules. Each rule is matched against the spans of a trace whose
+    /// sampling decision is to drop it. The first matching rule decides whether the span is kept.
+    span_sampling_rules: ConfigItem<ParsedSpanSamplingRules>,
 
     /// Disables the library if this is false
     enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -1575,6 +1589,7 @@ impl Config {
                 validate_trace_sample_rate,
             ),
             trace_rate_limit: cisu.update_parsed(default.trace_rate_limit),
+            span_sampling_rules: cisu.update_parsed(default.span_sampling_rules),
 
             enabled: apply_otel_sdk_disabled_to_tracing(
                 cisu.update_parsed_with_transform::<BooleanFlag, _>(
@@ -1720,6 +1735,7 @@ impl Config {
             &self.trace_sampling_rules,
             &self.trace_sample_rate,
             &self.trace_rate_limit,
+            &self.span_sampling_rules,
             &self.enabled,
             &self.otel_sdk_disabled,
             &self.log_level_filter,
@@ -1911,6 +1927,11 @@ impl Config {
     /// Returns the maximum number of traces per second (rate limit).
     pub fn trace_rate_limit(&self) -> i32 {
         *self.trace_rate_limit.value()
+    }
+
+    /// Returns the configured span sampling rules.
+    pub fn span_sampling_rules(&self) -> &[SpanSamplingRuleConfig] {
+        self.span_sampling_rules.value()
     }
 
     /// Returns the configured global trace sample rate (DD_TRACE_SAMPLE_RATE),
@@ -2440,6 +2461,7 @@ impl std::fmt::Debug for Config {
             .field("trace_sampling_rules", &self.trace_sampling_rules)
             .field("trace_sample_rate", &self.trace_sample_rate)
             .field("trace_rate_limit", &self.trace_rate_limit)
+            .field("span_sampling_rules", &self.span_sampling_rules)
             .field("enabled", &self.enabled)
             .field("log_level_filter", &self.log_level_filter)
             .field(
@@ -2548,6 +2570,10 @@ fn default_config() -> Config {
         ),
         trace_sample_rate: ConfigItem::new(SupportedConfigurations::DD_TRACE_SAMPLE_RATE, None),
         trace_rate_limit: ConfigItem::new(SupportedConfigurations::DD_TRACE_RATE_LIMIT, 100),
+        span_sampling_rules: ConfigItem::new(
+            SupportedConfigurations::DD_SPAN_SAMPLING_RULES,
+            ParsedSpanSamplingRules::default(), // Empty rules by default
+        ),
         enabled: ConfigItemWithOverride::new_rc(
             SupportedConfigurations::DD_TRACE_ENABLED,
             TracingEnabled(true),
@@ -3252,6 +3278,19 @@ impl ConfigBuilder {
         self
     }
 
+    /// A JSON array of objects to apply for span sampling. Each rule keeps the matching spans of
+    /// a trace whose sampling decision is to drop it.
+    ///
+    /// **Default**: `[]`
+    ///
+    /// Env variable: `DD_SPAN_SAMPLING_RULES`
+    pub fn set_span_sampling_rules(&mut self, rules: Vec<SpanSamplingRuleConfig>) -> &mut Self {
+        self.config
+            .span_sampling_rules
+            .set_code(ParsedSpanSamplingRules { rules });
+        self
+    }
+
     /// Global trace sample rate. Applied as a catch-all sample rate when no
     /// explicit sampling rule matches.
     ///
@@ -3841,6 +3880,57 @@ mod tests {
                 ..SamplingRuleConfig::default()
             }
         );
+    }
+
+    #[test]
+    fn test_span_sampling_rules() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [(
+                "DD_SPAN_SAMPLING_RULES",
+                r#"[{"service":"web","name":"http.*","max_per_second":10}]"#,
+            )],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+
+        assert_eq!(
+            config.span_sampling_rules(),
+            &[SpanSamplingRuleConfig {
+                service: Some("web".to_string()),
+                name: Some("http.*".to_string()),
+                resource: None,
+                tags: Default::default(),
+                sample_rate: 1.0,
+                max_per_second: Some(10.0),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_span_sampling_rules_code_overrides_env() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("DD_SPAN_SAMPLING_RULES", r#"[{"service":"web"}]"#)],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let mut builder = Config::builder_with_sources(&sources);
+        builder.set_span_sampling_rules(vec![]);
+        let config = builder.build();
+
+        assert!(config.span_sampling_rules().is_empty());
+    }
+
+    #[test]
+    fn test_span_sampling_rules_invalid_json_uses_default() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("DD_SPAN_SAMPLING_RULES", "not json")],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+
+        assert!(config.span_sampling_rules().is_empty());
     }
 
     #[test]

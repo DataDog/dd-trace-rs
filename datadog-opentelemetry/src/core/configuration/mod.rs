@@ -38,3 +38,5 @@ pub(crate) use query_string_obfuscation::QueryStringObfuscation;
 
 mod sampling_rule_config;
 pub use sampling_rule_config::{ParsedSamplingRules, SamplingRuleConfig};
+
+pub use libdd_sampling::SpanSamplingRuleConfig;
