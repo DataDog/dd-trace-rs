@@ -213,8 +213,8 @@ fn default_otlp_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
 }
 
 /// OTLP trace export settings, with the same signal > generic > default precedence as metrics and
-/// logs.
-#[allow(dead_code)] // used by the trace export, not wired yet
+/// logs. Unlike metrics and logs, the signal endpoint is used as-is (spec): only a generic or
+/// default endpoint is a base to which `/v1/traces` is appended.
 pub(crate) mod traces {
     use std::time::Duration;
 
@@ -226,13 +226,8 @@ pub(crate) mod traces {
     /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
     /// (empty or only unsupported entries) leaves the native export in place.
     pub(crate) fn enabled(config: &Config) -> bool {
-        let has = |name: &str| {
-            config
-                .otel_traces_exporter()
-                .split(',')
-                .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
-        };
-        has("otlp") && !has("none")
+        config.otel_traces_exporter_contains("otlp")
+            && !config.otel_traces_exporter_contains("none")
     }
 
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
@@ -344,17 +339,16 @@ mod traces_tests {
 
     #[test]
     fn traces_exporter_list() {
-        for (value, enabled) in [
-            ("otlp", true),
-            ("OTLP", true),
-            ("console,otlp", true),
-            ("none", false),
-            ("otlp,none", false),
-            ("", false),
-            ("invalid", false),
+        for (env, enabled) in [
+            ("OTEL_TRACES_EXPORTER=otlp", true),
+            ("OTEL_TRACES_EXPORTER=OTLP", true),
+            ("OTEL_TRACES_EXPORTER=console,otlp", true),
+            ("OTEL_TRACES_EXPORTER=none", false),
+            ("OTEL_TRACES_EXPORTER=otlp,none", false),
+            ("OTEL_TRACES_EXPORTER=", false),
+            ("OTEL_TRACES_EXPORTER=invalid", false),
         ] {
-            let env = format!("OTEL_TRACES_EXPORTER={value}");
-            assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
+            assert_eq!(traces::enabled(&config(env)), enabled, "{env}");
         }
     }
 }
