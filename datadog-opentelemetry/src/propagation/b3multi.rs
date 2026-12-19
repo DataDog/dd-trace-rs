@@ -20,7 +20,10 @@ use crate::core::sampling::{priority, SamplingPriority};
 use crate::dd_warn;
 use crate::propagation::{
     carrier::{Extractor, Injector},
-    context::{InjectSpanContext, Sampling, SpanContext},
+    context::{
+        ExtractedSpanContext, InjectSpanContext, InternalInjectSpanContext, PropagationTags,
+        Sampling, SpanContext,
+    },
 };
 
 /// B3 trace ID header. Lower-hex, 16 or 32 chars.
@@ -56,7 +59,12 @@ static B3_HEADER_KEYS: LazyLock<[String; 4]> = LazyLock::new(|| {
 /// Aligning with java is tracked in APMSP-3579 alongside the cross-language
 /// system-tests; it is blocked on APMSP-3578 (resolve_contexts zero-trace
 /// primary fix) because the change widens that bug's surface area.
+#[allow(dead_code)]
 pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
+    extract_internal(carrier).map(ExtractedSpanContext::into_span_context)
+}
+
+pub(crate) fn extract_internal(carrier: &dyn Extractor) -> Option<ExtractedSpanContext> {
     let trace_id_hex = carrier.get(B3_TRACE_ID_KEY)?;
     let trace_id = parse_trace_id(trace_id_hex)?;
 
@@ -67,7 +75,7 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
 
     let priority = extract_priority(carrier);
 
-    Some(SpanContext {
+    Some(ExtractedSpanContext {
         trace_id,
         span_id,
         sampling: Sampling {
@@ -75,7 +83,7 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
             mechanism: None,
         },
         origin: None,
-        tags: std::collections::HashMap::new(),
+        tags: PropagationTags::new(),
         links: Vec::new(),
         is_remote: true,
         tracestate: None,
@@ -83,7 +91,13 @@ pub fn extract(carrier: &dyn Extractor) -> Option<SpanContext> {
 }
 
 /// Inject trace context into a carrier using B3 multi-headers.
+#[allow(dead_code)]
 pub fn inject(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+    let internal = InternalInjectSpanContext::from_public(context);
+    inject_internal(&internal, carrier);
+}
+
+pub(crate) fn inject_internal(context: &InternalInjectSpanContext, carrier: &mut dyn Injector) {
     carrier.set(B3_TRACE_ID_KEY, format_b3_trace_id(context.trace_id));
     carrier.set(B3_SPAN_ID_KEY, format!("{:016x}", context.span_id));
 
