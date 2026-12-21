@@ -15,7 +15,8 @@
 #
 # Writes a markdown report to $REPORT (default: stdout).
 #
-# Requires cargo-deny, jq and dd-rust-license-tool.
+# Requires cargo-deny, at the version pinned in .github/workflows/fix-advisories.yaml as its JSON
+# output is parsed, jq and dd-rust-license-tool.
 
 set -euo pipefail
 shopt -s inherit_errexit

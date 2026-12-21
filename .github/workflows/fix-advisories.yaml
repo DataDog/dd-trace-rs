@@ -46,10 +46,12 @@ jobs:
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
+      # Pinned: scripts/fix_advisories.sh parses its JSON output (diagnostic codes, summary), which a
+      # new version can change
       - name: Install cargo-deny
         uses: taiki-e/install-action@a2a5f6e99e1a31540baa0468acfa302cff0f359f # v2.86.4
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.20.2
 
       # Keep version in sync with: scripts/update_license_3rdparty.sh (TOOL_VERSION) and lint.yaml
       - name: Cache dd-rust-license-tool
