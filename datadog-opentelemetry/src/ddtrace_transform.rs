@@ -98,6 +98,9 @@ pub fn apply_span_sampling<'a>(
         return chunk;
     }
     for span in chunk.iter_mut() {
+        // Match the tag values that get exported: the exporter dedups the tags and keeps the last
+        // value of a key, as when `DD_TAGS` overrides a span tag, but a rule reads the first one.
+        span.dedup();
         if let Some(decision) = span_sampler.sample(span) {
             for (key, value) in decision.metrics() {
                 span.metrics.insert(SpanStr::from_static_str(key), value);
@@ -827,6 +830,26 @@ mod tests {
                 "priority {priority:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_span_sampling_matches_exported_tag_value() {
+        let sampler = span_sampler(r#"[{"tags": {"team": "platform"}}]"#);
+        let mut span = sampled_span("web", "http.request", Some(0.0));
+        span.meta.insert(
+            SpanStr::from_static_str("team"),
+            SpanStr::from_static_str("payments"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("team"),
+            SpanStr::from_static_str("platform"),
+        );
+        let chunk = apply_span_sampling(&sampler, vec![span]);
+
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.mechanism"),
+            Some(8.0)
+        );
     }
 
     #[test]
