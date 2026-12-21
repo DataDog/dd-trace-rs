@@ -81,7 +81,7 @@ jobs:
           read -ra known <<< "$KNOWN_WORKSPACES"
           paths=()
           for workspace in "${workspaces[@]}"; do
-            if [[ ! " ${known[*]} " =~ " ${workspace} " ]]; then
+            if [[ " ${known[*]} " != *" ${workspace} "* ]]; then
               echo "::error::Unknown workspace '${workspace}', expected one of: ${KNOWN_WORKSPACES}"
               exit 1
             fi
