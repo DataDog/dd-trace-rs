@@ -1,22 +1,17 @@
 name: Fix RUSTSEC advisories
 
-# Updates the lockfiles to patched, MSRV-compatible versions of the crates with RUSTSEC advisories
-# (vulnerable, unsound or yanked), and opens (or updates) a pull request listing what was fixed and
-# what needs a manual change. The pull request is not merged automatically: review the lockfile and
-# LICENSE-3rdparty.csv changes (new licenses, bundled C library bumps...) before merging.
+# Updates the root Cargo.lock to patched, MSRV-compatible versions of the crates with RUSTSEC
+# advisories (vulnerable, unsound or yanked), and opens (or updates) a pull request listing what was
+# fixed and what needs a manual change. The pull request is not merged automatically: review the
+# lockfile and LICENSE-3rdparty.csv changes (new licenses, bundled C library bumps...) before merging.
 #
-# Run it manually with `gh workflow run fix-advisories.yaml [-f workspaces="<dir>..."] [-f dry-run=true]`.
+# Run it manually with `gh workflow run fix-advisories.yaml [-f dry-run=true]`.
 
 on:
   schedule:
     - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
   workflow_dispatch:
     inputs:
-      workspaces:
-        description: Space-separated Cargo workspace directories to fix (defaults to WORKSPACES)
-        required: false
-        type: string
-        default: ""
       dry-run:
         description: Only show the change, don't open a pull request
         required: false
@@ -31,9 +26,6 @@ permissions: {}
 
 env:
   BRANCH: bot/fix-advisories
-  # Cargo workspaces fixed by the scheduled runs. Add `instrumentation` and `dd-dial9` to cover them
-  # too.
-  WORKSPACES: "."
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -70,24 +62,11 @@ jobs:
       - name: Fix the advisories
         id: fix
         env:
-          INPUT_WORKSPACES: ${{ inputs.workspaces }}
           REPORT: ${{ runner.temp }}/report.md
         run: |
           set -euo pipefail
 
-          read -ra workspaces <<< "${INPUT_WORKSPACES:-$WORKSPACES}"
-          # The Cargo workspaces of the repository: the directories with a tracked Cargo.lock
-          mapfile -t known < <(git ls-files -- 'Cargo.lock' '*/Cargo.lock' | xargs -n1 dirname)
-          paths=()
-          for workspace in "${workspaces[@]}"; do
-            if [[ " ${known[*]} " != *" ${workspace} "* ]]; then
-              echo "::error::Unknown workspace '${workspace}', expected one of: ${known[*]}"
-              exit 1
-            fi
-            paths+=("${workspace}/Cargo.lock" "${workspace}/LICENSE-3rdparty.csv")
-          done
-
-          ./scripts/fix_advisories.sh "${workspaces[@]}"
+          ./scripts/fix_advisories.sh
           cat "$REPORT"
           cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
 
@@ -97,8 +76,8 @@ jobs:
             exit 0
           fi
 
-          # Only the lockfiles and license files of the fixed workspaces may change
-          unexpected="$(git status --porcelain -- . "${paths[@]/#/:!}")"
+          # Only the lockfile and the license file may change
+          unexpected="$(git status --porcelain -- . ':!Cargo.lock' ':!LICENSE-3rdparty.csv')"
           if [[ -n "$unexpected" ]]; then
             echo "::error::Unexpected changes:"
             echo "$unexpected"
@@ -106,12 +85,7 @@ jobs:
           fi
 
           git --no-pager diff --stat
-          {
-            echo "changed=true"
-            echo "add-paths<<EOF"
-            printf '%s\n' "${paths[@]}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Get a GitHub token
         if: steps.fix.outputs.changed == 'true' && inputs.dry-run != true
@@ -128,7 +102,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           {
-            echo "Updates the lockfiles to patched versions of the crates with RUSTSEC advisories."
+            echo "Updates Cargo.lock to patched versions of the crates with RUSTSEC advisories."
             echo ""
             cat "$REPORT"
             echo ""
@@ -144,7 +118,9 @@ jobs:
           base: main
           sign-commits: true
           delete-branch: true
-          add-paths: ${{ steps.fix.outputs.add-paths }}
+          add-paths: |
+            Cargo.lock
+            LICENSE-3rdparty.csv
           commit-message: "fix(deps): update crates with RUSTSEC advisories"
           title: "fix(deps): update crates with RUSTSEC advisories"
           body-path: ${{ runner.temp }}/body.md
