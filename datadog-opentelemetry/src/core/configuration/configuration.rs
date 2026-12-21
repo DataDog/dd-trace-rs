@@ -936,6 +936,11 @@ impl ConfigParser for ParsedSpanSamplingRules {
     type ParseError = <Self as FromStr>::Err;
 
     fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        // A rule must be an object: serde would also take the fields of a rule written as an
+        // array, making `[[]]` a rule that keeps every span
+        if !s.trim().is_empty() {
+            let _: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(s)?;
+        }
         s.parse()
     }
 }
@@ -3919,6 +3924,20 @@ mod tests {
         let config = builder.build();
 
         assert!(config.span_sampling_rules().is_empty());
+    }
+
+    #[test]
+    fn test_span_sampling_rules_non_object_rule_uses_default() {
+        for rules in ["[[]]", r#"[["web"]]"#] {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("DD_SPAN_SAMPLING_RULES", rules)],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            let config = Config::builder_with_sources(&sources).build();
+
+            assert!(config.span_sampling_rules().is_empty(), "{rules}");
+        }
     }
 
     #[test]
