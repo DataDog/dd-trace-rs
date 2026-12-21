@@ -102,27 +102,37 @@ msrv_incompatible() {
 
 # Updates every crate listed by `advisories` on stdin, and prints the lockfile changes. An update
 # locking a package incompatible with the MSRV, and not already in the msrv_incompatible baseline
-# file, is reverted and recorded in the rejected file as "<crate>\t<incompatible packages>". Extra
+# file, is reverted and recorded in the rejected file as "<crate>\t<incompatible packages>". An
+# update Cargo can't resolve is recorded in the unresolvable file as "<crate>\t<reason>". Extra
 # arguments are passed to `cargo update`.
 update_crates() {
     local msrv="$1"
     local baseline="$2"
     local rejected="$3"
-    shift 3
+    local unresolvable="$4"
+    shift 4
     local crate output added
     local backup="${TMP_DIR}/Cargo.lock"
 
     while read -r crate; do
         cp Cargo.lock "${backup}"
         if ! output="$(cargo update "$@" -p "${crate}" 2>&1)"; then
-            # The crate can already have been updated along with a previous one: that's expected.
-            # Any other failure (registry, resolution...) is not.
-            if ! grep -qF "did not match any packages" <<< "${output}"; then
-                echo "ERROR: cargo update -p ${crate} failed:" >&2
-                echo "${output}" >&2
-                return 1
+            if grep -qF "did not match any packages" <<< "${output}"; then
+                # The crate was already updated along with a previous one
+                continue
             fi
-            continue
+            if grep -qF "failed to select a version" <<< "${output}"; then
+                # No version satisfies the requirements, such as a yanked version that a
+                # dependency requires exactly: the advisory stays unresolved, the others can
+                # still be fixed
+                cp "${backup}" Cargo.lock
+                printf '%s\t%s\n' "${crate}" "$(cargo_error "${output}")" >> "${unresolvable}"
+                continue
+            fi
+            # Any other failure (registry, network...) means the update could not be tried
+            echo "ERROR: cargo update -p ${crate} failed:" >&2
+            echo "${output}" >&2
+            return 1
         fi
 
         added="$(msrv_incompatible "${msrv}" | comm -13 "${baseline}" -)"
@@ -136,6 +146,12 @@ update_crates() {
     done < <(cut -f2 | sort -u)
 }
 
+# Prints the error of a cargo output on one line ("<error>; <detail>; ...")
+cargo_error() {
+    sed -n '/^error: /,$p' <<< "$1" | grep -vE '^\s*$|^location searched' |
+        sed -E 's/^error: //; s/^\s+//' | paste -sd ';' | sed 's/;/; /g'
+}
+
 # Prints the advisories as a markdown list
 markdown_list() {
     awk -F'\t' '{ print "- `" $2 "`: " $1 " (" $3 ")" }'
@@ -146,6 +162,7 @@ fix_advisories() {
     local before after changes recursive_changes msrv
     local baseline="${TMP_DIR}/baseline"
     local rejected="${TMP_DIR}/rejected"
+    local unresolvable="${TMP_DIR}/unresolvable"
     local original_lockfile="${TMP_DIR}/Cargo.lock.original"
 
     echo "## RUSTSEC advisories"
@@ -161,14 +178,16 @@ fix_advisories() {
     # Packages already incompatible before the updates are not the updates' doing
     msrv_incompatible "${msrv}" > "${baseline}"
     : > "${rejected}"
+    : > "${unresolvable}"
 
-    changes="$(update_crates "${msrv}" "${baseline}" "${rejected}" <<< "${before}")"
+    changes="$(update_crates "${msrv}" "${baseline}" "${rejected}" "${unresolvable}" <<< "${before}")"
     after="$(advisories)"
     if [ -n "${after}" ]; then
         # The patched version may need newer dependencies than the locked ones: also update the
         # dependencies of the crates still affected, and only of those, to keep the change small.
         # Assigned on its own so that a failure stops the script.
-        recursive_changes="$(update_crates "${msrv}" "${baseline}" "${rejected}" --recursive <<< "${after}")"
+        recursive_changes="$(update_crates "${msrv}" "${baseline}" "${rejected}" "${unresolvable}" \
+            --recursive <<< "${after}")"
         changes="$(printf '%s\n%s' "${changes}" "${recursive_changes}")"
         changes="$(grep -v '^$' <<< "${changes}" || true)"
         after="$(advisories)"
@@ -200,6 +219,12 @@ fix_advisories() {
         echo "Updates reverted because they lock packages requiring a newer Rust than the MSRV (${msrv}):"
         echo ""
         sort -u "${rejected}" | awk -F'\t' '{ print "- `" $1 "`: " $2 }'
+        echo ""
+    fi
+    if [ -s "${unresolvable}" ]; then
+        echo "Updates Cargo could not resolve:"
+        echo ""
+        sort -u "${unresolvable}" | awk -F'\t' '{ print "- `" $1 "`: " $2 }'
         echo ""
     fi
 }
