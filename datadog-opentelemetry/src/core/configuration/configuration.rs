@@ -1710,6 +1710,18 @@ impl Config {
         }
     }
 
+    /// Creates a builder whose environment variables are the given pairs, for tests that must
+    /// not touch the process environment.
+    #[cfg(test)]
+    pub(crate) fn builder_from_env_vars(vars: &[(&str, &str)]) -> ConfigBuilder {
+        let mut sources = CompositeSource::new();
+        sources.add_source(super::sources::HashMapSource::from_iter(
+            vars.iter().copied(),
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Self::builder_with_sources(&sources)
+    }
+
     /// Creates a new builder to set overrides detected configuration
     pub fn builder() -> ConfigBuilder {
         Self::builder_with_sources(&CompositeSource::default_sources())
@@ -5241,11 +5253,7 @@ mod tests {
         ];
         for (value, expected) in cases {
             let config = config_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", value)]);
-            assert_eq!(
-                attrs(&config),
-                pairs(expected),
-                "value: {value:?}"
-            );
+            assert_eq!(attrs(&config), pairs(expected), "value: {value:?}");
         }
     }
 
@@ -5264,29 +5272,20 @@ mod tests {
         let config = builder_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")])
             .set_otel_resource_attributes(pairs(&[("team", "payments")]))
             .build();
-        assert_eq!(
-            attrs(&config),
-            pairs(&[("team", "payments")])
-        );
+        assert_eq!(attrs(&config), pairs(&[("team", "payments")]));
 
         // no env
         let config = builder_from_env(&[])
             .set_otel_resource_attributes(pairs(&[("a", "1"), ("b", "2")]))
             .build();
-        assert_eq!(
-            attrs(&config),
-            pairs(&[("a", "1"), ("b", "2")])
-        );
+        assert_eq!(attrs(&config), pairs(&[("a", "1"), ("b", "2")]));
 
         // a second call replaces the previous code attributes, not the env ones
         let config = builder_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")])
             .set_otel_resource_attributes(pairs(&[("a", "1")]))
             .set_otel_resource_attributes(pairs(&[("b", "2")]))
             .build();
-        assert_eq!(
-            attrs(&config),
-            pairs(&[("region", "eu"), ("b", "2")])
-        );
+        assert_eq!(attrs(&config), pairs(&[("region", "eu"), ("b", "2")]));
     }
 
     #[test]
