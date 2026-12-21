@@ -2785,12 +2785,8 @@ fn apply_test_harness_overrides(config: &mut Config, test_receiver_url: Option<S
     config
         .trace_agent_url
         .set_value_source(Cow::Owned(url), ConfigSourceOrigin::EnvVar);
-    config
-        .remote_config_enabled
-        .set_value_source(false, ConfigSourceOrigin::EnvVar);
-    config
-        .telemetry_enabled
-        .set_value_source(false, ConfigSourceOrigin::EnvVar);
+    config.remote_config_enabled.set_code(false);
+    config.telemetry_enabled.set_code(false);
 }
 
 impl ConfigBuilder {
@@ -6011,6 +6007,23 @@ mod tests {
         assert_eq!(&*config.trace_agent_url(), "http://explicit-mock:1234");
         assert!(config.remote_config_enabled());
         assert!(config.telemetry_enabled());
+    }
+
+    #[test]
+    fn test_harness_overrides_disable_code_configured_rc_and_telemetry_without_code_url() {
+        let mut config = Config::builder()
+            .set_remote_config_enabled(true)
+            .set_telemetry_enabled(true)
+            .build();
+
+        assert!(config.remote_config_enabled());
+        assert!(config.telemetry_enabled());
+
+        apply_test_harness_overrides(&mut config, Some("http://127.0.0.1:43210".to_string()));
+
+        assert_eq!(&*config.trace_agent_url(), "http://127.0.0.1:43210");
+        assert!(!config.remote_config_enabled());
+        assert!(!config.telemetry_enabled());
     }
 
     /// Tests whose checks depend on whether the build script collected: CI also runs them
