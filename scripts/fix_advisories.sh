@@ -34,11 +34,14 @@ JQ_VERSION='def version: split(".") | map(tonumber? // 0) | (. + [0, 0, 0])[:3];
 # Prints the JSON lines of `cargo deny check advisories`. Fails, with the cargo-deny output on
 # stderr, when the check did not complete (advisory database fetch or lock, cargo metadata...), as
 # opposed to completing and finding advisories.
+#
+# --all-features: without it, the dependencies only reachable through optional features (such as
+# the TLS stack of datadog-opentelemetry's `https` feature) are not checked.
 deny_check() {
     local output summary errors
     local status=0
 
-    output="$(cargo deny --color never --format json check advisories 2>&1)" || status=$?
+    output="$(cargo deny --all-features --color never --format json check advisories 2>&1)" || status=$?
     # A completed check ends with a summary; it is missing when cargo-deny bailed out
     summary="$(jq -cR 'fromjson? | select(.type == "summary")' <<< "${output}")"
     errors="$(jq -r '.fields.advisories.errors // empty' <<< "${summary}")"
