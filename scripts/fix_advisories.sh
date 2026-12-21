@@ -153,6 +153,20 @@ cargo_error() {
         sed -E 's/^error: //; s/^\s+//' | paste -sd ';' | sed 's/;/; /g'
 }
 
+# Prints the "<crate>\t<reason>" lines of the given file whose crate is still affected in the given
+# `advisories` output, keeping the last line of each crate: a crate recorded by the first pass can
+# have been fixed by the second one, or recorded again with another reason
+still_affected() {
+    local file="$1"
+    local after="$2"
+
+    awk -F'\t' '
+        NR == FNR { affected[$1]; next }
+        $1 in affected { if (!($1 in last)) order[++n] = $1; last[$1] = $0 }
+        END { for (i = 1; i <= n; i++) print last[order[i]] }
+    ' <(cut -f2 <<< "${after}") "${file}"
+}
+
 # Prints the advisories as a markdown list
 markdown_list() {
     awk -F'\t' '{ print "- `" $2 "`: " $1 " (" $3 ")" }'
@@ -160,7 +174,7 @@ markdown_list() {
 
 # Fixes the advisories, and prints the report
 fix_advisories() {
-    local before after changes recursive_changes msrv
+    local before after changes recursive_changes msrv reverted unresolved_updates
     local baseline="${TMP_DIR}/baseline"
     local rejected="${TMP_DIR}/rejected"
     local unresolvable="${TMP_DIR}/unresolvable"
@@ -216,16 +230,18 @@ fix_advisories() {
         markdown_list <<< "${after}"
         echo ""
     fi
-    if [ -s "${rejected}" ]; then
+    reverted="$(still_affected "${rejected}" "${after}")"
+    if [ -n "${reverted}" ]; then
         echo "Updates reverted because they lock packages requiring a newer Rust than the MSRV (${msrv}):"
         echo ""
-        sort -u "${rejected}" | awk -F'\t' '{ print "- `" $1 "`: " $2 }'
+        awk -F'\t' '{ print "- `" $1 "`: " $2 }' <<< "${reverted}"
         echo ""
     fi
-    if [ -s "${unresolvable}" ]; then
+    unresolved_updates="$(still_affected "${unresolvable}" "${after}")"
+    if [ -n "${unresolved_updates}" ]; then
         echo "Updates Cargo could not resolve:"
         echo ""
-        sort -u "${unresolvable}" | awk -F'\t' '{ print "- `" $1 "`: " $2 }'
+        awk -F'\t' '{ print "- `" $1 "`: " $2 }' <<< "${unresolved_updates}"
         echo ""
     fi
 }
