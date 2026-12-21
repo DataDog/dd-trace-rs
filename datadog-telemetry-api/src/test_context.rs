@@ -27,8 +27,8 @@
 //! ## Async usage
 //!
 //! Do not hold the RAII guard returned by [`enter`] across `.await` points on a multi-threaded
-//! runtime; wrap the async block with [`with_context`] or [`TestContextFutureExt::with_test_context`]
-//! instead:
+//! runtime; wrap the async block with [`with_context`] or
+//! [`TestContextFutureExt::with_test_context`] instead:
 //!
 //! ```rust,no_run
 //! # async fn do_work() {}

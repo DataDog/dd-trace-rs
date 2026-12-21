@@ -17,12 +17,17 @@
 //! Symbols are resolved lazily once via `dlsym(RTLD_DEFAULT, ...)` with zero compile-time
 //! coupling and zero pre-`main` initialization (`#[ctor::ctor]`).
 
-use std::sync::{Mutex, Once, OnceLock, Weak};
+use std::sync::Weak;
+#[cfg(unix)]
+use std::sync::{Mutex, Once, OnceLock};
+#[cfg(unix)]
 use std::time::Duration;
 
 use crate::span_exporter::DatadogExporter;
 
+#[cfg(unix)]
 const ABI_VERSION: u32 = 1;
+#[cfg(unix)]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
@@ -86,9 +91,12 @@ pub(crate) fn trace_agent_url() -> Option<String> {
     None
 }
 
+#[cfg(unix)]
 static EXPORTERS: Mutex<Vec<Weak<DatadogExporter>>> = Mutex::new(Vec::new());
+#[cfg(unix)]
 static FLUSH_REGISTERED: Once = Once::new();
 
+#[cfg(unix)]
 extern "C" fn flush_all_exporters() {
     let live: Vec<std::sync::Arc<DatadogExporter>> = {
         let mut list = EXPORTERS.lock().unwrap_or_else(|e| e.into_inner());
