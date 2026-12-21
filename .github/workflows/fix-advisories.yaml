@@ -63,11 +63,16 @@ jobs:
       - name: Cache dd-rust-license-tool
         uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
+          # .crates.toml and .crates2.json record the installation: without them, `cargo install
+          # --list` doesn't list the restored binary, and installing it fails as it already exists
           path: |
             ~/.cargo/registry/
             ~/.cargo/git/db/
             ~/.cargo/bin/dd-rust-license-tool
-          key: dd-rust-license-tool-1.0.6-v2
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          # v3: v2 entries saved by this workflow lack the installation records
+          key: dd-rust-license-tool-1.0.6-v3
       - name: Install dd-rust-license-tool
         run: cargo install --list | grep -qF "dd-rust-license-tool v1.0.6" || cargo install dd-rust-license-tool --version "1.0.6" --locked
 
