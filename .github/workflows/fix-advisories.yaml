@@ -10,9 +10,15 @@ name: Fix RUSTSEC advisories
 # replaced with the new report. When a run has nothing to change any more, the pull request is
 # closed (delete-branch).
 #
-# Run it manually with `gh workflow run fix-advisories.yaml [-f dry-run=true]`.
+# Run it manually with `gh workflow run fix-advisories.yaml [-f dry-run=true]`. Pull requests that
+# change it run it as a dry run: everything up to the pull request, which needs a token that only
+# main can get.
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/fix-advisories.yaml
+      - scripts/fix_advisories.sh
   schedule:
     - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
   workflow_dispatch:
@@ -24,7 +30,8 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}
+  # Per ref, so that pull request dry runs and runs on main don't cancel each other
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions: {}
@@ -103,7 +110,7 @@ jobs:
           echo "update-pr=true" >> "$GITHUB_OUTPUT"
 
       - name: Get a GitHub token
-        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true && github.event_name != 'pull_request'
         id: octo-sts
         uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         with:
@@ -111,7 +118,7 @@ jobs:
           policy: self.fix-advisories.create-pr
 
       - name: Write the pull request body
-        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true && github.event_name != 'pull_request'
         env:
           REPORT: ${{ runner.temp }}/report.md
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -127,7 +134,7 @@ jobs:
           } > "${RUNNER_TEMP}/body.md"
 
       - name: Open or update the pull request
-        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true && github.event_name != 'pull_request'
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ steps.octo-sts.outputs.token }}
