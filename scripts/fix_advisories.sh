@@ -131,7 +131,8 @@ update_crates() {
             printf '%s\t%s\n' "${crate}" "$(paste -sd ',' <<< "${added}" | sed 's/,/, /g')" >> "${rejected}"
             continue
         fi
-        grep -E '^\s+(Updating|Adding|Removing) ' <<< "${output}" | grep -vF 'Updating crates.io index' || true
+        grep -E '^\s+(Updating|Downgrading|Adding|Removing) ' <<< "${output}" |
+            grep -vF 'Updating crates.io index' || true
     done < <(cut -f2 | sort -u)
 }
 
@@ -145,6 +146,7 @@ fix_advisories() {
     local before after changes recursive_changes msrv
     local baseline="${TMP_DIR}/baseline"
     local rejected="${TMP_DIR}/rejected"
+    local original_lockfile="${TMP_DIR}/Cargo.lock.original"
 
     echo "## RUSTSEC advisories"
     echo ""
@@ -154,6 +156,7 @@ fix_advisories() {
         return
     fi
 
+    cp Cargo.lock "${original_lockfile}"
     msrv="$(workspace_msrv)"
     # Packages already incompatible before the updates are not the updates' doing
     msrv_incompatible "${msrv}" > "${baseline}"
@@ -182,6 +185,9 @@ fix_advisories() {
         sed -E 's/^\s+//' <<< "${changes}"
         echo '```'
         echo ""
+    fi
+    # Based on the lockfile itself rather than on the reported changes, so that it can't be stale
+    if ! cmp -s Cargo.lock "${original_lockfile}"; then
         dd-rust-license-tool dump > LICENSE-3rdparty.csv
     fi
     if [ -n "${after}" ]; then
