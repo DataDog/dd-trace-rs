@@ -34,8 +34,6 @@ env:
   # Cargo workspaces fixed by the scheduled runs. Add `instrumentation` and `dd-dial9` to cover them
   # too.
   WORKSPACES: "."
-  # Every Cargo workspace of the repository, to validate the workspaces input
-  KNOWN_WORKSPACES: ". instrumentation dd-dial9"
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -78,11 +76,12 @@ jobs:
           set -euo pipefail
 
           read -ra workspaces <<< "${INPUT_WORKSPACES:-$WORKSPACES}"
-          read -ra known <<< "$KNOWN_WORKSPACES"
+          # The Cargo workspaces of the repository: the directories with a tracked Cargo.lock
+          mapfile -t known < <(git ls-files -- 'Cargo.lock' '*/Cargo.lock' | xargs -n1 dirname)
           paths=()
           for workspace in "${workspaces[@]}"; do
             if [[ " ${known[*]} " != *" ${workspace} "* ]]; then
-              echo "::error::Unknown workspace '${workspace}', expected one of: ${KNOWN_WORKSPACES}"
+              echo "::error::Unknown workspace '${workspace}', expected one of: ${known[*]}"
               exit 1
             fi
             paths+=("${workspace}/Cargo.lock" "${workspace}/LICENSE-3rdparty.csv")
