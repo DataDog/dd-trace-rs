@@ -41,14 +41,19 @@ JQ_VERSION='def version: split(".") | map(tonumber? // 0) | (. + [0, 0, 0])[:3];
 # --all-features: without it, the dependencies only reachable through optional features (such as
 # the TLS stack of datadog-opentelemetry's `https` feature) are not checked.
 deny_check() {
-    local output summary errors
+    local output summary errors incomplete
     local status=0
 
     output="$(cargo deny --all-features --color never --format json check advisories 2>&1)" || status=$?
     # A completed check ends with a summary; it is missing when cargo-deny bailed out
     summary="$(jq -cR 'fromjson? | select(.type == "summary")' <<< "${output}")"
     errors="$(jq -r '.fields.advisories.errors // empty' <<< "${summary}")"
-    if [ -z "${errors}" ] || { [ "${status}" -ne 0 ] && [ "${errors}" -eq 0 ]; }; then
+    # The check can also end with a summary without having checked everything: when the crates.io
+    # index can't be read, the yanked crates are not checked, which cargo-deny only reports as
+    # diagnostics
+    incomplete="$(jq -rR 'fromjson? | select(.type == "diagnostic") | .fields
+        | select(.code == "index-failure" or .code == "index-cache-load-failure") | .code' <<< "${output}")"
+    if [ -z "${errors}" ] || { [ "${status}" -ne 0 ] && [ "${errors}" -eq 0 ]; } || [ -n "${incomplete}" ]; then
         echo "ERROR: cargo deny check advisories failed (exit code ${status}):" >&2
         echo "${output}" >&2
         return 1
