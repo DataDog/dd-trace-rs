@@ -27,6 +27,9 @@ REPORT="${REPORT:-/dev/stdout}"
 export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback
 # Same collation for sort and comm
 export LC_ALL=C
+# The lockfile changes are read from the cargo update output: no color codes, even when the
+# environment asks for them
+export CARGO_TERM_COLOR=never
 
 # Comparable form of a Rust version ("1.85" -> [1, 85, 0])
 JQ_VERSION='def version: split(".") | map(tonumber? // 0) | (. + [0, 0, 0])[:3];'

@@ -38,7 +38,6 @@ permissions: {}
 
 env:
   BRANCH: bot/fix-advisories
-  CARGO_TERM_COLOR: never
 
 jobs:
   fix-advisories:
