@@ -63,8 +63,7 @@ jobs:
             ~/.cargo/bin/dd-rust-license-tool
             ~/.cargo/.crates.toml
             ~/.cargo/.crates2.json
-          # v3: v2 entries saved by this workflow lack the installation records
-          key: dd-rust-license-tool-1.0.6-v3
+          key: dd-rust-license-tool-1.0.6-v2
       - name: Install dd-rust-license-tool
         run: cargo install --list | grep -qF "dd-rust-license-tool v1.0.6" || cargo install dd-rust-license-tool --version "1.0.6" --locked
 
