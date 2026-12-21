@@ -5,6 +5,11 @@ name: Fix RUSTSEC advisories
 # fixed and what needs a manual change. The pull request is not merged automatically: review the
 # lockfile and LICENSE-3rdparty.csv changes (new licenses, bundled C library bumps...) before merging.
 #
+# Each run starts from main, so when the pull request of a previous run is still open, it is rebuilt
+# with every advisory found on main, the previous ones and the new ones, and its description is
+# replaced with the new report. When a run has nothing to change any more, the pull request is
+# closed (delete-branch).
+#
 # Run it manually with `gh workflow run fix-advisories.yaml [-f dry-run=true]`.
 
 on:
@@ -72,7 +77,17 @@ jobs:
 
           if [[ -z "$(git status --porcelain)" ]]; then
             echo "No lockfile change"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            # The pull request of a previous run, if any, is outdated: let the next steps close it.
+            # --exit-code: 2 when the branch doesn't exist; any other failure stops the run.
+            status=0
+            git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null || status=$?
+            case "$status" in
+              0) echo "Branch ${BRANCH} exists: its pull request will be closed"
+                 echo "update-pr=true" >> "$GITHUB_OUTPUT" ;;
+              2) echo "update-pr=false" >> "$GITHUB_OUTPUT" ;;
+              *) echo "::error::Could not check if branch ${BRANCH} exists (git ls-remote exit code ${status})"
+                 exit 1 ;;
+            esac
             exit 0
           fi
 
@@ -85,10 +100,10 @@ jobs:
           fi
 
           git --no-pager diff --stat
-          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "update-pr=true" >> "$GITHUB_OUTPUT"
 
       - name: Get a GitHub token
-        if: steps.fix.outputs.changed == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
         id: octo-sts
         uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         with:
@@ -96,7 +111,7 @@ jobs:
           policy: self.fix-advisories.create-pr
 
       - name: Write the pull request body
-        if: steps.fix.outputs.changed == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
         env:
           REPORT: ${{ runner.temp }}/report.md
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -107,10 +122,12 @@ jobs:
             cat "$REPORT"
             echo ""
             echo "This pull request is opened by the [Fix RUSTSEC advisories workflow](${RUN_URL}). It is not merged automatically: check the LICENSE-3rdparty.csv changes for license changes before merging. Unresolved advisories need a manual change, such as disabling the feature that pulls the crate, or updating the dependency on a new major version."
+            echo ""
+            echo "Each run rebuilds this pull request from main, with the advisories found then: don't push to its branch, your commits would be lost. Make manual changes in another pull request."
           } > "${RUNNER_TEMP}/body.md"
 
       - name: Open or update the pull request
-        if: steps.fix.outputs.changed == 'true' && inputs.dry-run != true
+        if: steps.fix.outputs.update-pr == 'true' && inputs.dry-run != true
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ steps.octo-sts.outputs.token }}
