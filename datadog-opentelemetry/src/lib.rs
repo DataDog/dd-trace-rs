@@ -420,6 +420,7 @@ mod spans_metrics;
 mod telemetry_logs_exporter;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 mod telemetry_metrics_exporter;
+mod test_context;
 mod text_map_propagator;
 #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
 mod thread_ctx;
@@ -467,6 +468,17 @@ impl datadog_telemetry_api::DatadogTelemetryApi for DatadogTelemetryHandle {
                 },
             },
         );
+    }
+
+    fn decorate_test_context(&self, cx: opentelemetry::Context) -> opentelemetry::Context {
+        cx.with_value(crate::text_map_propagator::DatadogExtractData {
+            origin: Some("ciapp-test".to_string()),
+            sampling: crate::propagation::context::Sampling {
+                priority: Some(priority::AUTO_KEEP),
+                mechanism: None,
+            },
+            ..Default::default()
+        })
     }
 }
 

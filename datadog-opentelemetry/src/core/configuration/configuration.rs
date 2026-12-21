@@ -1879,6 +1879,11 @@ impl Config {
         self.trace_agent_url.value()
     }
 
+    /// Returns whether `trace_agent_url` was explicitly set in code (e.g. via `ConfigBuilder`).
+    pub(crate) fn is_trace_agent_url_set_in_code(&self) -> bool {
+        self.trace_agent_url.source() == ConfigSourceOrigin::Code
+    }
+
     /// Returns the host of the DogStatsD agent.
     pub fn dogstatsd_agent_host(&self) -> &Cow<'static, str> {
         self.dogstatsd_agent_host.value()
@@ -2770,6 +2775,24 @@ pub struct ConfigBuilder {
     config: Config,
 }
 
+fn apply_test_harness_overrides(config: &mut Config, test_receiver_url: Option<String>) {
+    if config.is_trace_agent_url_set_in_code() {
+        return;
+    }
+    let Some(url) = test_receiver_url else {
+        return;
+    };
+    config
+        .trace_agent_url
+        .set_value_source(Cow::Owned(url), ConfigSourceOrigin::EnvVar);
+    config
+        .remote_config_enabled
+        .set_value_source(false, ConfigSourceOrigin::EnvVar);
+    config
+        .telemetry_enabled
+        .set_value_source(false, ConfigSourceOrigin::EnvVar);
+}
+
 impl ConfigBuilder {
     /// Finalizes the builder and returns the configuration
     pub fn build(&self) -> Config {
@@ -2796,6 +2819,13 @@ impl ConfigBuilder {
             };
             config.trace_agent_url.set_calculated(url);
         }
+
+        // When running under `dd-test-rs` (detected via the UB-free `dd_test_trace_agent_url`
+        // C-ABI hook), route every subsystem to the `dd-test-agent` loopback receiver and
+        // disable Remote Config and APM Telemetry so neither polls or leaks to an external
+        // Datadog Agent (even when `DD_TRACE_AGENT_URL` `set_var` was skipped). Explicit
+        // code-configured `trace_agent_url` values are respected untouched.
+        apply_test_harness_overrides(&mut config, crate::test_context::trace_agent_url());
 
         // resolve dogstatsd_agent_url
         // this will send the the config through telemetry with `calculated` origin.
@@ -5942,6 +5972,45 @@ mod tests {
             ])
             .as_deref()
         );
+    }
+
+    #[test]
+    fn test_harness_overrides_route_url_and_disable_rc_and_telemetry() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [
+                ("DD_TRACE_AGENT_URL", "http://trap-agent:9999"),
+                ("DD_REMOTE_CONFIGURATION_ENABLED", "true"),
+                ("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "true"),
+            ],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let mut config = Config::builder_with_sources(&sources).build();
+
+        assert_eq!(&*config.trace_agent_url(), "http://trap-agent:9999");
+        assert!(config.remote_config_enabled());
+        assert!(config.telemetry_enabled());
+
+        apply_test_harness_overrides(&mut config, Some("http://127.0.0.1:43210".to_string()));
+
+        assert_eq!(&*config.trace_agent_url(), "http://127.0.0.1:43210");
+        assert!(!config.remote_config_enabled());
+        assert!(!config.telemetry_enabled());
+    }
+
+    #[test]
+    fn test_harness_overrides_respect_code_configured_trace_agent_url() {
+        let mut config = Config::builder()
+            .set_trace_agent_url("http://explicit-mock:1234".to_string())
+            .set_remote_config_enabled(true)
+            .set_telemetry_enabled(true)
+            .build();
+
+        apply_test_harness_overrides(&mut config, Some("http://127.0.0.1:43210".to_string()));
+
+        assert_eq!(&*config.trace_agent_url(), "http://explicit-mock:1234");
+        assert!(config.remote_config_enabled());
+        assert!(config.telemetry_enabled());
     }
 
     /// Tests whose checks depend on whether the build script collected: CI also runs them
