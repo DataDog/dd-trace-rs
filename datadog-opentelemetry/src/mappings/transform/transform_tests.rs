@@ -302,7 +302,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "server.request".into(),
                 resource: "/path".into(),
                 service: "pylons".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -395,7 +395,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "http.server.request".into(),
                 resource: "GET /path".into(),
                 service: "myservice".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -489,7 +489,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "http.server.request".into(),
                 resource: "GET /path".into(),
                 service: "pylons".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -590,7 +590,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "READ".into(),
                 resource: "/path".into(),
                 service: "mongo".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -667,7 +667,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "ddtracer.server".into(),
                 resource: "POST".into(),
                 service: "document-uploader".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -742,7 +742,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "ddtracer.server".into(),
                 resource: "POST".into(),
                 service: "document-uploader".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -826,7 +826,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "datadog.name".into(),
                 resource: "datadog-resource".into(),
                 service: "datadog-service".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -892,7 +892,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "internal".into(),
                 resource: "op".into(),
                 service: "svc".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -954,7 +954,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "internal".into(),
                 resource: "op".into(),
                 service: "svc".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -1013,7 +1013,7 @@ pub fn test_cases() -> Vec<Test<'static>> {
                 name: "internal".into(),
                 resource: "op".into(),
                 service: "svc".into(),
-                trace_id: 2594128270069917171,
+                trace_id: 0x72df520af2bde7a5_240031ead750e5f3,
                 span_id: 2594128270069917171,
                 parent_id: 0,
                 start: start_time
@@ -1223,7 +1223,7 @@ mod tests {
         let alloc = Bump::new();
         let data = span_data();
         let output = convert(&data, &resource, &alloc);
-        assert_eq!(output.trace_id, 0x0123456789abcdef_u64.into());
+        assert_eq!(output.trace_id, 0xfedcba9876543210_0123456789abcdef_u128);
         assert_eq!(output.span_id, 0xabcdef0123456789);
         assert_eq!(output.parent_id, 0x0123456789abcdef);
         assert_eq!(

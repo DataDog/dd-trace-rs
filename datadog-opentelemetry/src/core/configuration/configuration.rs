@@ -172,6 +172,13 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
     }
 }
 
+/// The `OTEL_TRACES_EXPORTER` entries other than `otlp` and `none`, which are ignored.
+fn unsupported_traces_exporters(raw: &str) -> impl Iterator<Item = &str> {
+    crate::otlp_utils::exporter_list(raw).filter(|exporter| {
+        !exporter.eq_ignore_ascii_case("otlp") && !exporter.eq_ignore_ascii_case("none")
+    })
+}
+
 /// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
 fn apply_otel_sdk_disabled_to_tracing(
     mut enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -2178,6 +2185,10 @@ impl Config {
         self.otel_traces_exporter.value().as_ref()
     }
 
+    pub(crate) fn otel_traces_exporter_contains(&self, name: &str) -> bool {
+        crate::otlp_utils::exporter_list_contains(self.otel_traces_exporter(), name)
+    }
+
     /// Returns the OTLP traces endpoint URL.
     pub fn otlp_traces_endpoint(&self) -> &str {
         self.otlp_traces_endpoint.value().as_ref()
@@ -2871,6 +2882,19 @@ impl ConfigBuilder {
             config.trace_agent_url.set_calculated(url);
         }
 
+        // `OTEL_TRACES_EXPORTER=none` disables tracing, unless `DD_TRACE_ENABLED` is set.
+        if config.otel_traces_exporter_contains("none")
+            && config.enabled.source() == ConfigSourceOrigin::Default
+        {
+            let source = config.otel_traces_exporter.source();
+            config
+                .enabled
+                .set_value_source(TracingEnabled(false), source);
+        }
+        for exporter in unsupported_traces_exporters(config.otel_traces_exporter()) {
+            dd_warn!("OTEL_TRACES_EXPORTER: unsupported exporter '{exporter}' ignored");
+        }
+
         // resolve dogstatsd_agent_url
         // this will send the the config through telemetry with `calculated` origin.
         if config.dogstatsd_agent_url.value().is_empty() {
@@ -3220,6 +3244,65 @@ impl ConfigBuilder {
     /// Env variable: `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT`
     pub fn set_otlp_logs_timeout(&mut self, timeout: u32) -> &mut Self {
         self.config.otlp_logs_timeout.set_code(timeout);
+        self
+    }
+
+    /// Set the trace exporters list. A list containing `otlp` enables OTLP trace export, `none`
+    /// disables tracing.
+    ///
+    /// **Default**: `""` (native Datadog export)
+    ///
+    /// Env variable: `OTEL_TRACES_EXPORTER`
+    pub fn set_otel_traces_exporter(&mut self, exporter: String) -> &mut Self {
+        self.config
+            .otel_traces_exporter
+            .set_code(Cow::Owned(exporter));
+        self
+    }
+
+    /// Set the OTLP traces endpoint URL, used as-is.
+    ///
+    /// **Default**: `""` (falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, then the agent host)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    pub fn set_otlp_traces_endpoint(&mut self, endpoint: String) -> &mut Self {
+        self.config
+            .otlp_traces_endpoint
+            .set_code(Cow::Owned(endpoint));
+        self
+    }
+
+    /// Set the OTLP traces headers (`key=value` comma-separated).
+    ///
+    /// **Default**: `""` (falls back to `OTEL_EXPORTER_OTLP_HEADERS`)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_HEADERS`
+    pub fn set_otlp_traces_headers(&mut self, headers: String) -> &mut Self {
+        self.config
+            .otlp_traces_headers
+            .set_code(Cow::Owned(headers));
+        self
+    }
+
+    /// Set the OTLP traces protocol (grpc, http/protobuf, http/json).
+    ///
+    /// **Default**: `None` (falls back to `OTEL_EXPORTER_OTLP_PROTOCOL`, then http/protobuf)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+    pub fn set_otlp_traces_protocol(&mut self, protocol: String) -> &mut Self {
+        self.config
+            .otlp_traces_protocol
+            .set_code(OtlpProtocol::parse_optional(protocol));
+        self
+    }
+
+    /// Set the OTLP traces timeout in milliseconds.
+    ///
+    /// **Default**: unset (falls back to `OTEL_EXPORTER_OTLP_TIMEOUT`, then 10000)
+    ///
+    /// Env variable: `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`
+    pub fn set_otlp_traces_timeout(&mut self, timeout: u32) -> &mut Self {
+        self.config.otlp_traces_timeout.set_code(timeout);
         self
     }
 
@@ -5319,6 +5402,29 @@ mod tests {
     }
 
     #[test]
+    fn test_otel_traces_exporter_none_disables_tracing() {
+        let config = config_from_env(&[("OTEL_TRACES_EXPORTER", "none")]);
+        assert!(!config.enabled());
+
+        // `DD_TRACE_ENABLED` takes precedence.
+        let config = config_from_env(&[
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("DD_TRACE_ENABLED", "true"),
+        ]);
+        assert!(config.enabled());
+
+        // So does `set_enabled(true)` from code.
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("OTEL_TRACES_EXPORTER", "none")],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let mut builder = Config::builder_with_sources(&sources);
+        builder.set_enabled(true);
+        assert!(builder.build().enabled());
+    }
+
+    #[test]
     fn test_otel_sdk_disabled_overrides_dd_otel_signal_opt_ins() {
         let config = config_from_env(&[
             ("OTEL_SDK_DISABLED", "true"),
@@ -5703,6 +5809,17 @@ mod tests {
             assert_eq!(*level, tracing::Level::ERROR);
             assert!(message.contains(&format!("{disabled}=false")), "{message}");
         }
+    }
+
+    #[test]
+    fn test_unsupported_traces_exporters() {
+        let unsupported = |raw| unsupported_traces_exporters(raw).collect::<Vec<_>>();
+        assert_eq!(
+            unsupported("otlp, Console,,zipkin,NONE"),
+            ["Console", "zipkin"]
+        );
+        assert!(unsupported("otlp,none").is_empty());
+        assert!(unsupported("").is_empty());
     }
 
     #[test]
