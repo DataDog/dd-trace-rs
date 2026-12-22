@@ -255,10 +255,15 @@ pub(crate) mod traces {
     }
 
     pub(crate) fn timeout(config: &Config) -> Duration {
-        let ms = [config.otlp_traces_timeout(), config.otlp_timeout()]
-            .into_iter()
-            .find(|ms| *ms != 0);
-        Duration::from_millis(ms.unwrap_or(10_000).into())
+        // The signal timeout is used when set explicitly; otherwise the generic one applies
+        // (itself defaulting to 10s). An explicitly set value wins even when it is 0 or
+        // equals the default, matching the metrics/logs timeout fallback fix.
+        let ms = if config.otlp_traces_timeout_is_default() {
+            config.otlp_timeout()
+        } else {
+            config.otlp_traces_timeout()
+        };
+        Duration::from_millis(ms.into())
     }
 
     /// The signal headers if set, else the generic ones: `k1=v1,k2=v2` with percent-encoded
@@ -328,6 +333,11 @@ mod traces_tests {
         assert_eq!(
             timeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT=10000 OTEL_EXPORTER_OTLP_TIMEOUT=2000"),
             10_000
+        );
+        // An explicitly set signal timeout of 0 also wins: it is not the default.
+        assert_eq!(
+            timeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT=0 OTEL_EXPORTER_OTLP_TIMEOUT=2000"),
+            0
         );
 
         let headers = |env| traces::headers(&config(env));
