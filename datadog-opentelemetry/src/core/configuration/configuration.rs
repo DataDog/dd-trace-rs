@@ -1449,6 +1449,16 @@ pub struct Config {
     otlp_logs_protocol: ConfigItem<Option<OtlpProtocol>>,
     /// OTLP logs timeout in milliseconds
     otlp_logs_timeout: ConfigItem<u32>,
+    /// Trace exporters list (`OTEL_TRACES_EXPORTER`), comma separated
+    otel_traces_exporter: ConfigItem<Cow<'static, str>>,
+    /// OTLP traces endpoint
+    otlp_traces_endpoint: ConfigItem<Cow<'static, str>>,
+    /// OTLP traces headers
+    otlp_traces_headers: ConfigItem<Cow<'static, str>>,
+    /// OTLP traces protocol (grpc, http/protobuf, http/json)
+    otlp_traces_protocol: ConfigItem<Option<OtlpProtocol>>,
+    /// OTLP traces timeout in milliseconds
+    otlp_traces_timeout: ConfigItem<u32>,
 }
 
 impl Config {
@@ -1688,6 +1698,12 @@ impl Config {
             otlp_logs_protocol: cisu
                 .update_string(default.otlp_logs_protocol, OtlpProtocol::parse_optional),
             otlp_logs_timeout: cisu.update_parsed(default.otlp_logs_timeout),
+            otel_traces_exporter: cisu.update_string(default.otel_traces_exporter, Cow::Owned),
+            otlp_traces_endpoint: cisu.update_string(default.otlp_traces_endpoint, Cow::Owned),
+            otlp_traces_headers: cisu.update_string(default.otlp_traces_headers, Cow::Owned),
+            otlp_traces_protocol: cisu
+                .update_string(default.otlp_traces_protocol, OtlpProtocol::parse_optional),
+            otlp_traces_timeout: cisu.update_parsed(default.otlp_traces_timeout),
         }
     }
 
@@ -1769,6 +1785,11 @@ impl Config {
             &self.otlp_logs_headers,
             &self.otlp_logs_protocol,
             &self.otlp_logs_timeout,
+            &self.otel_traces_exporter,
+            &self.otlp_traces_endpoint,
+            &self.otlp_traces_headers,
+            &self.otlp_traces_protocol,
+            &self.otlp_traces_timeout,
         ]
     }
 
@@ -2150,6 +2171,36 @@ impl Config {
     /// Returns the OTLP logs timeout in milliseconds.
     pub fn otlp_logs_timeout(&self) -> u32 {
         *self.otlp_logs_timeout.value()
+    }
+
+    /// Returns the trace exporters list (`OTEL_TRACES_EXPORTER`), empty when unset.
+    pub fn otel_traces_exporter(&self) -> &str {
+        self.otel_traces_exporter.value().as_ref()
+    }
+
+    /// Returns the OTLP traces endpoint URL.
+    pub fn otlp_traces_endpoint(&self) -> &str {
+        self.otlp_traces_endpoint.value().as_ref()
+    }
+
+    /// Returns the OTLP traces headers.
+    pub fn otlp_traces_headers(&self) -> &str {
+        self.otlp_traces_headers.value().as_ref()
+    }
+
+    /// Returns the OTLP traces protocol.
+    pub fn otlp_traces_protocol(&self) -> Option<OtlpProtocol> {
+        *self.otlp_traces_protocol.value()
+    }
+
+    /// Returns the OTLP traces timeout in milliseconds.
+    pub fn otlp_traces_timeout(&self) -> u32 {
+        *self.otlp_traces_timeout.value()
+    }
+
+    /// Whether the OTLP traces timeout is the default (so `otlp_timeout` applies).
+    pub(crate) fn otlp_traces_timeout_is_default(&self) -> bool {
+        self.otlp_traces_timeout.is_default_value()
     }
 
     /// Returns whether partial trace flushing is enabled.
@@ -2750,6 +2801,29 @@ fn default_config() -> Config {
         ),
         otlp_logs_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+            10000u32,
+        ),
+        otel_traces_exporter: ConfigItem::new(
+            SupportedConfigurations::OTEL_TRACES_EXPORTER,
+            Cow::Borrowed(""),
+        ),
+        otlp_traces_endpoint: ConfigItem::new(
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            Cow::Borrowed(""),
+        ),
+        otlp_traces_headers: ConfigItem::new(
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_HEADERS,
+            Cow::Borrowed(""),
+        ),
+        otlp_traces_protocol: ConfigItem::new(
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
+            None,
+        ),
+        // The default matches the generic timeout's (10000ms), so configuration telemetry
+        // reports a meaningful value; an explicitly set value always wins over the generic
+        // timeout, even when it equals the default.
+        otlp_traces_timeout: ConfigItem::new(
+            SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
             10000u32,
         ),
     }
@@ -3593,6 +3667,22 @@ impl ConfigBuilder {
     ) -> &mut Self {
         self.config.wait_agent_info_ready = wait_agent_info_ready;
         self
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    /// Builds a config reading `vars` as if they were environment variables.
+    pub(crate) fn from_env_vars(vars: &[(&str, &str)]) -> Config {
+        use crate::core::configuration::sources::{
+            CompositeSource, ConfigSourceOrigin, HashMapSource,
+        };
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            vars.iter().copied(),
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Config::builder_with_sources(&sources).build()
     }
 }
 
@@ -5166,12 +5256,7 @@ mod tests {
     }
 
     fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            vars.iter().copied(),
-            ConfigSourceOrigin::EnvVar,
-        ));
-        Config::builder_with_sources(&sources).build()
+        Config::from_env_vars(vars)
     }
 
     #[test]
@@ -5693,10 +5778,28 @@ mod tests {
     }
 
     #[test]
+    fn test_otlp_traces_timeout_default_reported_in_telemetry() {
+        // The default is 10s (matching the registry entry in supported-configurations.json),
+        // so the reported default value is meaningful instead of 0.
+        let config = Config::builder().build();
+
+        let reported: Vec<_> = collect_telemetry_configurations(&config)
+            .into_iter()
+            .filter(|configuration| configuration.name == "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
+            .map(|configuration| (configuration.value, configuration.origin))
+            .collect();
+        assert_eq!(
+            reported,
+            [(Some("10000".to_owned()), ConfigurationOrigin::Default)]
+        );
+    }
+
+    #[test]
     fn test_sensitive_otlp_headers_excluded_from_telemetry() {
         const SENTINEL_OTLP_BASE: &str = "dd-api-key=SENTINEL_OTLP_BASE";
         const SENTINEL_OTLP_METRICS: &str = "dd-api-key=SENTINEL_OTLP_METRICS";
         const SENTINEL_OTLP_LOGS: &str = "dd-api-key=SENTINEL_OTLP_LOGS";
+        const SENTINEL_OTLP_TRACES: &str = "dd-api-key=SENTINEL_OTLP_TRACES";
 
         let mut sources = CompositeSource::new();
         sources.add_source(HashMapSource::from_iter(
@@ -5705,6 +5808,7 @@ mod tests {
                 ("OTEL_EXPORTER_OTLP_HEADERS", SENTINEL_OTLP_BASE),
                 ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", SENTINEL_OTLP_METRICS),
                 ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", SENTINEL_OTLP_LOGS),
+                ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", SENTINEL_OTLP_TRACES),
                 // Non-sensitive exporter configurations that must still be reported.
                 ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
                 ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
@@ -5719,6 +5823,7 @@ mod tests {
         assert_eq!(config.otlp_headers(), SENTINEL_OTLP_BASE);
         assert_eq!(config.otlp_metrics_headers(), SENTINEL_OTLP_METRICS);
         assert_eq!(config.otlp_logs_headers(), SENTINEL_OTLP_LOGS);
+        assert_eq!(config.otlp_traces_headers(), SENTINEL_OTLP_TRACES);
 
         let configurations = collect_telemetry_configurations(&config);
 
@@ -5727,6 +5832,7 @@ mod tests {
             SENTINEL_OTLP_BASE,
             SENTINEL_OTLP_METRICS,
             SENTINEL_OTLP_LOGS,
+            SENTINEL_OTLP_TRACES,
         ] {
             assert!(
                 !configurations
