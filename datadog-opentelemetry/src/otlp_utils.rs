@@ -310,6 +310,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn test_get_otlp_headers() {
         // (signal, generic, expected)
         let cases: [(&str, &str, &[(&str, &str)]); 4] = [
@@ -363,6 +364,14 @@ mod tests {
                 "http://c:1/custom",
                 "http://c:1/custom",
             ),
+            // A trailing slash on a signal endpoint is kept (used as-is).
+            (
+                "http/protobuf",
+                "http://c:1/custom/",
+                "",
+                "http://c:1/custom/",
+                "http://c:1/custom/",
+            ),
             // The generic endpoint is a base: the path is appended over HTTP only.
             (
                 "http/protobuf",
@@ -370,6 +379,22 @@ mod tests {
                 "http://g:2/",
                 "http://g:2/v1/metrics",
                 "http://g:2/v1/logs",
+            ),
+            // A generic endpoint already ending in a signal path is still a base:
+            // the path is appended again.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/metrics",
+                "http://g:2/v1/metrics/v1/metrics",
+                "http://g:2/v1/metrics/v1/logs",
+            ),
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/v1/logs/",
+                "http://g:2/v1/logs/v1/metrics",
+                "http://g:2/v1/logs/v1/logs",
             ),
             ("grpc", "", "http://g:2", "http://g:2", "http://g:2"),
             // Default endpoint.
@@ -387,6 +412,15 @@ mod tests {
                 "http://localhost:4317",
                 "http://localhost:4317",
             ),
+            // An empty generic endpoint with http/json falls back to the default HTTP
+            // endpoint, with the signal path appended.
+            (
+                "http/json",
+                "",
+                "",
+                "http://localhost:4318/v1/metrics",
+                "http://localhost:4318/v1/logs",
+            ),
         ];
         for (proto, signal, generic, metrics, logs) in cases {
             let config = Config::builder()
@@ -401,6 +435,35 @@ mod tests {
             );
             assert_eq!(get_otlp_logs_endpoint(&config, &protocol).unwrap(), logs);
         }
+    }
+
+    #[test]
+    fn test_otlp_default_endpoint_custom_agent_host() {
+        // With no OTLP endpoints configured, the host is taken from trace_agent_url and
+        // combined with the default OTLP port for the protocol.
+        let config = Config::builder()
+            .set_trace_agent_url("http://agent-host:4242".to_string())
+            .build();
+
+        let http: OtlpProtocol = "http/protobuf".parse().unwrap();
+        assert_eq!(
+            get_otlp_metrics_endpoint(&config, &http).unwrap(),
+            "http://agent-host:4318/v1/metrics"
+        );
+        assert_eq!(
+            get_otlp_logs_endpoint(&config, &http).unwrap(),
+            "http://agent-host:4318/v1/logs"
+        );
+
+        let grpc: OtlpProtocol = "grpc".parse().unwrap();
+        assert_eq!(
+            get_otlp_metrics_endpoint(&config, &grpc).unwrap(),
+            "http://agent-host:4317"
+        );
+        assert_eq!(
+            get_otlp_logs_endpoint(&config, &grpc).unwrap(),
+            "http://agent-host:4317"
+        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 uuid = { version = "1.11.0", features = ["v4"] }
 getrandom = { version = "0.4", default-features = false }
 arc-swap = "1.7.1"
+regex = { version = "1.10", default-features = false, features = ["std", "perf", "unicode"] }
 ctor = "0.2"
 libc = "0.2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -61,7 +62,8 @@ libdd-capabilities-impl = { workspace = true }
 libdd-trace-utils = { workspace = true }
 libdd-trace-model = { workspace = true }
 libdd-telemetry = { workspace = true }
-libdd-common = { workspace = true }
+libdd-types = { workspace = true }
+libdd-host-identity = { workspace = true }
 libdd-tinybytes = { workspace = true }
 libdd-sampling = { workspace = true }
 libdd-shared-runtime = { workspace = true }
@@ -153,7 +155,6 @@ https = [
     "libdd-capabilities-impl/https",
     "libdd-trace-utils/https",
     "libdd-telemetry/https",
-    "libdd-common/https",
     "libdd-remote-config/https",
     "libdd-shared-runtime/https",
     "opentelemetry-otlp?/reqwest-rustls",
@@ -203,10 +204,12 @@ required-features = ["test-utils"]
 
 [package.metadata.release]
 # Version references kept in sync on every release proposal by `cargo release replace`.
+# They are skipped for pre-releases (no `prerelease = true`): docs keep pointing at the latest
+# stable release.
 # File paths are relative to this manifest (datadog-opentelemetry/).
 pre-release-replacements = [
-    { file = "../README.md", search = 'datadog-opentelemetry = \{ version = "[^"]+" \}', replace = 'datadog-opentelemetry = { version = "{{version}}" }', min = 1, prerelease = true },
-    { file = "../README.md", search = 'docs\.rs/datadog-opentelemetry/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?/', replace = 'docs.rs/datadog-opentelemetry/{{version}}/', min = 1, prerelease = true },
-    { file = "src/lib.rs", search = 'datadog-opentelemetry = \{ version = "[^"]+" \}', replace = 'datadog-opentelemetry = { version = "{{version}}" }', min = 1, prerelease = true },
-    { file = "../.github/ISSUE_TEMPLATE/bug_report.yml", search = 'placeholder: "[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?"', replace = 'placeholder: "{{version}}"', min = 1, prerelease = true },
+    { file = "../README.md", search = 'datadog-opentelemetry = \{ version = "[^"]+" \}', replace = 'datadog-opentelemetry = { version = "{{version}}" }', min = 1 },
+    { file = "../README.md", search = 'docs\.rs/datadog-opentelemetry/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?/', replace = 'docs.rs/datadog-opentelemetry/{{version}}/', min = 1 },
+    { file = "src/lib.rs", search = 'datadog-opentelemetry = \{ version = "[^"]+" \}', replace = 'datadog-opentelemetry = { version = "{{version}}" }', min = 1 },
+    { file = "../.github/ISSUE_TEMPLATE/bug_report.yml", search = 'placeholder: "[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?"', replace = 'placeholder: "{{version}}"', min = 1 },
 ]

@@ -5,7 +5,7 @@
 //! specific to datadog-opentelemetry
 
 use crate::{
-    core::sampling,
+    core::{configuration::QueryStringObfuscation, sampling},
     mappings::{
         otel_span_to_dd_span, CachedConfig, DdSpan, SdkSpan, SpanStr, DEFAULT_OTLP_SERVICE_NAME,
         VERSION_KEY,
@@ -17,6 +17,7 @@ use libdd_trace_utils::span::SpanText;
 use opentelemetry::{trace::SpanId, Key, Value};
 use opentelemetry_sdk::{trace::SpanData, Resource};
 use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
+use std::borrow::Cow;
 
 static SERVICE_NAME_KEY: Key = Key::from_static_str(SERVICE_NAME);
 
@@ -132,6 +133,51 @@ fn add_config_metadata<'a>(
     }
 
     apply_http_error_statuses(dd_span, cached_config);
+    obfuscate_query_strings(dd_span, cached_config);
+}
+
+/// Redacts the sensitive values in the query string of the `http.url`, `http.target` and
+/// `url.query` tags, see `DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP`.
+fn obfuscate_query_strings(dd_span: &mut DdSpan, cached_config: &CachedConfig) {
+    obfuscate_tag(
+        dd_span,
+        "http.url",
+        &cached_config.query_string_obfuscation,
+        QueryStringObfuscation::obfuscate_url,
+    );
+    // From the deprecated `http.target` attribute, a path with its query string
+    obfuscate_tag(
+        dd_span,
+        "http.target",
+        &cached_config.query_string_obfuscation,
+        QueryStringObfuscation::obfuscate_url,
+    );
+    obfuscate_tag(
+        dd_span,
+        "url.query",
+        &cached_config.query_string_obfuscation,
+        QueryStringObfuscation::obfuscate_query,
+    );
+}
+
+fn obfuscate_tag(
+    dd_span: &mut DdSpan,
+    key: &'static str,
+    obfuscation: &QueryStringObfuscation,
+    obfuscate: for<'s> fn(&QueryStringObfuscation, &'s str) -> Cow<'s, str>,
+) {
+    let key = SpanStr::from_static_str(key);
+    let Some(value) = dd_span.meta.get(&key) else {
+        return;
+    };
+    let Cow::Owned(obfuscated) = obfuscate(obfuscation, value.as_str()) else {
+        return;
+    };
+    dd_span.meta.remove_slow(&key);
+    // Empty when the query string is dropped
+    if !obfuscated.is_empty() {
+        dd_span.meta.insert(key, SpanStr::from_string(obfuscated));
+    }
 }
 
 /// Server and client spans with an HTTP status code are errors if, and only if, the code is
@@ -314,6 +360,101 @@ mod tests {
                 assert_eq!(process_id_metric, None);
             }
         }
+    }
+
+    #[test]
+    fn test_obfuscate_query_strings() {
+        let cached_config = CachedConfig::new(&Config::builder().build());
+        let mut span = DdSpan::default();
+        // e.g. from the `http.url` and `url.full` attributes
+        span.meta.insert(
+            SpanStr::from_static_str("http.url"),
+            SpanStr::from_static_str("/?token=value"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("http.url"),
+            SpanStr::from_static_str("http://localhost:7777/?token=value"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("url.query"),
+            SpanStr::from_static_str("token=value&key1=val1"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("url.path"),
+            SpanStr::from_static_str("/token=value"),
+        );
+        obfuscate_query_strings(&mut span, &cached_config);
+
+        let tags = |key: &str| -> Vec<&str> {
+            span.meta
+                .iter()
+                .filter(|(k, _)| k.as_str() == key)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(tags("http.url"), ["http://localhost:7777/?<redacted>"]);
+        assert_eq!(tags("url.query"), ["<redacted>&key1=val1"]);
+        assert_eq!(tags("url.path"), ["/token=value"]);
+    }
+
+    #[test]
+    fn test_obfuscate_query_strings_of_exported_spans() {
+        let cached_config = CachedConfig::new(&Config::builder().build());
+        let resource = Resource::builder_empty().build();
+        let alloc = Bump::new();
+        let mut span_data = span_data(1, 0, false);
+        span_data.attributes = vec![
+            opentelemetry::KeyValue::new("url.full", "http://localhost:7777/?token=value#section"),
+            opentelemetry::KeyValue::new("url.query", "token=value&key1=val1"),
+            opentelemetry::KeyValue::new("http.target", "/login?token=value"),
+        ];
+
+        // Declared last: the pooled spans borrow from everything above
+        let span_pool = SpanPool::with_capacity(1);
+        let chunk = otel_trace_chunk_to_dd_trace_chunk(
+            &cached_config,
+            [&span_data],
+            &resource,
+            &span_pool,
+            &alloc,
+        );
+
+        let meta = |key| {
+            chunk[0]
+                .meta
+                .get(&SpanStr::from_static_str(key))
+                .map(SpanStr::as_str)
+        };
+        assert_eq!(
+            meta("http.url"),
+            Some("http://localhost:7777/?<redacted>#section")
+        );
+        assert_eq!(meta("url.query"), Some("<redacted>&key1=val1"));
+        assert_eq!(meta("http.target"), Some("/login?<redacted>"));
+    }
+
+    #[test]
+    fn test_drop_query_strings() {
+        let mut cached_config = CachedConfig::new(&Config::builder().build());
+        cached_config.query_string_obfuscation = QueryStringObfuscation::parse("(").unwrap();
+        let mut span = DdSpan::default();
+        span.meta.insert(
+            SpanStr::from_static_str("http.url"),
+            SpanStr::from_static_str("http://localhost:7777/waf?ssn=123-45-6789"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("url.query"),
+            SpanStr::from_static_str("ssn=123-45-6789"),
+        );
+        obfuscate_query_strings(&mut span, &cached_config);
+
+        assert_eq!(
+            span.meta
+                .get(&SpanStr::from_static_str("http.url"))
+                .map(SpanStr::as_str),
+            Some("http://localhost:7777/waf")
+        );
+        assert_eq!(span.meta.get(&SpanStr::from_static_str("url.query")), None);
     }
 
     fn span(kind: &'static str, status_code: Option<&'static str>, error: i32) -> DdSpan<'static> {

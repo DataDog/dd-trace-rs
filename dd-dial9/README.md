@@ -20,14 +20,18 @@ Tokio and populate Datadog's profiling thread timeline view.
 format expected by the Datadog backend for profiles. The core events that
 populate the timeline view are:
 
-- **Poll**: a given worker thread is polling a task.
+- **Poll**: a given worker thread is polling a task. Polls issued outside a
+  Tokio worker thread (marked with dial9's unknown worker sentinel `255`, e.g.
+  from external `block_on` threads) are currently dropped because dial9's
+  `PollEnd` events do not carry enough information to be paired with a poll
+  start unambiguously in this case.
 - **Parked**: a worker thread is parked, waiting on an event to be woken up by `tokio`.
 - **Kernel scheduling delay**: `tokio` requested to wake a parked worker thread
   up, but the kernel hasn't scheduled it yet. Those are usually invisible but
   might show up in case the host OS is under high load.
-- **Task wake**: one task woke another. Emitted as discrete point-in-time
-  events carrying the woken task's id, the waker's (0 means woken by the
-  runtime, e.g. timer, I/O driver, etc.) and the worker running the waker task.
+- **Task wake**: one task woke another. Emitted as discrete events carrying the
+  woken task's id, the waker's (0 means woken by the runtime, e.g. timer, I/O
+  driver, etc.) and the worker running the waker task.
 
 More events might be added later.
 

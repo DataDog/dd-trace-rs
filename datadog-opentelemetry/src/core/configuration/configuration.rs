@@ -19,9 +19,11 @@ use libdd_library_config::tracer_metadata::TracerMetadata;
 
 use rustc_version_runtime::version;
 
+use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
+    OtelBooleanFlag,
 };
 use crate::core::configuration::supported_configurations::SupportedConfigurations;
 use crate::core::log::LevelFilter;
@@ -145,13 +147,11 @@ impl OtlpProtocol {
 
 /// Parse a temporality preference string to Temporality enum
 fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporality> {
-    let s = s.trim().to_lowercase();
-    if s == "cumulative" {
-        Some(opentelemetry_sdk::metrics::Temporality::Cumulative)
-    } else if s == "delta" || s.is_empty() {
-        Some(opentelemetry_sdk::metrics::Temporality::Delta)
-    } else {
-        None
+    match s.trim().to_lowercase().as_str() {
+        "cumulative" => Some(opentelemetry_sdk::metrics::Temporality::Cumulative),
+        "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
+        "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
+        _ => None,
     }
 }
 
@@ -169,6 +169,28 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
             "DD_TRACE_SAMPLE_RATE must be in [0.0, 1.0], got {rate}; treating as unset"
         );
         None
+    }
+}
+
+/// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
+fn apply_otel_sdk_disabled_to_tracing(
+    mut enabled: ConfigItemWithOverride<TracingEnabled>,
+    otel_sdk_disabled: &ConfigItem<bool>,
+) -> ConfigItemWithOverride<TracingEnabled> {
+    if *otel_sdk_disabled.value() && enabled.source() == ConfigSourceOrigin::Default {
+        enabled.set_value_source(TracingEnabled(false), otel_sdk_disabled.source());
+    }
+    enabled
+}
+
+/// OTEL_SDK_DISABLED disables every OTel SDK signal, so unlike other OTEL_* mappings it
+/// overrides an explicit DD opt-in.
+fn warn_if_overridden_by_otel_sdk_disabled(signal_enabled: &ConfigItem<bool>) {
+    if *signal_enabled.value() && !signal_enabled.is_default_value() {
+        dd_warn!(
+            "OTEL_SDK_DISABLED=true overrides {}=true",
+            signal_enabled.name.as_str()
+        );
     }
 }
 
@@ -1176,6 +1198,7 @@ impl ConfigurationValueProvider for opentelemetry_sdk::metrics::Temporality {
             match self {
                 opentelemetry_sdk::metrics::Temporality::Cumulative => "cumulative",
                 opentelemetry_sdk::metrics::Temporality::Delta => "delta",
+                opentelemetry_sdk::metrics::Temporality::LowMemory => "lowmemory",
                 _ => "delta",
             }
             .to_string(),
@@ -1198,7 +1221,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses);
+impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
 impl_config_value_provider!(option: String, f64, bool);
 
 #[derive(Clone)]
@@ -1272,6 +1295,8 @@ pub struct Config {
 
     /// Disables the library if this is false
     enabled: ConfigItemWithOverride<TracingEnabled>,
+    /// Disables every OpenTelemetry SDK signal: traces, metrics and logs
+    otel_sdk_disabled: ConfigItem<bool>,
     /// The log level filter for the tracer
     log_level_filter: ConfigItem<LevelFilter>,
 
@@ -1342,6 +1367,8 @@ pub struct Config {
     appsec_sca_enabled: ConfigItem<Option<bool>>,
     /// Interval by which telemetry events are flushed (seconds)
     telemetry_heartbeat_interval: ConfigItem<f64>,
+    /// Interval by which telemetry extended heartbeat events are sent (seconds)
+    telemetry_extended_heartbeat_interval: ConfigItem<f64>,
 
     /// Partial flush
     trace_partial_flush_enabled: ConfigItem<bool>,
@@ -1353,6 +1380,9 @@ pub struct Config {
     /// HTTP status codes that mark server and client spans as errors
     trace_http_server_error_statuses: ConfigItem<HttpErrorStatuses>,
     trace_http_client_error_statuses: ConfigItem<HttpErrorStatuses>,
+
+    /// Obfuscation of the query string of the `http.url` and `url.query` tags
+    trace_obfuscation_query_string_regexp: ConfigItem<QueryStringObfuscation>,
 
     /// Trace propagation configuration
     trace_propagation_style: ConfigItem<Option<Vec<TracePropagationStyle>>>,
@@ -1463,16 +1493,29 @@ impl Config {
 
         impl ConfigParser for OtelResourceAttributes {
             type Parsed = Vec<(String, String)>;
-            type ParseError = Infallible;
+            type ParseError = String;
 
+            /// Parses `key1=value1,key2=value2`. Empty members are skipped. A member without
+            /// `=` or with an empty key is malformed, and discards the whole value as required
+            /// by the OpenTelemetry specification.
             fn parse(cfg: &str) -> Result<Self::Parsed, Self::ParseError> {
-                Ok(cfg
-                    .split(',')
-                    .filter_map(|s| {
-                        s.split_once('=')
-                            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                    })
-                    .collect())
+                let mut attributes = Vec::new();
+                let mut malformed = Vec::new();
+                for member in cfg.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+                    match member.split_once('=') {
+                        Some((k, v)) if !k.trim().is_empty() => {
+                            attributes.push((k.trim().to_string(), v.trim().to_string()))
+                        }
+                        _ => malformed.push(member),
+                    }
+                }
+                if malformed.is_empty() {
+                    Ok(attributes)
+                } else {
+                    Err(format!(
+                        "malformed members, discarding the whole value: {malformed:?}"
+                    ))
+                }
             }
         }
 
@@ -1490,6 +1533,8 @@ impl Config {
         }
 
         let cisu = ConfigItemSourceUpdater { sources };
+        let otel_sdk_disabled =
+            cisu.update_parse_custom::<OtelBooleanFlag, _>(default.otel_sdk_disabled);
 
         Self {
             runtime_id: default.runtime_id,
@@ -1533,6 +1578,8 @@ impl Config {
                 .update_parsed(default.trace_http_server_error_statuses),
             trace_http_client_error_statuses: cisu
                 .update_parsed(default.trace_http_client_error_statuses),
+            trace_obfuscation_query_string_regexp: cisu
+                .update_parsed(default.trace_obfuscation_query_string_regexp),
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
@@ -1542,8 +1589,14 @@ impl Config {
             ),
             trace_rate_limit: cisu.update_parsed(default.trace_rate_limit),
 
-            enabled: cisu
-                .update_parsed_with_transform::<BooleanFlag, _>(default.enabled, TracingEnabled),
+            enabled: apply_otel_sdk_disabled_to_tracing(
+                cisu.update_parsed_with_transform::<BooleanFlag, _>(
+                    default.enabled,
+                    TracingEnabled,
+                ),
+                &otel_sdk_disabled,
+            ),
+            otel_sdk_disabled,
             log_level_filter: cisu.update_parsed(default.log_level_filter),
             trace_stats_computation_enabled: cisu
                 .update_bool(default.trace_stats_computation_enabled),
@@ -1569,6 +1622,10 @@ impl Config {
                 .update_parsed_with_transform::<BooleanFlag, _>(default.appsec_sca_enabled, Some),
             telemetry_heartbeat_interval: cisu.update_parsed_with_transform::<f64, _>(
                 default.telemetry_heartbeat_interval,
+                |interval: f64| interval.abs(),
+            ),
+            telemetry_extended_heartbeat_interval: cisu.update_parsed_with_transform::<f64, _>(
+                default.telemetry_extended_heartbeat_interval,
                 |interval: f64| interval.abs(),
             ),
             trace_propagation_behavior_extract: cisu
@@ -1653,6 +1710,18 @@ impl Config {
         }
     }
 
+    /// Creates a builder whose environment variables are the given pairs, for tests that must
+    /// not touch the process environment.
+    #[cfg(test)]
+    pub(crate) fn builder_from_env_vars(vars: &[(&str, &str)]) -> ConfigBuilder {
+        let mut sources = CompositeSource::new();
+        sources.add_source(super::sources::HashMapSource::from_iter(
+            vars.iter().copied(),
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Self::builder_with_sources(&sources)
+    }
+
     /// Creates a new builder to set overrides detected configuration
     pub fn builder() -> ConfigBuilder {
         Self::builder_with_sources(&CompositeSource::default_sources())
@@ -1677,6 +1746,7 @@ impl Config {
             &self.trace_sample_rate,
             &self.trace_rate_limit,
             &self.enabled,
+            &self.otel_sdk_disabled,
             &self.log_level_filter,
             &self.trace_stats_computation_enabled,
             &self.trace_report_hostname,
@@ -1692,11 +1762,13 @@ impl Config {
             &self.telemetry_dependency_collection_enabled,
             &self.appsec_sca_enabled,
             &self.telemetry_heartbeat_interval,
+            &self.telemetry_extended_heartbeat_interval,
             &self.trace_partial_flush_enabled,
             &self.trace_partial_flush_min_spans,
             &self.trace_propagation_behavior_extract,
             &self.trace_http_server_error_statuses,
             &self.trace_http_client_error_statuses,
+            &self.trace_obfuscation_query_string_regexp,
             &self.trace_propagation_style,
             &self.trace_propagation_style_extract,
             &self.trace_propagation_style_inject,
@@ -1713,6 +1785,7 @@ impl Config {
             &self.otlp_metrics_timeout,
             &self.otlp_metrics_headers,
             &self.otlp_metrics_protocol,
+            &self.otel_metrics_temporality_preference,
             &self.metric_export_interval,
             &self.metric_export_timeout,
             &self.logs_otel_enabled,
@@ -1819,7 +1892,7 @@ impl Config {
         self.otel_metrics_exporter.value().as_ref()
     }
 
-    /// Returns the OpenTelemetry metrics temporality preference (Delta or Cumulative).
+    /// Returns the OpenTelemetry metrics temporality preference (Delta, Cumulative or LowMemory).
     pub fn otel_metrics_temporality_preference(
         &self,
     ) -> Option<opentelemetry_sdk::metrics::Temporality> {
@@ -1875,6 +1948,11 @@ impl Config {
     /// Returns whether tracing is enabled.
     pub fn enabled(&self) -> bool {
         *self.enabled.value()
+    }
+
+    /// Returns whether OTEL_SDK_DISABLED=true is set.
+    pub fn otel_sdk_disabled(&self) -> bool {
+        *self.otel_sdk_disabled.value()
     }
 
     /// Returns the configured log level filter.
@@ -2008,9 +2086,14 @@ impl Config {
         *self.telemetry_heartbeat_interval.value()
     }
 
+    /// Returns the telemetry extended heartbeat interval in seconds.
+    pub fn telemetry_extended_heartbeat_interval(&self) -> f64 {
+        *self.telemetry_extended_heartbeat_interval.value()
+    }
+
     /// Returns whether OpenTelemetry metrics export is enabled.
     pub fn metrics_otel_enabled(&self) -> bool {
-        *self.metrics_otel_enabled.value()
+        !self.otel_sdk_disabled() && *self.metrics_otel_enabled.value()
     }
 
     /// Returns the OTLP metrics endpoint URL.
@@ -2072,7 +2155,7 @@ impl Config {
 
     /// Returns whether OpenTelemetry logs export is enabled.
     pub fn logs_otel_enabled(&self) -> bool {
-        *self.logs_otel_enabled.value()
+        !self.otel_sdk_disabled() && *self.logs_otel_enabled.value()
     }
 
     /// Returns the OpenTelemetry logs exporter type.
@@ -2124,6 +2207,11 @@ impl Config {
     /// Returns the HTTP status codes that mark client spans as errors.
     pub(crate) fn trace_http_client_error_statuses(&self) -> &HttpErrorStatuses {
         self.trace_http_client_error_statuses.value()
+    }
+
+    /// Returns the obfuscation of the query string of the `http.url` and `url.query` tags.
+    pub(crate) fn trace_obfuscation_query_string_regexp(&self) -> &QueryStringObfuscation {
+        self.trace_obfuscation_query_string_regexp.value()
     }
 
     /// Returns the trace propagation behavior when extracting trace context.
@@ -2349,7 +2437,7 @@ impl Config {
             service_name: Some(self.service().to_owned()),
             service_env: self.env().map(str::to_owned),
             service_version: self.version().map(str::to_owned),
-            container_id: libdd_common::entity_id::get_container_id().map(str::to_owned),
+            container_id: libdd_host_identity::entity_id::get_container_id().map(str::to_owned),
             // Advertise that this process publishes per-thread OTel context records. The default
             // metadata leaves `attribute_keys` empty, so we only advertise the implicit index-0 key
             // (`datadog.local_root_span_id`); add more here if `thread_ctx` starts encoding extra
@@ -2406,6 +2494,10 @@ impl std::fmt::Debug for Config {
             .field(
                 "trace_http_client_error_statuses",
                 &self.trace_http_client_error_statuses,
+            )
+            .field(
+                "trace_obfuscation_query_string_regexp",
+                &self.trace_obfuscation_query_string_regexp,
             )
             .field("trace_propagation_style", &self.trace_propagation_style)
             .field(
@@ -2497,6 +2589,7 @@ fn default_config() -> Config {
             SupportedConfigurations::DD_TRACE_ENABLED,
             TracingEnabled(true),
         ),
+        otel_sdk_disabled: ConfigItem::new(SupportedConfigurations::OTEL_SDK_DISABLED, false),
         log_level_filter: ConfigItem::new(
             SupportedConfigurations::DD_LOG_LEVEL,
             LevelFilter::default(),
@@ -2564,6 +2657,10 @@ fn default_config() -> Config {
             SupportedConfigurations::DD_TELEMETRY_HEARTBEAT_INTERVAL,
             60.0,
         ),
+        telemetry_extended_heartbeat_interval: ConfigItem::new(
+            SupportedConfigurations::DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL,
+            86400.0,
+        ),
         trace_partial_flush_enabled: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PARTIAL_FLUSH_ENABLED,
             false,
@@ -2583,6 +2680,10 @@ fn default_config() -> Config {
         trace_http_client_error_statuses: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
             HttpErrorStatuses::range(400..=499),
+        ),
+        trace_obfuscation_query_string_regexp: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
+            QueryStringObfuscation::default(),
         ),
         trace_propagation_style: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PROPAGATION_STYLE,
@@ -2765,6 +2866,11 @@ impl ConfigBuilder {
             config.hostname.default_value = HOSTNAME.clone();
         }
 
+        if config.otel_sdk_disabled() {
+            warn_if_overridden_by_otel_sdk_disabled(&config.metrics_otel_enabled);
+            warn_if_overridden_by_otel_sdk_disabled(&config.logs_otel_enabled);
+        }
+
         // An error rather than a warning, to be seen with the default log level.
         if let Some(disabled) = sca_disabled_by(&config) {
             crate::dd_error!(
@@ -2840,11 +2946,32 @@ impl ConfigBuilder {
 
     /// Set OpenTelemetry resource attributes as a list of `(key, value)` pairs.
     ///
+    /// The attributes are merged on top of `OTEL_RESOURCE_ATTRIBUTES`: on a duplicate key the
+    /// value set here wins and the position from the environment is kept, new keys are
+    /// appended. A malformed `OTEL_RESOURCE_ATTRIBUTES` value is discarded as a whole, so only
+    /// the attributes set here apply. Calling this again replaces the attributes of the
+    /// previous call, not the ones from the environment.
+    ///
     /// **Default**: `(none)`
     ///
     /// Env variable: `OTEL_RESOURCE_ATTRIBUTES`
     pub fn set_otel_resource_attributes(&mut self, attributes: Vec<(String, String)>) -> &mut Self {
-        self.config.otel_resource_attributes.set_code(attributes);
+        let mut merged = self
+            .config
+            .otel_resource_attributes
+            .env_value
+            .clone()
+            .unwrap_or_default();
+        for (key, value) in attributes {
+            if merged.iter().any(|(k, _)| *k == key) {
+                for existing in merged.iter_mut().filter(|(k, _)| *k == key) {
+                    existing.1 = value.clone();
+                }
+            } else {
+                merged.push((key, value));
+            }
+        }
+        self.config.otel_resource_attributes.set_code(merged);
         self
     }
 
@@ -2913,6 +3040,18 @@ impl ConfigBuilder {
         self
     }
 
+    /// Interval in seconds for sending telemetry extended heartbeat messages.
+    ///
+    ///  **Default**: `86400.0`
+    ///
+    /// Env variable: `DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL`
+    pub fn set_telemetry_extended_heartbeat_interval(&mut self, seconds: f64) -> &mut Self {
+        self.config
+            .telemetry_extended_heartbeat_interval
+            .set_code(seconds.abs());
+        self
+    }
+
     /// Sets the hostname of the Datadog Agent.
     ///
     ///  **Default**: `localhost`
@@ -2950,9 +3089,9 @@ impl ConfigBuilder {
 
     /// Enable or disable OpenTelemetry metrics export.
     ///
-    /// **Default**: `false`
+    /// **Default**: `true`
     ///
-    /// Env variable: `DD_METRICS_OTEL_ENABLED`
+    /// Env variable: `DD_METRICS_OTEL_ENABLED`. `OTEL_SDK_DISABLED=true` overrides it.
     pub fn set_metrics_otel_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.metrics_otel_enabled.set_code(enabled);
         self
@@ -3028,7 +3167,7 @@ impl ConfigBuilder {
     ///
     /// **Default**: `true`
     ///
-    /// Env variable: `DD_LOGS_OTEL_ENABLED`
+    /// Env variable: `DD_LOGS_OTEL_ENABLED`. `OTEL_SDK_DISABLED=true` overrides it.
     pub fn set_logs_otel_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.logs_otel_enabled.set_code(enabled);
         self
@@ -3268,7 +3407,8 @@ impl ConfigBuilder {
     ///
     /// **Default**: `true`
     ///
-    /// Env variable: `DD_TRACE_ENABLED`
+    /// Env variable: `DD_TRACE_ENABLED`. `OTEL_SDK_DISABLED=true` also disables tracing, unless
+    /// `DD_TRACE_ENABLED` is set explicitly.
     pub fn set_enabled(&mut self, enabled: bool) -> &mut Self {
         self.config.enabled.set_code(TracingEnabled(enabled));
         self
@@ -3517,10 +3657,13 @@ impl ConfigBuilder {
 #[cfg(test)]
 mod tests {
     use libdd_telemetry::data::ConfigurationOrigin;
+    use opentelemetry_sdk::metrics::reader::MetricReader;
+    use opentelemetry_sdk::metrics::{InstrumentKind, ManualReader, Temporality};
     use std::collections::HashMap;
 
     use super::Config;
     use super::*;
+    use crate::core::configuration::query_string_obfuscation::DEFAULT_QUERY_STRING_PATTERN;
     use crate::core::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
     use crate::propagation::config::{get_extractors, get_injectors};
 
@@ -3639,6 +3782,100 @@ mod tests {
         let config = Config::builder_with_sources(&sources).build();
         assert_eq!(&*config.service(), "unnamed-rust-service");
         assert!(config.service_is_default());
+    }
+
+    fn temporality_from_env(value: &str) -> Option<Temporality> {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", value)],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        Config::builder_with_sources(&sources)
+            .build()
+            .otel_metrics_temporality_preference()
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_preference_parse() {
+        for value in ["lowmemory", "LOWMEMORY", "LoWmEmOrY", " lowmemory "] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::LowMemory),
+                "{value:?}"
+            );
+        }
+        for value in ["cumulative", "CUMULATIVE"] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::Cumulative),
+                "{value:?}"
+            );
+        }
+        for value in ["delta", "Delta", ""] {
+            assert_eq!(
+                temporality_from_env(value),
+                Some(Temporality::Delta),
+                "{value:?}"
+            );
+        }
+        // Unset keeps the Delta default; invalid values yield `None`, which the
+        // metrics reader also maps to Delta.
+        assert_eq!(
+            Config::builder()
+                .build()
+                .otel_metrics_temporality_preference(),
+            Some(Temporality::Delta)
+        );
+        assert_eq!(temporality_from_env("invalid"), None);
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_lowmemory_per_instrument_kind() {
+        // Spec: LowMemory is Delta for synchronous Counter and Histogram, and
+        // Cumulative for UpDownCounter and asynchronous Counter/UpDownCounter.
+        let expected = [
+            (InstrumentKind::Counter, Temporality::Delta),
+            (InstrumentKind::Histogram, Temporality::Delta),
+            (InstrumentKind::UpDownCounter, Temporality::Cumulative),
+            (InstrumentKind::ObservableCounter, Temporality::Cumulative),
+            (
+                InstrumentKind::ObservableUpDownCounter,
+                Temporality::Cumulative,
+            ),
+        ];
+        for value in ["lowmemory", "LOWMEMORY", "LoWmEmOrY"] {
+            let preference = temporality_from_env(value).unwrap();
+            let reader = ManualReader::builder().with_temporality(preference).build();
+            for (kind, temporality) in expected {
+                assert_eq!(reader.temporality(kind), temporality, "{value:?} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_otel_metrics_temporality_lowmemory_reported_in_telemetry() {
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [(
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                "LowMemory",
+            )],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Config::builder_with_sources(&sources).build();
+
+        let reported: Vec<_> = collect_telemetry_configurations(&config)
+            .into_iter()
+            .filter(|c| c.name == "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")
+            .map(|c| (c.value, c.origin))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (Some("delta".to_owned()), ConfigurationOrigin::Default),
+                (Some("lowmemory".to_owned()), ConfigurationOrigin::EnvVar),
+            ]
+        );
     }
 
     #[test]
@@ -4032,6 +4269,33 @@ mod tests {
             config.trace_http_client_error_statuses().to_string(),
             "400-499"
         );
+    }
+
+    #[test]
+    fn test_query_string_obfuscation_from_source() {
+        let config = Config::builder().build();
+        assert_eq!(
+            config.trace_obfuscation_query_string_regexp().to_string(),
+            DEFAULT_QUERY_STRING_PATTERN
+        );
+
+        let config_with = |value| {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP", value)],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            Config::builder_with_sources(&sources).build()
+        };
+        assert!(matches!(
+            config_with("").trace_obfuscation_query_string_regexp(),
+            QueryStringObfuscation::Disabled
+        ));
+        // An invalid regex drops the query strings
+        assert!(matches!(
+            config_with("(").trace_obfuscation_query_string_regexp(),
+            QueryStringObfuscation::DropQueryString { .. }
+        ));
     }
 
     #[test]
@@ -4623,6 +4887,7 @@ mod tests {
                 ("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false"),
                 ("DD_TELEMETRY_LOG_COLLECTION_ENABLED", "false"),
                 ("DD_TELEMETRY_HEARTBEAT_INTERVAL", "42"),
+                ("DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL", "2"),
             ],
             ConfigSourceOrigin::EnvVar,
         ));
@@ -4631,6 +4896,7 @@ mod tests {
         assert!(!config.telemetry_enabled());
         assert!(!config.telemetry_log_collection_enabled());
         assert_eq!(config.telemetry_heartbeat_interval(), 42.0);
+        assert_eq!(config.telemetry_extended_heartbeat_interval(), 2.0);
     }
 
     #[test]
@@ -4955,6 +5221,168 @@ mod tests {
                 ("hello".to_string(), "world".to_string()),
             ])
         );
+    }
+
+    fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
+        Config::builder_from_env_vars(vars).build()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn attrs(config: &Config) -> Vec<(String, String)> {
+        config
+            .otel_resource_attributes()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_otel_resource_attributes_parsing() {
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            ("resource.test=discarded,invalid", &[]),
+            ("=value,a=b", &[]),
+            ("a=b,=", &[]),
+            (" a = b , c=d ", &[("a", "b"), ("c", "d")]),
+            ("a=b,", &[("a", "b")]),
+            ("a=", &[("a", "")]),
+            ("a=b=c", &[("a", "b=c")]),
+        ];
+        for (value, expected) in cases {
+            let config = config_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", value)]);
+            assert_eq!(attrs(&config), pairs(expected), "value: {value:?}");
+        }
+    }
+
+    #[test]
+    fn test_set_otel_resource_attributes_merges_with_env() {
+        // env is the base, code wins on duplicates, env order kept, new keys appended
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,team=core")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments"), ("owner", "x")]))
+                .build();
+        assert_eq!(
+            attrs(&config),
+            pairs(&[("region", "eu"), ("team", "payments"), ("owner", "x")])
+        );
+
+        // malformed env gives an empty base
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments")]))
+                .build();
+        assert_eq!(attrs(&config), pairs(&[("team", "payments")]));
+
+        // no env
+        let config = Config::builder_from_env_vars(&[])
+            .set_otel_resource_attributes(pairs(&[("a", "1"), ("b", "2")]))
+            .build();
+        assert_eq!(attrs(&config), pairs(&[("a", "1"), ("b", "2")]));
+
+        // a second call replaces the previous code attributes, not the env ones
+        let config = Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")])
+            .set_otel_resource_attributes(pairs(&[("a", "1")]))
+            .set_otel_resource_attributes(pairs(&[("b", "2")]))
+            .build();
+        assert_eq!(attrs(&config), pairs(&[("region", "eu"), ("b", "2")]));
+
+        // a repeated env key: code wins on every copy, so the last value is the code one
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "team=core,team=infra")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments")]))
+                .build();
+        assert_eq!(
+            attrs(&config),
+            pairs(&[("team", "payments"), ("team", "payments")])
+        );
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_disables_all_signals() {
+        let config = config_from_env(&[("OTEL_SDK_DISABLED", "true")]);
+        assert!(config.otel_sdk_disabled());
+        assert!(!config.enabled());
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
+
+        let active_configuration = remote_tracing_enabled_configuration(&config);
+        assert_eq!(active_configuration.value.as_deref(), Some("false"));
+        assert_eq!(active_configuration.origin, ConfigurationOrigin::EnvVar);
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_false_keeps_defaults() {
+        let config = config_from_env(&[("OTEL_SDK_DISABLED", "false")]);
+        assert!(!config.otel_sdk_disabled());
+        assert!(config.enabled());
+        assert!(config.metrics_otel_enabled());
+        assert!(config.logs_otel_enabled());
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_parses_otel_booleans() {
+        for value in ["true", "TRUE", "True"] {
+            let config = config_from_env(&[("OTEL_SDK_DISABLED", value)]);
+            assert!(config.otel_sdk_disabled(), "{value}");
+            assert!(!config.enabled(), "{value}");
+        }
+        for value in ["", "false", "FALSE", "1", "0", "yes"] {
+            let config = config_from_env(&[("OTEL_SDK_DISABLED", value)]);
+            assert!(!config.otel_sdk_disabled(), "{value}");
+            assert!(config.enabled(), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_dd_trace_enabled_takes_precedence_over_otel_sdk_disabled() {
+        let config =
+            config_from_env(&[("OTEL_SDK_DISABLED", "true"), ("DD_TRACE_ENABLED", "true")]);
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn test_set_enabled_true_takes_precedence_over_otel_sdk_disabled() {
+        let mut builder = Config::builder_with_sources(&{
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("OTEL_SDK_DISABLED", "true")],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            sources
+        });
+        builder.set_enabled(true);
+        let config = builder.build();
+        assert!(config.otel_sdk_disabled());
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn test_otel_sdk_disabled_overrides_dd_otel_signal_opt_ins() {
+        let config = config_from_env(&[
+            ("OTEL_SDK_DISABLED", "true"),
+            ("DD_METRICS_OTEL_ENABLED", "true"),
+            ("DD_LOGS_OTEL_ENABLED", "true"),
+        ]);
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
+
+        let mut builder = Config::builder_with_sources(&{
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [("OTEL_SDK_DISABLED", "true")],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            sources
+        });
+        builder.set_metrics_otel_enabled(true);
+        builder.set_logs_otel_enabled(true);
+        let config = builder.build();
+        assert!(!config.metrics_otel_enabled());
+        assert!(!config.logs_otel_enabled());
     }
 
     #[test]

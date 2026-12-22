@@ -51,7 +51,7 @@
 //! * [`tracing`](https://docs.rs/tracing/0.1.44/tracing/)
 //!
 //! ```no_run
-//! use opentelemetry::trace::TracerProvider;
+//! use datadog_opentelemetry::opentelemetry::trace::TracerProvider;
 //! use std::time::Duration;
 //! use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 //!
@@ -72,9 +72,7 @@
 //!
 //! #### Opentelemetry trace API
 //!
-//! Requires
-//! * [`opentelemetry`](https://docs.rs/opentelemetry/0.33.0/opentelemetry/) with the `trace`
-//!   feature enabled
+//! This example uses the `opentelemetry` re-export of this crate, so it needs no other dependency.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -84,8 +82,8 @@
 //!
 //! // Your code
 //! // Now use standard OpenTelemetry APIs
-//! use opentelemetry::global;
-//! use opentelemetry::trace::Tracer;
+//! use datadog_opentelemetry::opentelemetry::global;
+//! use datadog_opentelemetry::opentelemetry::trace::Tracer;
 //!
 //! let tracer = global::tracer("my-service");
 //! let span = tracer.start("my-operation");
@@ -101,8 +99,6 @@
 //!
 //! Requires
 //! * the `metrics` feature of this crate to be enabled
-//! * [`opentelemetry`](https://docs.rs/opentelemetry/0.33.0/opentelemetry/) with the `metrics`
-//!   feature enabled
 //! * [`tokio`](https://docs.rs/tokio)
 //!
 //! The metrics provider MUST be initialized within a tokio context
@@ -112,9 +108,9 @@
 //! let meter_provider = datadog_opentelemetry::metrics().init();
 //!
 //! // Use standard OpenTelemetry Metrics APIs
-//! use opentelemetry::global;
-//! use opentelemetry::metrics::Counter;
-//! use opentelemetry::KeyValue;
+//! use datadog_opentelemetry::opentelemetry::global;
+//! use datadog_opentelemetry::opentelemetry::metrics::Counter;
+//! use datadog_opentelemetry::opentelemetry::KeyValue;
 //!
 //! let meter = global::meter("my-service");
 //! let counter: Counter<u64> = meter.u64_counter("requests").build();
@@ -193,8 +189,8 @@
 //! * Global API
 //!
 //! ```rust ,no_run
-//! use opentelemetry::global;
-//! use opentelemetry::trace::{TraceContextExt, Tracer};
+//! use datadog_opentelemetry::opentelemetry::global;
+//! use datadog_opentelemetry::opentelemetry::trace::{TraceContextExt, Tracer};
 //!
 //! global::tracer("my-service").in_span("my-operation", |cx| {
 //!     datadog_telemetry_api::set_sampling_decision(
@@ -207,8 +203,8 @@
 //! * Local API
 //!
 //! ```rust ,no_run
+//! use datadog_opentelemetry::opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 //! use datadog_telemetry_api::DatadogTelemetryApi;
-//! use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 //!
 //! let datadog_opentelemetry::TracingComponents {
 //!     tracer_provider,
@@ -329,6 +325,27 @@ pub(crate) mod core;
 // Public re-exports
 pub use core::configuration;
 pub use core::log;
+
+/// The `opentelemetry` crate this crate is built against.
+///
+/// Use this re-export, or declare an `opentelemetry` dependency whose version
+/// requirement lets Cargo resolve both dependencies to the same version.
+/// If Cargo selects a separate crate version, its traits do not apply to the
+/// types this crate returns, and its global providers do not see the ones
+/// this crate installs.
+///
+/// ```rust,no_run
+/// use datadog_opentelemetry::opentelemetry::trace::TracerProvider;
+///
+/// let tracer_provider = datadog_opentelemetry::tracing().init();
+/// let _tracer = tracer_provider.tracer("my_application_name");
+/// ```
+pub use opentelemetry;
+/// The `opentelemetry_sdk` crate this crate is built against.
+///
+/// Use this re-export (or a Cargo-compatible version) for the same reasons as
+/// `datadog_opentelemetry::opentelemetry`.
+pub use opentelemetry_sdk;
 
 #[cfg(feature = "_memory-profiling")]
 #[cfg_attr(
@@ -471,8 +488,8 @@ impl datadog_telemetry_api::DatadogTelemetryApi for DatadogTelemetryHandle {
 ///     datadog_telemetry,
 ///     ..
 /// } = datadog_opentelemetry::tracing().init_local();
-/// opentelemetry::global::set_text_map_propagator(propagator);
-/// opentelemetry::global::set_tracer_provider(tracer_provider);
+/// datadog_opentelemetry::opentelemetry::global::set_text_map_propagator(propagator);
+/// datadog_opentelemetry::opentelemetry::global::set_tracer_provider(tracer_provider);
 /// datadog_telemetry_api::set_global(datadog_telemetry);
 /// ```
 pub struct TracingComponents {
@@ -502,7 +519,11 @@ impl DatadogTracingBuilder {
 
     /// Sets the resource passed to the SDK. See [opentelemetry_sdk::Resource]
     ///
-    /// Default: Config::builder().build()
+    /// Default: the `telemetry.sdk.*` attributes and the resource attributes of the tracer
+    /// configuration (`OTEL_RESOURCE_ATTRIBUTES`, with the attributes set through
+    /// `set_otel_resource_attributes` merged on top; a malformed value is discarded as a
+    /// whole), with `service.name` and `deployment.environment.name` taken from the tracer
+    /// configuration.
     pub fn with_resource(mut self, resource: opentelemetry_sdk::Resource) -> Self {
         self.resource = Some(resource);
         self
@@ -569,8 +590,8 @@ impl DatadogTracingBuilder {
     ///     ..
     /// } = datadog_opentelemetry::tracing().init_local();
     ///
-    /// opentelemetry::global::set_text_map_propagator(propagator);
-    /// opentelemetry::global::set_tracer_provider(tracer_provider.clone());
+    /// datadog_opentelemetry::opentelemetry::global::set_text_map_propagator(propagator);
+    /// datadog_opentelemetry::opentelemetry::global::set_tracer_provider(tracer_provider.clone());
     /// datadog_telemetry_api::set_global(datadog_telemetry);
     /// ```
     pub fn init_local(self) -> TracingComponents {
@@ -723,8 +744,10 @@ fn make_tracer(
 
         let agent_response_handler = sampler.on_agent_response();
 
-        let dd_resource =
-            create_dd_resource(resource.unwrap_or(Resource::builder().build()), &config);
+        let dd_resource = create_dd_resource(
+            resource.unwrap_or_else(|| default_tracer_resource(&config)),
+            &config,
+        );
         // Logged here rather than from the span processor, which isn't built when tracing is
         // disabled. The processor resolves the same service name from the provider's resource.
         resolve_service_name(&config, &dd_resource);
@@ -822,6 +845,23 @@ fn resolve_service_name(cfg: &Config, dd_resource: &Resource) {
     {
         cfg.set_calculated_service_name(service_name);
     }
+}
+
+/// Default resource when the user doesn't provide one. Unlike `Resource::builder()`, it doesn't
+/// use the upstream `EnvResourceDetector`, which keeps the valid members of a malformed
+/// `OTEL_RESOURCE_ATTRIBUTES`, nor `SdkProvidedResourceDetector`. The attributes come from the
+/// tracer configuration, shared with metrics and logs. `create_dd_resource` then sets
+/// `service.name` and `deployment.environment.name`.
+fn default_tracer_resource(cfg: &Config) -> Resource {
+    Resource::builder_empty()
+        .with_detector(Box::new(
+            opentelemetry_sdk::resource::TelemetryResourceDetector,
+        ))
+        .with_attributes(
+            cfg.otel_resource_attributes()
+                .map(|(k, v)| KeyValue::new(k.to_string(), v.to_string())),
+        )
+        .build()
 }
 
 fn create_dd_resource(resource: Resource, cfg: &Config) -> Resource {
@@ -1207,5 +1247,88 @@ mod startup_log_tests {
                 enabled.to_string()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod default_tracer_resource_tests {
+    use opentelemetry::Key;
+
+    use super::{create_dd_resource, default_tracer_resource, Config};
+
+    fn service_name(vars: &[(&str, &str)]) -> String {
+        resource_attr(vars, "service.name").unwrap()
+    }
+
+    fn resource_attr(vars: &[(&str, &str)], key: &str) -> Option<String> {
+        let config = Config::builder_from_env_vars(vars).build();
+        let resource = create_dd_resource(default_tracer_resource(&config), &config);
+        resource
+            .get(&Key::new(key.to_string()))
+            .map(|v| v.as_str().to_string())
+    }
+
+    #[test]
+    fn malformed_value_is_discarded() {
+        let vars = [(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "resource.test=discarded,invalid",
+        )];
+        assert_eq!(resource_attr(&vars, "resource.test"), None);
+    }
+
+    #[test]
+    fn valid_value_is_kept() {
+        let vars = [("OTEL_RESOURCE_ATTRIBUTES", "a=b,c=d")];
+        assert_eq!(resource_attr(&vars, "a").as_deref(), Some("b"));
+        assert_eq!(resource_attr(&vars, "c").as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn service_name_precedence() {
+        let attrs = ("OTEL_RESOURCE_ATTRIBUTES", "service.name=x");
+        assert_eq!(service_name(&[attrs]), "x");
+        assert_eq!(service_name(&[attrs, ("OTEL_SERVICE_NAME", "y")]), "y");
+        assert_eq!(service_name(&[attrs, ("DD_SERVICE", "z")]), "z");
+    }
+
+    #[test]
+    fn malformed_value_does_not_leak_service_name() {
+        let vars = [("OTEL_RESOURCE_ATTRIBUTES", "service.name=x,broken")];
+        assert_ne!(service_name(&vars), "x");
+        let vars = [
+            ("OTEL_RESOURCE_ATTRIBUTES", "service.name=x,broken"),
+            ("DD_SERVICE", "z"),
+        ];
+        assert_eq!(service_name(&vars), "z");
+    }
+
+    #[test]
+    fn telemetry_sdk_language_is_present() {
+        assert!(resource_attr(&[], "telemetry.sdk.language").is_some());
+    }
+
+    #[test]
+    fn code_attributes_merge_with_env() {
+        let mut builder =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")]);
+        builder.set_otel_resource_attributes(vec![("team".into(), "payments".into())]);
+        let config = builder.build();
+        let resource = default_tracer_resource(&config);
+        assert_eq!(resource.get(&Key::new("region")).unwrap().as_str(), "eu");
+        assert_eq!(
+            resource.get(&Key::new("team")).unwrap().as_str(),
+            "payments"
+        );
+
+        let mut builder =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")]);
+        builder.set_otel_resource_attributes(vec![("team".into(), "payments".into())]);
+        let resource = default_tracer_resource(&builder.build());
+        assert!(resource.get(&Key::new("region")).is_none());
+        assert_eq!(
+            resource.get(&Key::new("team")).unwrap().as_str(),
+            "payments"
+        );
     }
 }
