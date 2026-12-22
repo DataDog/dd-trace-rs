@@ -36,7 +36,18 @@ pub(crate) fn set_max_level(lvl: LevelFilter) {
 }
 
 pub(crate) fn max_level() -> LevelFilter {
+    #[cfg(test)]
+    if let Some(level) = MAX_LEVEL_OVERRIDE.get() {
+        return level;
+    }
     unsafe { mem::transmute(MAX_LOG_LEVEL.load(Ordering::Relaxed)) }
+}
+
+/// The level `max_level` reports on the current thread while `test_capture::capture_at` runs.
+#[cfg(test)]
+thread_local! {
+    static MAX_LEVEL_OVERRIDE: std::cell::Cell<Option<LevelFilter>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[repr(usize)]
@@ -380,7 +391,7 @@ pub(crate) fn global_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// assert on what the host application's subscriber would see.
 #[cfg(test)]
 pub(crate) mod test_capture {
-    use super::{global_test_lock, max_level, set_max_level, LevelFilter, LOG_TARGET};
+    use super::{global_test_lock, LevelFilter, LOG_TARGET, MAX_LEVEL_OVERRIDE};
     use std::sync::{Arc, Mutex, OnceLock};
     use tracing::field::{Field, Visit};
     use tracing_subscriber::filter::FilterFn;
@@ -557,20 +568,33 @@ pub(crate) mod test_capture {
             .collect()
     }
 
+    /// Sets the current thread's `max_level` override and restores the previous one on drop, so
+    /// it is also restored when the body panics.
+    struct MaxLevelOverride(Option<LevelFilter>);
+
+    impl MaxLevelOverride {
+        fn set(level: LevelFilter) -> Self {
+            Self(MAX_LEVEL_OVERRIDE.replace(Some(level)))
+        }
+    }
+
+    impl Drop for MaxLevelOverride {
+        fn drop(&mut self) {
+            MAX_LEVEL_OVERRIDE.set(self.0);
+        }
+    }
+
     /// [`capture`], with the tracer's max level set to `level` for the duration — for tests that go
     /// through the macros and so depend on the level gate.
     ///
-    /// Note that `ConfigBuilder::build` also writes this global, so tests relying on a level below
-    /// `Error` are only reliable under a process-per-test runner such as nextest.
+    /// The level is a thread-local override of `max_level`, so concurrent calls to
+    /// `set_max_level` (such as `ConfigBuilder::build` writing `DD_LOG_LEVEL`) cannot change it
+    /// while `body` runs on this thread. Other threads still read the process-global level.
     pub(crate) fn capture_at(level: LevelFilter, body: impl FnOnce()) -> Vec<CapturedEvent> {
         let _guard = global_test_lock();
-        let previous = max_level();
-        set_max_level(level);
+        let _override = MaxLevelOverride::set(level);
 
-        let captured = capture_locked(body);
-
-        set_max_level(previous);
-        captured
+        capture_locked(body)
     }
 }
 
@@ -580,8 +604,8 @@ mod routing_tests {
 
     use super::test_capture::{capture, capture_at, capture_filtered_out, capture_log_records};
     use super::{
-        emit, has_current_subscriber, print_log, within_static_ceiling, Destination, Level,
-        LevelFilter, LOG_TARGET,
+        emit, has_current_subscriber, print_log, set_max_level, within_static_ceiling, Destination,
+        Level, LevelFilter, LOG_TARGET, MAX_LEVEL_OVERRIDE,
     };
 
     #[cfg(feature = "log-compat")]
@@ -738,6 +762,27 @@ mod routing_tests {
             .as_deref()
             .is_some_and(|f| f.ends_with("log.rs")));
         assert!(events[0].line.is_some());
+    }
+
+    #[test]
+    fn capture_at_ignores_concurrent_global_level_changes() {
+        let events = capture_at(LevelFilter::Warn, || {
+            set_max_level(LevelFilter::Error);
+            crate::dd_warn!("still captured");
+        });
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "still captured");
+    }
+
+    #[test]
+    fn capture_at_restores_the_level_override_after_a_panic() {
+        let panicked = std::panic::catch_unwind(|| {
+            capture_at(LevelFilter::Debug, || panic!("body panicked"));
+        });
+
+        assert!(panicked.is_err());
+        assert_eq!(MAX_LEVEL_OVERRIDE.get(), None);
     }
 
     #[test]
