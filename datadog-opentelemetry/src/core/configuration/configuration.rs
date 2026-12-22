@@ -172,13 +172,6 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
     }
 }
 
-/// The `OTEL_TRACES_EXPORTER` entries other than `otlp` and `none`, which are ignored.
-fn unsupported_traces_exporters(raw: &str) -> impl Iterator<Item = &str> {
-    crate::otlp_utils::exporter_list(raw).filter(|exporter| {
-        !exporter.eq_ignore_ascii_case("otlp") && !exporter.eq_ignore_ascii_case("none")
-    })
-}
-
 /// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
 fn apply_otel_sdk_disabled_to_tracing(
     mut enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -2891,8 +2884,10 @@ impl ConfigBuilder {
                 .enabled
                 .set_value_source(TracingEnabled(false), source);
         }
-        for exporter in unsupported_traces_exporters(config.otel_traces_exporter()) {
-            dd_warn!("OTEL_TRACES_EXPORTER: unsupported exporter '{exporter}' ignored");
+        for exporter in crate::otlp_utils::exporter_list(config.otel_traces_exporter()) {
+            if !exporter.eq_ignore_ascii_case("otlp") && !exporter.eq_ignore_ascii_case("none") {
+                dd_warn!("OTEL_TRACES_EXPORTER: unsupported exporter '{exporter}' ignored");
+            }
         }
 
         // resolve dogstatsd_agent_url
@@ -5812,14 +5807,29 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_traces_exporters() {
-        let unsupported = |raw| unsupported_traces_exporters(raw).collect::<Vec<_>>();
-        assert_eq!(
-            unsupported("otlp, Console,,zipkin,NONE"),
-            ["Console", "zipkin"]
-        );
-        assert!(unsupported("otlp,none").is_empty());
-        assert!(unsupported("").is_empty());
+    fn test_unsupported_otel_traces_exporter_warns() {
+        let logs = |exporters: &str| {
+            let mut sources = CompositeSource::new();
+            sources.add_source(HashMapSource::from_iter(
+                [
+                    ("OTEL_TRACES_EXPORTER", exporters),
+                    ("DD_LOG_LEVEL", "WARN"),
+                ],
+                ConfigSourceOrigin::EnvVar,
+            ));
+            crate::core::log::test_capture::capture_at(crate::core::log::LevelFilter::Warn, || {
+                Config::builder_with_sources(&sources).build();
+            })
+            .into_iter()
+            .filter(|event| event.message.contains("OTEL_TRACES_EXPORTER"))
+            .map(|event| event.message)
+            .collect::<Vec<_>>()
+        };
+        let warnings = logs("otlp, Console,,zipkin,NONE");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("Console"), "{warnings:?}");
+        assert!(warnings[1].contains("zipkin"), "{warnings:?}");
+        assert!(logs("otlp,none").is_empty());
     }
 
     #[test]
