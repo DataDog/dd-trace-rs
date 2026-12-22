@@ -6,13 +6,13 @@
 //! When a test binary is instrumented by `dd-test-wrapper`, `dd-test-harness` exports
 //! versioned C-ABI symbols into the test process:
 //!
-//! - `dd_test_rs_harness_v1_register_flush(abi_version, flush_fn) -> bool`
-//! - `dd_test_rs_harness_v1_trace_agent_url(abi_version, url_out, url_len_out) -> bool`
+//! - `dd_test_register_flush(abi_version, flush_fn) -> u8`
+//! - `dd_test_trace_agent_url(abi_version, ptr_out, len_out) -> u8`
 //!
 //! Per-test span correlation lives in [`datadog_telemetry_api::test_context`] via standard
-//! OpenTelemetry remote-parent context propagation (`dd_test_rs_harness_v1_current_context`), so
-//! this module handles only automatic billing-safe routing to the `dd-test-agent` loopback
-//! receiver and automatic exporter flushing before the test process exits.
+//! OpenTelemetry remote-parent context propagation (`dd_test_current_context`), so this module
+//! handles only automatic billing-safe routing to the `dd-test-agent` loopback receiver and
+//! automatic exporter flushing before the test process exits.
 //!
 //! Symbols are resolved lazily once via `dlsym(RTLD_DEFAULT, ...)` with zero compile-time
 //! coupling and zero pre-`main` initialization (`#[ctor::ctor]`).
@@ -31,13 +31,9 @@ const ABI_VERSION: u32 = 1;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
-type RegisterFlushFn = unsafe extern "C" fn(abi_version: u32, flush_fn: extern "C" fn()) -> bool;
+type RegisterFlushFn = unsafe extern "C" fn(u32, extern "C" fn()) -> u8;
 #[cfg(unix)]
-type TraceAgentUrlFn = unsafe extern "C" fn(
-    abi_version: u32,
-    url_out: *mut *const u8,
-    url_len_out: *mut usize,
-) -> bool;
+type TraceAgentUrlFn = unsafe extern "C" fn(u32, *mut *const u8, *mut usize) -> u8;
 
 #[cfg(unix)]
 struct Symbols {
@@ -56,18 +52,12 @@ fn symbols() -> &'static Symbols {
         // exported by `dd-test-harness`.
         unsafe {
             let register_flush = {
-                let ptr = libc::dlsym(
-                    libc::RTLD_DEFAULT,
-                    c"dd_test_rs_harness_v1_register_flush".as_ptr(),
-                );
+                let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"dd_test_register_flush".as_ptr());
                 (!ptr.is_null())
                     .then(|| std::mem::transmute::<*mut libc::c_void, RegisterFlushFn>(ptr))
             };
             let trace_agent_url = {
-                let ptr = libc::dlsym(
-                    libc::RTLD_DEFAULT,
-                    c"dd_test_rs_harness_v1_trace_agent_url".as_ptr(),
-                );
+                let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"dd_test_trace_agent_url".as_ptr());
                 (!ptr.is_null())
                     .then(|| std::mem::transmute::<*mut libc::c_void, TraceAgentUrlFn>(ptr))
             };
@@ -86,9 +76,9 @@ pub(crate) fn trace_agent_url() -> Option<String> {
     let f = symbols().trace_agent_url?;
     let mut ptr: *const u8 = std::ptr::null();
     let mut len: usize = 0;
-    // SAFETY: callee writes pointer + length to `'static` UTF-8 bytes when returning `true`.
+    // SAFETY: callee writes pointer + length to `'static` UTF-8 bytes when returning non-zero.
     let ok = unsafe { f(ABI_VERSION, &mut ptr, &mut len) };
-    if !ok || ptr.is_null() || len == 0 {
+    if ok == 0 || ptr.is_null() || len == 0 {
         return None;
     }
     // SAFETY: `dd-test-harness` guarantees valid UTF-8 bytes in a `'static` `OnceLock<String>`.
