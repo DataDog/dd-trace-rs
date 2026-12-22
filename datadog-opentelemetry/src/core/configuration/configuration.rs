@@ -2198,6 +2198,11 @@ impl Config {
         *self.otlp_traces_timeout.value()
     }
 
+    /// Whether the OTLP traces timeout is the default (so `otlp_timeout` applies).
+    pub(crate) fn otlp_traces_timeout_is_default(&self) -> bool {
+        self.otlp_traces_timeout.is_default_value()
+    }
+
     /// Returns whether partial trace flushing is enabled.
     pub fn trace_partial_flush_enabled(&self) -> bool {
         *self.trace_partial_flush_enabled.value()
@@ -2814,10 +2819,12 @@ fn default_config() -> Config {
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
             None,
         ),
-        // 0 means unset, so that the generic timeout can apply.
+        // The default matches the generic timeout's (10000ms), so configuration telemetry
+        // reports a meaningful value; an explicitly set value always wins over the generic
+        // timeout, even when it equals the default.
         otlp_traces_timeout: ConfigItem::new(
             SupportedConfigurations::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
-            0u32,
+            10000u32,
         ),
     }
 }
@@ -5768,6 +5775,23 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn test_otlp_traces_timeout_default_reported_in_telemetry() {
+        // The default is 10s (matching the registry entry in supported-configurations.json),
+        // so the reported default value is meaningful instead of 0.
+        let config = Config::builder().build();
+
+        let reported: Vec<_> = collect_telemetry_configurations(&config)
+            .into_iter()
+            .filter(|configuration| configuration.name == "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
+            .map(|configuration| (configuration.value, configuration.origin))
+            .collect();
+        assert_eq!(
+            reported,
+            [(Some("10000".to_owned()), ConfigurationOrigin::Default)]
+        );
     }
 
     #[test]
