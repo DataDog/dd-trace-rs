@@ -3713,15 +3713,7 @@ impl ConfigBuilder {
 impl Config {
     /// Builds a config reading `vars` as if they were environment variables.
     pub(crate) fn from_env_vars(vars: &[(&str, &str)]) -> Config {
-        use crate::core::configuration::sources::{
-            CompositeSource, ConfigSourceOrigin, HashMapSource,
-        };
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            vars.iter().copied(),
-            ConfigSourceOrigin::EnvVar,
-        ));
-        Config::builder_with_sources(&sources).build()
+        Config::builder_from_env_vars(vars).build()
     }
 }
 
@@ -5295,7 +5287,7 @@ mod tests {
     }
 
     fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
-        Config::builder_from_env_vars(vars).build()
+        Config::from_env_vars(vars)
     }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
