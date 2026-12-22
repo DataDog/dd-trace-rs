@@ -519,7 +519,11 @@ impl DatadogTracingBuilder {
 
     /// Sets the resource passed to the SDK. See [opentelemetry_sdk::Resource]
     ///
-    /// Default: Config::builder().build()
+    /// Default: the `telemetry.sdk.*` attributes and the resource attributes of the tracer
+    /// configuration (`OTEL_RESOURCE_ATTRIBUTES`, with the attributes set through
+    /// `set_otel_resource_attributes` merged on top; a malformed value is discarded as a
+    /// whole), with `service.name` and `deployment.environment.name` taken from the tracer
+    /// configuration.
     pub fn with_resource(mut self, resource: opentelemetry_sdk::Resource) -> Self {
         self.resource = Some(resource);
         self
@@ -740,8 +744,10 @@ fn make_tracer(
 
         let agent_response_handler = sampler.on_agent_response();
 
-        let dd_resource =
-            create_dd_resource(resource.unwrap_or(Resource::builder().build()), &config);
+        let dd_resource = create_dd_resource(
+            resource.unwrap_or_else(|| default_tracer_resource(&config)),
+            &config,
+        );
         // Logged here rather than from the span processor, which isn't built when tracing is
         // disabled. The processor resolves the same service name from the provider's resource.
         resolve_service_name(&config, &dd_resource);
@@ -839,6 +845,23 @@ fn resolve_service_name(cfg: &Config, dd_resource: &Resource) {
     {
         cfg.set_calculated_service_name(service_name);
     }
+}
+
+/// Default resource when the user doesn't provide one. Unlike `Resource::builder()`, it doesn't
+/// use the upstream `EnvResourceDetector`, which keeps the valid members of a malformed
+/// `OTEL_RESOURCE_ATTRIBUTES`, nor `SdkProvidedResourceDetector`. The attributes come from the
+/// tracer configuration, shared with metrics and logs. `create_dd_resource` then sets
+/// `service.name` and `deployment.environment.name`.
+fn default_tracer_resource(cfg: &Config) -> Resource {
+    Resource::builder_empty()
+        .with_detector(Box::new(
+            opentelemetry_sdk::resource::TelemetryResourceDetector,
+        ))
+        .with_attributes(
+            cfg.otel_resource_attributes()
+                .map(|(k, v)| KeyValue::new(k.to_string(), v.to_string())),
+        )
+        .build()
 }
 
 fn create_dd_resource(resource: Resource, cfg: &Config) -> Resource {
@@ -1224,5 +1247,88 @@ mod startup_log_tests {
                 enabled.to_string()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod default_tracer_resource_tests {
+    use opentelemetry::Key;
+
+    use super::{create_dd_resource, default_tracer_resource, Config};
+
+    fn service_name(vars: &[(&str, &str)]) -> String {
+        resource_attr(vars, "service.name").unwrap()
+    }
+
+    fn resource_attr(vars: &[(&str, &str)], key: &str) -> Option<String> {
+        let config = Config::builder_from_env_vars(vars).build();
+        let resource = create_dd_resource(default_tracer_resource(&config), &config);
+        resource
+            .get(&Key::new(key.to_string()))
+            .map(|v| v.as_str().to_string())
+    }
+
+    #[test]
+    fn malformed_value_is_discarded() {
+        let vars = [(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "resource.test=discarded,invalid",
+        )];
+        assert_eq!(resource_attr(&vars, "resource.test"), None);
+    }
+
+    #[test]
+    fn valid_value_is_kept() {
+        let vars = [("OTEL_RESOURCE_ATTRIBUTES", "a=b,c=d")];
+        assert_eq!(resource_attr(&vars, "a").as_deref(), Some("b"));
+        assert_eq!(resource_attr(&vars, "c").as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn service_name_precedence() {
+        let attrs = ("OTEL_RESOURCE_ATTRIBUTES", "service.name=x");
+        assert_eq!(service_name(&[attrs]), "x");
+        assert_eq!(service_name(&[attrs, ("OTEL_SERVICE_NAME", "y")]), "y");
+        assert_eq!(service_name(&[attrs, ("DD_SERVICE", "z")]), "z");
+    }
+
+    #[test]
+    fn malformed_value_does_not_leak_service_name() {
+        let vars = [("OTEL_RESOURCE_ATTRIBUTES", "service.name=x,broken")];
+        assert_ne!(service_name(&vars), "x");
+        let vars = [
+            ("OTEL_RESOURCE_ATTRIBUTES", "service.name=x,broken"),
+            ("DD_SERVICE", "z"),
+        ];
+        assert_eq!(service_name(&vars), "z");
+    }
+
+    #[test]
+    fn telemetry_sdk_language_is_present() {
+        assert!(resource_attr(&[], "telemetry.sdk.language").is_some());
+    }
+
+    #[test]
+    fn code_attributes_merge_with_env() {
+        let mut builder =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")]);
+        builder.set_otel_resource_attributes(vec![("team".into(), "payments".into())]);
+        let config = builder.build();
+        let resource = default_tracer_resource(&config);
+        assert_eq!(resource.get(&Key::new("region")).unwrap().as_str(), "eu");
+        assert_eq!(
+            resource.get(&Key::new("team")).unwrap().as_str(),
+            "payments"
+        );
+
+        let mut builder =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")]);
+        builder.set_otel_resource_attributes(vec![("team".into(), "payments".into())]);
+        let resource = default_tracer_resource(&builder.build());
+        assert!(resource.get(&Key::new("region")).is_none());
+        assert_eq!(
+            resource.get(&Key::new("team")).unwrap().as_str(),
+            "payments"
+        );
     }
 }
