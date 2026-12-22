@@ -17,11 +17,12 @@ use libdd_library_config::tracer_metadata::ThreadLocalMetadata;
 #[cfg(target_os = "linux")]
 use libdd_library_config::tracer_metadata::TracerMetadata;
 
-use libdd_sampling::ParsedSpanSamplingRules;
 use rustc_version_runtime::version;
 
 use super::query_string_obfuscation::QueryStringObfuscation;
-use super::{ParsedSamplingRules, SamplingRuleConfig, SpanSamplingRuleConfig};
+use super::{
+    ParsedSamplingRules, ParsedSpanSamplingRules, SamplingRuleConfig, SpanSamplingRuleConfig,
+};
 use crate::core::configuration::sources::{
     BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
     OtelBooleanFlag,
@@ -928,20 +929,6 @@ impl HttpErrorStatuses {
     /// Returns whether `status` is in one of the ranges.
     pub(crate) fn contains(&self, status: u16) -> bool {
         self.0.iter().any(|range| range.contains(&status))
-    }
-}
-
-impl ConfigParser for ParsedSpanSamplingRules {
-    type Parsed = Self;
-    type ParseError = <Self as FromStr>::Err;
-
-    fn parse(s: &str) -> Result<Self, Self::ParseError> {
-        // A rule must be an object: serde would also take the fields of a rule written as an
-        // array, making `[[]]` a rule that keeps every span
-        if !s.trim().is_empty() {
-            let _: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(s)?;
-        }
-        s.parse()
     }
 }
 

@@ -334,7 +334,14 @@ fn build_on_dedicated_thread(
         // We assume a single span is ~500 bytes.
         // The buffer buffers at most 5MB, which is 10 000 spans
         span_pool: SpanPool::with_capacity(10_000),
-        span_sampler: SpanSampler::new(config.span_sampling_rules()),
+        span_sampler: SpanSampler::new(
+            &config
+                .span_sampling_rules()
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        ),
     };
 
     let (trace_buffer, worker) =
