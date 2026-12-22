@@ -356,32 +356,11 @@ fn build_trace_exporter(
     config: &Config,
     shared_runtime: &Arc<BasicRuntime>,
 ) -> Result<TraceExporter<NativeCapabilities, BasicRuntime>, TraceExporterError> {
-    // When running inside `dd-test-rs`, route APM spans through `dd-test-agent`'s
-    // loopback receiver so they land in Test Optimization intake instead of a
-    // Datadog Agent (avoiding APM billing and requiring no Agent). Respect an
-    // explicit URL configured in code (e.g. unit/integration tests using a mock).
-    let test_receiver_url = if !config.is_trace_agent_url_set_in_code() {
-        crate::test_context::trace_agent_url()
-    } else {
-        None
-    };
-    let configured_url = config.trace_agent_url();
-    let effective_url: &str = match test_receiver_url.as_deref() {
-        Some(url) => {
-            crate::dd_debug!(
-                "SpanExporter.build_trace_exporter: routing test APM spans to dd-test-agent receiver at {}",
-                url
-            );
-            url
-        }
-        None => &configured_url,
-    };
-
     let mut builder = TraceExporterBuilder::<BasicRuntime>::new();
     builder
         .set_shared_runtime(Arc::clone(shared_runtime))
         .set_runtime_id(config.runtime_id())
-        .set_url(effective_url)
+        .set_url(&config.trace_agent_url())
         .set_dogstatsd_url(&config.dogstatsd_agent_url())
         .set_tracer_version(config.tracer_version())
         .set_language(config.language())

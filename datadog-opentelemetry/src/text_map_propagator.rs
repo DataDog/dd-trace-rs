@@ -1433,13 +1433,19 @@ pub mod tests {
     #[test]
     fn inject_context_propagates_decorated_test_context_without_local_span() {
         use datadog_telemetry_api::DatadogTelemetryApi as _;
+        use opentelemetry::trace::SpanContext;
 
         let components = crate::tracing().init_local();
         let test_trace_id = 0x1122_3344_5566_7788u64;
         let test_span_id = 0xAABB_CCDD_EEFF_0011u64;
 
-        let base_cx =
-            datadog_telemetry_api::test_context::context_from_ids(test_trace_id, test_span_id);
+        let base_cx = Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from(test_trace_id as u128),
+            SpanId::from(test_span_id),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::NONE,
+        ));
         let decorated_cx = components.datadog_telemetry.decorate_test_context(base_cx);
 
         let mut headers = HashMap::new();

@@ -294,18 +294,7 @@ struct Telemetry {
 
 /// Initializes the global telemetry worker unless telemetry is disabled in `config`.
 pub fn init_telemetry(config: &Config) {
-    init_telemetry_if_enabled(config, None, &TELEMETRY);
-}
-
-fn init_telemetry_if_enabled(
-    config: &Config,
-    custom_handle: Option<Box<dyn TelemetryHandle>>,
-    telemetry_cell: &TelemetryCell,
-) {
-    if !config.telemetry_enabled() {
-        return;
-    }
-    init_telemetry_inner(config, custom_handle, telemetry_cell);
+    init_telemetry_inner(config, None, &TELEMETRY);
 }
 
 fn init_telemetry_inner(
@@ -313,6 +302,9 @@ fn init_telemetry_inner(
     custom_handle: Option<Box<dyn TelemetryHandle>>,
     telemetry_cell: &TelemetryCell,
 ) {
+    if !config.telemetry_enabled() {
+        return;
+    }
     telemetry_cell.get_or_init(|| match make_telemetry_worker(config, custom_handle) {
         Ok(mut handle) => {
             handle.send_start(Some(config)).ok();
@@ -808,20 +800,12 @@ mod tests {
 
         let message = "test.error.telemetry.disabled";
         let stack_trace = Some("At telemetry.rs:42".to_string());
-        add_log_error_inner(message, stack_trace.clone(), &telemetry_cell);
+        add_log_error_inner(message, stack_trace, &telemetry_cell);
 
-        let t = telemetry_cell.get().unwrap().lock().unwrap();
-        let handle = t
-            .handle
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<TestTelemetryHandle>()
-            .expect("Handle should be TestTelemetryHandle");
-
-        assert!(!handle
-            .logs
-            .contains(&(message.to_string(), data::LogLevel::Error, stack_trace)));
+        assert!(
+            telemetry_cell.get().is_none(),
+            "disabled telemetry must not initialize a worker or record error logs"
+        );
     }
 
     #[test]
@@ -987,17 +971,8 @@ mod tests {
 
         notify_configuration_update_inner(&test_provider, &telemetry_cell);
 
-        let t = telemetry_cell.get().unwrap().lock().unwrap();
-        let handle = t
-            .handle
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<TestTelemetryHandle>()
-            .expect("Handle should be TestTelemetryHandle");
-
-        // Should not send configuration when telemetry is disabled
-        assert_eq!(handle.configurations.len(), 0);
+        // Should not initialize telemetry or send configuration when telemetry is disabled
+        assert!(telemetry_cell.get().is_none());
     }
 
     #[test]
@@ -1097,10 +1072,10 @@ mod tests {
     }
 
     #[test]
-    fn test_init_telemetry_if_enabled_skips_worker_when_disabled() {
+    fn test_init_telemetry_inner_skips_worker_when_disabled() {
         let config = Config::builder().set_telemetry_enabled(false).build();
         let telemetry_cell = OnceLock::new();
-        super::init_telemetry_if_enabled(
+        init_telemetry_inner(
             &config,
             Some(Box::new(TestTelemetryHandle::new())),
             &telemetry_cell,

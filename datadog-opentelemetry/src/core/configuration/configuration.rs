@@ -1880,7 +1880,7 @@ impl Config {
     }
 
     /// Returns whether `trace_agent_url` was explicitly set in code (e.g. via `ConfigBuilder`).
-    pub(crate) fn is_trace_agent_url_set_in_code(&self) -> bool {
+    fn is_trace_agent_url_set_in_code(&self) -> bool {
         self.trace_agent_url.source() == ConfigSourceOrigin::Code
     }
 
@@ -2816,11 +2816,11 @@ impl ConfigBuilder {
             config.trace_agent_url.set_calculated(url);
         }
 
-        // When running under `dd-test-rs` (detected via the UB-free `dd_test_trace_agent_url`
-        // C-ABI hook), route every subsystem to the `dd-test-agent` loopback receiver and
-        // disable Remote Config and APM Telemetry so neither polls or leaks to an external
-        // Datadog Agent (even when `DD_TRACE_AGENT_URL` `set_var` was skipped). Explicit
-        // code-configured `trace_agent_url` values are respected untouched.
+        // When running under `dd-test-rs` (detected via the UB-free
+        // `dd_test_rs_harness_v1_trace_agent_url` C-ABI hook), route every subsystem to the
+        // `dd-test-agent` loopback receiver and disable Remote Config and APM Telemetry so neither
+        // polls or leaks to an external Datadog Agent (even when `DD_TRACE_AGENT_URL` `set_var`
+        // was skipped). Explicit code-configured `trace_agent_url` values are respected untouched.
         apply_test_harness_overrides(&mut config, crate::test_context::trace_agent_url());
 
         // resolve dogstatsd_agent_url
