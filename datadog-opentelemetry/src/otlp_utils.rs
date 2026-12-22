@@ -228,6 +228,14 @@ fn resolve_timeout(config: &Config, signal: &OtlpSignal) -> Duration {
     Duration::from_millis(ms.into())
 }
 
+/// Whether the comma-separated exporter list contains `name`, trimmed and case-insensitive, so
+/// values like `NONE` or `otlp,none` behave the same on every signal.
+pub(crate) fn exporter_list_contains(value: &str, name: &str) -> bool {
+    value
+        .split(',')
+        .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
+}
+
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
     resolve_protocol(config, &METRICS)
@@ -266,19 +274,16 @@ pub(crate) mod traces {
 
     use percent_encoding::percent_decode_str;
 
-    use super::{resolve_endpoint, resolve_protocol, resolve_timeout, TRACES};
+    use super::{
+        exporter_list_contains, resolve_endpoint, resolve_protocol, resolve_timeout, TRACES,
+    };
     use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
     /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
     /// (empty or only unsupported entries) leaves the native export in place.
     pub(crate) fn enabled(config: &Config) -> bool {
-        let has = |name: &str| {
-            config
-                .otel_traces_exporter()
-                .split(',')
-                .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
-        };
-        has("otlp") && !has("none")
+        let exporters = config.otel_traces_exporter();
+        exporter_list_contains(exporters, "otlp") && !exporter_list_contains(exporters, "none")
     }
 
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
@@ -386,12 +391,37 @@ mod traces_tests {
             ("OTLP", true),
             ("console,otlp", true),
             ("none", false),
+            ("NONE", false),
             ("otlp,none", false),
+            ("otlp,NONE", false),
             ("", false),
             ("invalid", false),
         ] {
             let env = format!("OTEL_TRACES_EXPORTER={value}");
             assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod exporter_list_tests {
+    use super::exporter_list_contains;
+
+    #[test]
+    fn test_exporter_list_contains() {
+        // (list, entry, expected)
+        for (value, name, expected) in [
+            ("otlp", "otlp", true),
+            ("OTLP", "otlp", true),
+            ("console,otlp", "otlp", true),
+            (" console , otlp ", "otlp", true),
+            ("otlp,none", "none", true),
+            ("NONE", "none", true),
+            ("none", "otlp", false),
+            ("", "otlp", false),
+            ("invalid", "otlp", false),
+        ] {
+            assert_eq!(exporter_list_contains(value, name), expected, "{value:?}");
         }
     }
 }

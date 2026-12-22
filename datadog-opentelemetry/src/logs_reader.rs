@@ -17,8 +17,8 @@ use crate::core::configuration::Config;
 use crate::dd_warn;
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::otlp_utils::{
-    build_otel_resource, get_otlp_logs_endpoint, get_otlp_logs_protocol, get_otlp_logs_timeout,
-    is_unsupported_protocol,
+    build_otel_resource, exporter_list_contains, get_otlp_logs_endpoint, get_otlp_logs_protocol,
+    get_otlp_logs_timeout, is_unsupported_protocol,
 };
 #[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
 use crate::telemetry_logs_exporter::TelemetryTrackingLogExporter;
@@ -36,7 +36,7 @@ pub fn create_logger_provider(
         return SdkLoggerProvider::builder().build();
     }
 
-    if config.otel_logs_exporter() == "none" {
+    if exporter_list_contains(config.otel_logs_exporter(), "none") {
         dd_warn!("OTEL_LOGS_EXPORTER is set to 'none'. Logs will not be exported.");
         return SdkLoggerProvider::builder().build();
     }
