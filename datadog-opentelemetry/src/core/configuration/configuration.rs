@@ -1513,7 +1513,7 @@ impl Config {
                     Ok(attributes)
                 } else {
                     Err(format!(
-                        "OTEL_RESOURCE_ATTRIBUTES contains malformed members, discarding the whole value: {malformed:?}"
+                        "malformed members, discarding the whole value: {malformed:?}"
                     ))
                 }
             }
@@ -2951,9 +2951,12 @@ impl ConfigBuilder {
             .clone()
             .unwrap_or_default();
         for (key, value) in attributes {
-            match merged.iter_mut().find(|(k, _)| *k == key) {
-                Some(existing) => existing.1 = value,
-                None => merged.push((key, value)),
+            if merged.iter().any(|(k, _)| *k == key) {
+                for existing in merged.iter_mut().filter(|(k, _)| *k == key) {
+                    existing.1 = value.clone();
+                }
+            } else {
+                merged.push((key, value));
             }
         }
         self.config.otel_resource_attributes.set_code(merged);
@@ -5209,12 +5212,7 @@ mod tests {
     }
 
     fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            vars.iter().copied(),
-            ConfigSourceOrigin::EnvVar,
-        ));
-        Config::builder_with_sources(&sources).build()
+        Config::builder_from_env_vars(vars).build()
     }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -5229,15 +5227,6 @@ mod tests {
             .otel_resource_attributes()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
-    }
-
-    fn builder_from_env(vars: &[(&'static str, &'static str)]) -> ConfigBuilder {
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            vars.iter().copied(),
-            ConfigSourceOrigin::EnvVar,
-        ));
-        Config::builder_with_sources(&sources)
     }
 
     #[test]
@@ -5260,32 +5249,44 @@ mod tests {
     #[test]
     fn test_set_otel_resource_attributes_merges_with_env() {
         // env is the base, code wins on duplicates, env order kept, new keys appended
-        let config = builder_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,team=core")])
-            .set_otel_resource_attributes(pairs(&[("team", "payments"), ("owner", "x")]))
-            .build();
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,team=core")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments"), ("owner", "x")]))
+                .build();
         assert_eq!(
             attrs(&config),
             pairs(&[("region", "eu"), ("team", "payments"), ("owner", "x")])
         );
 
         // malformed env gives an empty base
-        let config = builder_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")])
-            .set_otel_resource_attributes(pairs(&[("team", "payments")]))
-            .build();
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu,broken")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments")]))
+                .build();
         assert_eq!(attrs(&config), pairs(&[("team", "payments")]));
 
         // no env
-        let config = builder_from_env(&[])
+        let config = Config::builder_from_env_vars(&[])
             .set_otel_resource_attributes(pairs(&[("a", "1"), ("b", "2")]))
             .build();
         assert_eq!(attrs(&config), pairs(&[("a", "1"), ("b", "2")]));
 
         // a second call replaces the previous code attributes, not the env ones
-        let config = builder_from_env(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")])
+        let config = Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "region=eu")])
             .set_otel_resource_attributes(pairs(&[("a", "1")]))
             .set_otel_resource_attributes(pairs(&[("b", "2")]))
             .build();
         assert_eq!(attrs(&config), pairs(&[("region", "eu"), ("b", "2")]));
+
+        // a repeated env key: code wins on every copy, so the last value is the code one
+        let config =
+            Config::builder_from_env_vars(&[("OTEL_RESOURCE_ATTRIBUTES", "team=core,team=infra")])
+                .set_otel_resource_attributes(pairs(&[("team", "payments")]))
+                .build();
+        assert_eq!(
+            attrs(&config),
+            pairs(&[("team", "payments"), ("team", "payments")])
+        );
     }
 
     #[test]

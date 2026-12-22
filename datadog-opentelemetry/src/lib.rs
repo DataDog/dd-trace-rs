@@ -519,10 +519,11 @@ impl DatadogTracingBuilder {
 
     /// Sets the resource passed to the SDK. See [opentelemetry_sdk::Resource]
     ///
-    /// Default: the `telemetry.sdk.*` attributes and the attributes of
-    /// `OTEL_RESOURCE_ATTRIBUTES` as parsed by the tracer configuration (a malformed value is
-    /// discarded as a whole), with `service.name` and `deployment.environment.name` taken
-    /// from the tracer configuration.
+    /// Default: the `telemetry.sdk.*` attributes and the resource attributes of the tracer
+    /// configuration (`OTEL_RESOURCE_ATTRIBUTES`, with the attributes set through
+    /// `set_otel_resource_attributes` merged on top; a malformed value is discarded as a
+    /// whole), with `service.name` and `deployment.environment.name` taken from the tracer
+    /// configuration.
     pub fn with_resource(mut self, resource: opentelemetry_sdk::Resource) -> Self {
         self.resource = Some(resource);
         self
