@@ -70,21 +70,12 @@ pub fn create_meter_provider(
         return SdkMeterProvider::builder().build();
     }
 
-    let endpoint = match get_otlp_metrics_endpoint(&config, &protocol) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            dd_warn!(
-                "Failed to get OTLP metrics endpoint: {}. Metrics will not be exported.",
-                err
-            );
-            return SdkMeterProvider::builder().build();
-        }
-    };
+    let endpoint = get_otlp_metrics_endpoint(&config, &protocol);
 
     let temporality = config
         .otel_metrics_temporality_preference()
         .unwrap_or(opentelemetry_sdk::metrics::Temporality::Delta);
-    let timeout = Duration::from_millis(get_otlp_metrics_timeout(&config) as u64);
+    let timeout = get_otlp_metrics_timeout(&config);
 
     let exporter = match build_exporter(protocol, endpoint, timeout, temporality) {
         Ok(exporter) => exporter,

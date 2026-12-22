@@ -1,6 +1,8 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 #[cfg(any(
     feature = "metrics-grpc",
     feature = "metrics-http",
@@ -119,84 +121,6 @@ fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> S
     }
 }
 
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
-    config
-        .otlp_metrics_protocol()
-        .or_else(|| config.otlp_protocol())
-        .unwrap_or(OtlpProtocol::Grpc)
-}
-
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_metrics_endpoint(
-    config: &Config,
-    protocol: &OtlpProtocol,
-) -> Result<String, String> {
-    let endpoint = config.otlp_metrics_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
-    }
-
-    let endpoint = config.otlp_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(append_http_signal_path(endpoint, protocol, "/v1/metrics"));
-    }
-
-    Ok(append_http_signal_path(
-        &default_otlp_endpoint(config, protocol),
-        protocol,
-        "/v1/metrics",
-    ))
-}
-
-#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
-pub(crate) fn get_otlp_metrics_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_metrics_timeout();
-    if timeout != 0 {
-        return timeout;
-    }
-    config.otlp_timeout()
-}
-
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_protocol(config: &Config) -> OtlpProtocol {
-    config
-        .otlp_logs_protocol()
-        .or_else(|| config.otlp_protocol())
-        .unwrap_or(OtlpProtocol::Grpc)
-}
-
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_endpoint(
-    config: &Config,
-    protocol: &OtlpProtocol,
-) -> Result<String, String> {
-    let endpoint = config.otlp_logs_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(endpoint.to_string());
-    }
-
-    let endpoint = config.otlp_endpoint();
-    if !endpoint.is_empty() {
-        return Ok(append_http_signal_path(endpoint, protocol, "/v1/logs"));
-    }
-
-    Ok(append_http_signal_path(
-        &default_otlp_endpoint(config, protocol),
-        protocol,
-        "/v1/logs",
-    ))
-}
-
-#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
-pub(crate) fn get_otlp_logs_timeout(config: &Config) -> u32 {
-    let timeout = config.otlp_logs_timeout();
-    if timeout != 0 {
-        return timeout;
-    }
-    config.otlp_timeout()
-}
-
 /// The agent host with the default OTLP port of `protocol`.
 fn default_otlp_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
     let host = config
@@ -212,15 +136,137 @@ fn default_otlp_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
     format!("http://{host}:{port}")
 }
 
-/// OTLP trace export settings, with the same signal > generic > default precedence as metrics and
-/// logs.
+/// The per-signal OTLP settings the shared resolver works on: the signal-specific getters,
+/// the signal path and the signal defaults.
+struct OtlpSignal {
+    /// Signal-specific endpoint, empty when unset.
+    endpoint: fn(&Config) -> &str,
+    /// Signal-specific protocol, `None` when unset.
+    protocol: fn(&Config) -> Option<OtlpProtocol>,
+    /// Signal-specific timeout in milliseconds.
+    timeout: fn(&Config) -> u32,
+    /// Whether the signal timeout counts as set: traces consider any explicitly set value
+    /// (even 0 or the default); metrics and logs keep the existing `!= 0` semantics.
+    timeout_is_set: fn(&Config) -> bool,
+    /// Signal path appended to base endpoints over HTTP (`/v1/<signal>`).
+    path: &'static str,
+    /// Protocol when neither the signal nor the generic variable is set.
+    default_protocol: OtlpProtocol,
+}
+
+const TRACES: OtlpSignal = OtlpSignal {
+    endpoint: Config::otlp_traces_endpoint,
+    protocol: Config::otlp_traces_protocol,
+    timeout: Config::otlp_traces_timeout,
+    timeout_is_set: traces_timeout_is_set,
+    path: "/v1/traces",
+    default_protocol: OtlpProtocol::HttpProtobuf,
+};
+
+fn traces_timeout_is_set(config: &Config) -> bool {
+    !config.otlp_traces_timeout_is_default()
+}
+
+#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+const METRICS: OtlpSignal = OtlpSignal {
+    endpoint: Config::otlp_metrics_endpoint,
+    protocol: Config::otlp_metrics_protocol,
+    timeout: Config::otlp_metrics_timeout,
+    timeout_is_set: metrics_timeout_is_set,
+    path: "/v1/metrics",
+    default_protocol: OtlpProtocol::Grpc,
+};
+
+#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+fn metrics_timeout_is_set(config: &Config) -> bool {
+    config.otlp_metrics_timeout() != 0
+}
+
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+const LOGS: OtlpSignal = OtlpSignal {
+    endpoint: Config::otlp_logs_endpoint,
+    protocol: Config::otlp_logs_protocol,
+    timeout: Config::otlp_logs_timeout,
+    timeout_is_set: logs_timeout_is_set,
+    path: "/v1/logs",
+    default_protocol: OtlpProtocol::Grpc,
+};
+
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+fn logs_timeout_is_set(config: &Config) -> bool {
+    config.otlp_logs_timeout() != 0
+}
+
+/// Signal protocol > generic protocol > signal default.
+fn resolve_protocol(config: &Config, signal: &OtlpSignal) -> OtlpProtocol {
+    (signal.protocol)(config)
+        .or_else(|| config.otlp_protocol())
+        .unwrap_or(signal.default_protocol)
+}
+
+/// Signal endpoint as-is > generic endpoint (or the default) as a base with the signal path
+/// appended over HTTP.
+fn resolve_endpoint(config: &Config, signal: &OtlpSignal, protocol: &OtlpProtocol) -> String {
+    let endpoint = (signal.endpoint)(config);
+    if !endpoint.is_empty() {
+        return endpoint.to_string();
+    }
+    let base = match config.otlp_endpoint() {
+        "" => default_otlp_endpoint(config, protocol),
+        generic => generic.to_string(),
+    };
+    append_http_signal_path(&base, protocol, signal.path)
+}
+
+/// Signal timeout when set > generic timeout (default 10s).
+fn resolve_timeout(config: &Config, signal: &OtlpSignal) -> Duration {
+    let ms = if (signal.timeout_is_set)(config) {
+        (signal.timeout)(config)
+    } else {
+        config.otlp_timeout()
+    };
+    Duration::from_millis(ms.into())
+}
+
+#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+pub(crate) fn get_otlp_protocol(config: &Config) -> OtlpProtocol {
+    resolve_protocol(config, &METRICS)
+}
+
+#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+pub(crate) fn get_otlp_metrics_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
+    resolve_endpoint(config, &METRICS, protocol)
+}
+
+#[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
+pub(crate) fn get_otlp_metrics_timeout(config: &Config) -> Duration {
+    resolve_timeout(config, &METRICS)
+}
+
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+pub(crate) fn get_otlp_logs_protocol(config: &Config) -> OtlpProtocol {
+    resolve_protocol(config, &LOGS)
+}
+
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+pub(crate) fn get_otlp_logs_endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
+    resolve_endpoint(config, &LOGS, protocol)
+}
+
+#[cfg(any(feature = "logs-grpc", feature = "logs-http"))]
+pub(crate) fn get_otlp_logs_timeout(config: &Config) -> Duration {
+    resolve_timeout(config, &LOGS)
+}
+
+/// OTLP trace export settings, resolved by the shared `OtlpSignal` resolver with the same
+/// signal > generic > default precedence as metrics and logs.
 #[allow(dead_code)] // used by the trace export, not wired yet
 pub(crate) mod traces {
     use std::time::Duration;
 
     use percent_encoding::percent_decode_str;
 
-    use super::{append_http_signal_path, default_otlp_endpoint};
+    use super::{resolve_endpoint, resolve_protocol, resolve_timeout, TRACES};
     use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
     /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
@@ -236,34 +282,15 @@ pub(crate) mod traces {
     }
 
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
-        config
-            .otlp_traces_protocol()
-            .or_else(|| config.otlp_protocol())
-            .unwrap_or(OtlpProtocol::HttpProtobuf)
+        resolve_protocol(config, &TRACES)
     }
 
     pub(crate) fn endpoint(config: &Config, protocol: &OtlpProtocol) -> String {
-        let endpoint = config.otlp_traces_endpoint();
-        if !endpoint.is_empty() {
-            return endpoint.to_string();
-        }
-        let base = match config.otlp_endpoint() {
-            "" => default_otlp_endpoint(config, protocol),
-            generic => generic.to_string(),
-        };
-        append_http_signal_path(&base, protocol, "/v1/traces")
+        resolve_endpoint(config, &TRACES, protocol)
     }
 
     pub(crate) fn timeout(config: &Config) -> Duration {
-        // The signal timeout is used when set explicitly; otherwise the generic one applies
-        // (itself defaulting to 10s). An explicitly set value wins even when it is 0 or
-        // equals the default, matching the metrics/logs timeout fallback fix.
-        let ms = if config.otlp_traces_timeout_is_default() {
-            config.otlp_timeout()
-        } else {
-            config.otlp_traces_timeout()
-        };
-        Duration::from_millis(ms.into())
+        resolve_timeout(config, &TRACES)
     }
 
     /// The signal headers if set, else the generic ones: `k1=v1,k2=v2` with percent-encoded
@@ -463,11 +490,8 @@ mod tests {
                 .set_otlp_endpoint(generic.to_string())
                 .build();
             let protocol = proto.parse().unwrap();
-            assert_eq!(
-                get_otlp_metrics_endpoint(&config, &protocol).unwrap(),
-                metrics
-            );
-            assert_eq!(get_otlp_logs_endpoint(&config, &protocol).unwrap(), logs);
+            assert_eq!(get_otlp_metrics_endpoint(&config, &protocol), metrics);
+            assert_eq!(get_otlp_logs_endpoint(&config, &protocol), logs);
         }
     }
 
@@ -481,22 +505,68 @@ mod tests {
 
         let http: OtlpProtocol = "http/protobuf".parse().unwrap();
         assert_eq!(
-            get_otlp_metrics_endpoint(&config, &http).unwrap(),
+            get_otlp_metrics_endpoint(&config, &http),
             "http://agent-host:4318/v1/metrics"
         );
         assert_eq!(
-            get_otlp_logs_endpoint(&config, &http).unwrap(),
+            get_otlp_logs_endpoint(&config, &http),
             "http://agent-host:4318/v1/logs"
         );
 
         let grpc: OtlpProtocol = "grpc".parse().unwrap();
         assert_eq!(
-            get_otlp_metrics_endpoint(&config, &grpc).unwrap(),
+            get_otlp_metrics_endpoint(&config, &grpc),
             "http://agent-host:4317"
         );
         assert_eq!(
-            get_otlp_logs_endpoint(&config, &grpc).unwrap(),
+            get_otlp_logs_endpoint(&config, &grpc),
             "http://agent-host:4317"
         );
+    }
+
+    #[test]
+    fn test_otlp_default_protocols() {
+        // Metrics and logs keep their existing default protocol, grpc (traces default to
+        // http/protobuf, see traces_tests).
+        let config = Config::builder().build();
+        assert_eq!(get_otlp_protocol(&config), OtlpProtocol::Grpc);
+        assert_eq!(get_otlp_logs_protocol(&config), OtlpProtocol::Grpc);
+    }
+
+    #[test]
+    fn test_otlp_metrics_logs_timeout_precedence() {
+        // Metrics and logs keep their existing behaviour: the signal timeout defaults to
+        // 10s and only an explicit 0 yields to the generic timeout (the generic fallback for
+        // unset signal timeouts is a separate follow-up change).
+        // (signal timeout, generic timeout, expected milliseconds; None means unset)
+        let cases = [
+            (None, None, 10_000),
+            (None, Some(2000), 10_000),
+            (Some(0), Some(2000), 2000),
+            (Some(0), None, 10_000),
+            (Some(5000), Some(2000), 5000),
+        ];
+        for (signal, generic, expected) in cases {
+            let mut builder = Config::builder();
+            if let Some(signal) = signal {
+                builder
+                    .set_otlp_metrics_timeout(signal)
+                    .set_otlp_logs_timeout(signal);
+            }
+            if let Some(generic) = generic {
+                builder.set_otlp_timeout(generic);
+            }
+            let config = builder.build();
+            assert_eq!(
+                get_otlp_metrics_timeout(&config).as_millis(),
+                expected,
+                "metrics: signal={signal:?}, generic={generic:?}"
+            );
+            assert_eq!(
+                get_otlp_logs_timeout(&config).as_millis(),
+                expected,
+                "logs: signal={signal:?}, generic={generic:?}"
+            );
+        }
     }
 }

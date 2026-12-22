@@ -60,18 +60,9 @@ pub fn create_logger_provider(
         return SdkLoggerProvider::builder().build();
     }
 
-    let endpoint = match get_otlp_logs_endpoint(&config, &protocol) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            dd_warn!(
-                "Failed to get OTLP logs endpoint: {}. Logs will not be exported.",
-                err
-            );
-            return SdkLoggerProvider::builder().build();
-        }
-    };
+    let endpoint = get_otlp_logs_endpoint(&config, &protocol);
 
-    let timeout = Duration::from_millis(get_otlp_logs_timeout(&config) as u64);
+    let timeout = get_otlp_logs_timeout(&config);
 
     let exporter = match build_logs_exporter(protocol, endpoint, timeout) {
         Ok(exporter) => exporter,
