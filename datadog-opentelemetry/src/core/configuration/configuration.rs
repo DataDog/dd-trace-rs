@@ -5249,12 +5249,7 @@ mod tests {
     }
 
     fn config_from_env(vars: &[(&'static str, &'static str)]) -> Config {
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            vars.iter().copied(),
-            ConfigSourceOrigin::EnvVar,
-        ));
-        Config::builder_with_sources(&sources).build()
+        Config::from_env_vars(vars)
     }
 
     #[test]
