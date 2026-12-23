@@ -1717,7 +1717,7 @@ impl Config {
         }
     }
 
-    pub(crate) fn builder_with_sources(sources: &CompositeSource) -> ConfigBuilder {
+    fn builder_with_sources(sources: &CompositeSource) -> ConfigBuilder {
         ConfigBuilder {
             config: Config::from_sources(sources),
         }

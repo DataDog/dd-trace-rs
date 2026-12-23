@@ -190,8 +190,17 @@ impl Display for HeaderTags {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    use opentelemetry::propagation::TextMapPropagator;
+    use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer, TracerProvider};
+    use opentelemetry_sdk::trace::SpanProcessor;
 
     use super::*;
+    use crate::core::configuration::Config;
+    use crate::span_processor::DatadogSpanProcessor;
+    use crate::text_map_propagator::DatadogPropagator;
+    use crate::TraceRegistry;
 
     fn parse(s: &str) -> HeaderTags {
         let Ok(header_tags) = HeaderTags::parse(s);
@@ -449,25 +458,13 @@ mod tests {
     /// context, and only on it
     #[test]
     fn test_header_tags_set_on_server_span() {
-        use std::sync::{Arc, RwLock};
-
-        use opentelemetry::propagation::TextMapPropagator;
-        use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer, TracerProvider};
-
-        use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
-        use crate::core::configuration::Config;
-        use opentelemetry_sdk::trace::SpanProcessor;
-
-        use crate::span_processor::DatadogSpanProcessor;
-        use crate::text_map_propagator::DatadogPropagator;
-        use crate::TraceRegistry;
-
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            [("DD_TRACE_HEADER_TAGS", "header1,header2:mapped-header")],
-            ConfigSourceOrigin::EnvVar,
-        ));
-        let config = Arc::new(Config::builder_with_sources(&sources).build());
+        let config = Arc::new(
+            Config::builder_from_env_vars(&[(
+                "DD_TRACE_HEADER_TAGS",
+                "header1,header2:mapped-header",
+            )])
+            .build(),
+        );
         let registry = TraceRegistry::new(config.clone());
         let propagator = DatadogPropagator::new(config.clone(), registry.clone());
         let resource = Arc::new(RwLock::new(
@@ -548,55 +545,5 @@ mod tests {
             processor.on_start(&mut next_server, &next_cx);
             assert!(span_tags(&next_server).is_empty(), "{trace_context:?}");
         }
-    }
-    /// A panic while capturing the header tags, e.g. in the application's extractor, only loses
-    /// the header tags: the trace context is still extracted
-    #[test]
-    fn test_header_tags_capture_panic_keeps_trace_context() {
-        use std::sync::Arc;
-
-        use opentelemetry::propagation::TextMapPropagator;
-        use opentelemetry::trace::TraceContextExt;
-
-        use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
-        use crate::core::configuration::Config;
-        use crate::text_map_propagator::{DatadogPropagator, RequestHeaderTags};
-        use crate::TraceRegistry;
-
-        /// Has a trace context, but panics when its keys are listed, which only the header
-        /// tags capture does
-        struct PanickingKeys;
-
-        impl Extractor for PanickingKeys {
-            fn get(&self, key: &str) -> Option<&str> {
-                match key {
-                    "x-datadog-trace-id" => Some("1"),
-                    "x-datadog-parent-id" => Some("2"),
-                    "x-datadog-sampling-priority" => Some("1"),
-                    _ => None,
-                }
-            }
-
-            fn keys(&self) -> Vec<&str> {
-                panic!("keys");
-            }
-        }
-
-        let mut sources = CompositeSource::new();
-        sources.add_source(HashMapSource::from_iter(
-            [
-                ("DD_TRACE_HEADER_TAGS", "*"),
-                ("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog"),
-            ],
-            ConfigSourceOrigin::EnvVar,
-        ));
-        let config = Arc::new(Config::builder_with_sources(&sources).build());
-        let propagator = DatadogPropagator::new(config.clone(), TraceRegistry::new(config));
-
-        let cx = propagator.extract(&PanickingKeys);
-        assert!(cx.get::<RequestHeaderTags>().is_none());
-        let span_context = cx.span().span_context().clone();
-        assert!(span_context.is_remote());
-        assert_eq!(span_context.span_id(), opentelemetry::SpanId::from(2));
     }
 }

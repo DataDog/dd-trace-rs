@@ -369,7 +369,7 @@ pub mod tests {
         TraceRegistry,
     };
 
-    use super::DatadogPropagator;
+    use super::{DatadogPropagator, RequestHeaderTags};
 
     const DATADOG_TRACE_ID_KEY: &str = "x-datadog-trace-id";
     const DATADOG_PARENT_ID_KEY: &str = "x-datadog-parent-id";
@@ -1463,5 +1463,44 @@ pub mod tests {
             cx.get::<DatadogExtractData>().is_none(),
             "Restart with no headers must not attach DatadogExtractData"
         );
+    }
+
+    /// A panic while capturing the header tags, e.g. in the application's extractor, only loses
+    /// the header tags: the trace context is still extracted
+    #[test]
+    fn header_tags_capture_panic_keeps_trace_context() {
+        /// Has a trace context, but panics when its keys are listed, which only the header
+        /// tags capture does
+        struct PanickingKeys;
+
+        impl Extractor for PanickingKeys {
+            fn get(&self, key: &str) -> Option<&str> {
+                match key {
+                    "x-datadog-trace-id" => Some("1"),
+                    "x-datadog-parent-id" => Some("2"),
+                    "x-datadog-sampling-priority" => Some("1"),
+                    _ => None,
+                }
+            }
+
+            fn keys(&self) -> Vec<&str> {
+                panic!("keys");
+            }
+        }
+
+        let config = Arc::new(
+            Config::builder_from_env_vars(&[
+                ("DD_TRACE_HEADER_TAGS", "*"),
+                ("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog"),
+            ])
+            .build(),
+        );
+        let propagator = DatadogPropagator::new(config.clone(), TraceRegistry::new(config));
+
+        let cx = propagator.extract(&PanickingKeys);
+        assert!(cx.get::<RequestHeaderTags>().is_none());
+        let span_context = cx.span().span_context().clone();
+        assert!(span_context.is_remote());
+        assert_eq!(span_context.span_id(), SpanId::from(2));
     }
 }
