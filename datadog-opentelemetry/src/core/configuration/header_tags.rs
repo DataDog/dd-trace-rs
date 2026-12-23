@@ -14,6 +14,11 @@ use crate::dd_warn;
 
 const REQUEST_HEADERS_PREFIX: &str = "http.request.headers.";
 
+/// The most headers reported by `*` on a span, besides the ones that entries list. The span
+/// attribute limit of the SDK, 128 by default, drops the attributes set after it, e.g. the status
+/// code set when the request ends: a request with many headers mustn't use it up.
+const WILDCARD_MAX_TAGS: usize = 32;
+
 /// The headers that hold credentials, not reported by `*`: only an entry that lists them does
 const WILDCARD_DENIED_HEADERS: &[&str] = &[
     "authorization",
@@ -32,10 +37,10 @@ const WILDCARD_DENIED_HEADERS: &[&str] = &[
 ///
 /// A comma-separated list of HTTP headers to report as span tags. An entry is a header name,
 /// reported as `http.request.headers.<normalized name>`, or `<header>:<tag>` to choose the tag.
-/// `*` reports every header, except the ones that hold credentials, like `authorization` or
-/// `cookie`, unless an entry lists them. Header names are case-insensitive, and the names, tags and
-/// values are trimmed. When a header is listed more than once, the last entry wins. An entry with
-/// an empty header or tag, like `:tag` or `header:`, is ignored.
+/// `*` reports every header, up to 32 by name, except the ones that hold credentials, like
+/// `authorization` or `cookie`, unless an entry lists them. Header names are case-insensitive, and
+/// the names, tags and values are trimmed. When a header is listed more than once, the last entry
+/// wins. An entry with an empty header or tag, like `:tag` or `header:`, is ignored.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HeaderTags {
     /// `(lowercase header, tag)`, in the configured order, a header at most once
@@ -62,7 +67,8 @@ impl HeaderTags {
     /// The tags of the headers of a request, from the extractor of the propagator. Multiple
     /// values of a header are joined with commas. When headers have the same tag, the one whose
     /// entry comes first wins, then, among the headers only `*` reports, the first by name: not the
-    /// first in the request, whose order depends on the extractor.
+    /// first in the request, whose order depends on the extractor. `*` reports at most
+    /// [`WILDCARD_MAX_TAGS`] headers, the first by name.
     pub(crate) fn request_tags(&self, extractor: &dyn Extractor) -> Vec<KeyValue> {
         if self.is_empty() {
             return Vec::new();
@@ -93,7 +99,19 @@ impl HeaderTags {
                 None => tags.push(tag),
             }
         }
-        tags.into_iter().map(|(_, kv)| kv).collect()
+        tags.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let wildcard = self.headers.len();
+        let mut wildcard_tags = 0;
+        tags.into_iter()
+            .filter(|((index, _), _)| {
+                if *index < wildcard {
+                    return true;
+                }
+                wildcard_tags += 1;
+                wildcard_tags <= WILDCARD_MAX_TAGS
+            })
+            .map(|(_, kv)| kv)
+            .collect()
     }
 }
 
@@ -342,6 +360,24 @@ mod tests {
         );
         // The other header, when the request only has it
         assert_eq!(tags("a:t,b:t", &[("b", "2")]), pairs(&[("t", "2")]));
+    }
+
+    #[test]
+    fn test_request_tags_all_capped() {
+        let headers: Vec<(String, String)> = (0..WILDCARD_MAX_TAGS + 10)
+            .map(|i| (format!("h{i:03}"), i.to_string()))
+            .collect();
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .rev()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let tags = parse("*,h041:listed").request_tags(&OrderedHeaders(&headers));
+        let keys: Vec<String> = tags.iter().map(|kv| kv.key.to_string()).collect();
+        // The listed header, then the first ones by name
+        let mut expected = vec!["listed".to_owned()];
+        expected.extend((0..WILDCARD_MAX_TAGS).map(|i| format!("http.request.headers.h{i:03}")));
+        assert_eq!(keys, expected);
     }
 
     #[test]
