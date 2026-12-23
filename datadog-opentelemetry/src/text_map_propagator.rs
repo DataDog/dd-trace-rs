@@ -253,7 +253,9 @@ impl DatadogPropagator {
             self.cfg.trace_header_tags().request_tags(extractor),
             Vec::new()
         );
-        if header_tags.is_empty() {
+        // A context can't drop a value: replace the tags of a previous request whose context is
+        // still attached, so that they aren't set on the span of this one
+        if header_tags.is_empty() && cx.get::<RequestHeaderTags>().is_none() {
             Cow::Borrowed(cx)
         } else {
             Cow::Owned(cx.with_value(RequestHeaderTags(header_tags)))

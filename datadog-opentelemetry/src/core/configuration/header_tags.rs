@@ -304,6 +304,21 @@ mod tests {
                 .with_kind(SpanKind::Consumer)
                 .start_with_context(&tracer, &cx);
             assert!(span_tags(&consumer).is_empty(), "{trace_context:?}");
+
+            // A request without tagged headers, extracted while the context of the previous one
+            // is still attached, doesn't get its tags
+            let _guard = cx.attach();
+            let headers: HashMap<String, String> = [("other", "val")]
+                .iter()
+                .chain(trace_context)
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let next_cx = propagator.extract(&headers);
+            let next_server = tracer
+                .span_builder("next_server")
+                .with_kind(SpanKind::Server)
+                .start_with_context(&tracer, &next_cx);
+            assert!(span_tags(&next_server).is_empty(), "{trace_context:?}");
         }
     }
     /// A panic while capturing the header tags, e.g. in the application's extractor, only loses
