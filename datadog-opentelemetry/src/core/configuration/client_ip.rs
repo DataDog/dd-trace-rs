@@ -133,8 +133,18 @@ fn is_public_v4(ip: &Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    use opentelemetry::propagation::TextMapPropagator;
+    use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer, TracerProvider};
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::trace::SpanProcessor;
 
     use super::*;
+    use crate::core::configuration::Config;
+    use crate::span_processor::DatadogSpanProcessor;
+    use crate::text_map_propagator::DatadogPropagator;
+    use crate::TraceRegistry;
 
     fn resolve(custom_header: &str, headers: &[(&str, &str)]) -> Option<String> {
         let Ok(header) = ClientIpHeader::parse(custom_header);
@@ -257,29 +267,10 @@ mod tests {
 
     #[test]
     fn test_client_ip_set_on_server_span() {
-        use std::sync::{Arc, RwLock};
-
-        use opentelemetry::propagation::TextMapPropagator;
-        use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer, TracerProvider};
-        use opentelemetry::KeyValue;
-
-        use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
-        use crate::core::configuration::Config;
-        use opentelemetry_sdk::trace::SpanProcessor;
-
-        use crate::span_processor::DatadogSpanProcessor;
-        use crate::text_map_propagator::DatadogPropagator;
-        use crate::TraceRegistry;
-
         // The processor isn't registered in the provider, which would start the global telemetry
         // that other tests replace, so it's called directly
         let setup = |env: &[(&str, &str)]| {
-            let mut sources = CompositeSource::new();
-            sources.add_source(HashMapSource::from_iter(
-                env.iter().copied(),
-                ConfigSourceOrigin::EnvVar,
-            ));
-            let config = Arc::new(Config::builder_with_sources(&sources).build());
+            let config = Arc::new(Config::builder_from_env_vars(env).build());
             let registry = TraceRegistry::new(config.clone());
             let propagator = DatadogPropagator::new(config.clone(), registry.clone());
             let resource = Arc::new(RwLock::new(
