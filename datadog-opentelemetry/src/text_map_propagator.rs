@@ -35,13 +35,15 @@ pub struct DatadogExtractData {
     pub ot: Option<String>,
 }
 
-/// The `DD_TRACE_HEADER_TAGS` tags of the headers of an extracted request, stored in the
-/// [`opentelemetry::Context`] returned by [`DatadogPropagator`]: the [`DatadogSpanProcessor`]
-/// sets them on the server span started with this context.
+/// The tags from the headers of an extracted request, `DD_TRACE_HEADER_TAGS` and
+/// `http.client_ip`, stored in the [`opentelemetry::Context`] returned by [`DatadogPropagator`]:
+/// the [`DatadogSpanProcessor`] sets them on the server span started with this context.
 ///
 /// [`DatadogSpanProcessor`]: crate::span_processor::DatadogSpanProcessor
 #[derive(Clone, Debug)]
 pub(crate) struct RequestHeaderTags(pub(crate) Vec<opentelemetry::KeyValue>);
+
+pub(crate) const HTTP_CLIENT_IP: &str = "http.client_ip";
 
 impl DatadogExtractData {
     fn from_span_context(
@@ -244,15 +246,25 @@ impl DatadogPropagator {
 }
 
 impl DatadogPropagator {
+    fn request_tags(
+        &self,
+        extractor: &dyn opentelemetry::propagation::Extractor,
+    ) -> Vec<opentelemetry::KeyValue> {
+        let mut tags = self.cfg.trace_header_tags().request_tags(extractor);
+        if self.cfg.trace_client_ip_enabled() {
+            if let Some(ip) = self.cfg.trace_client_ip_header().resolve(extractor) {
+                tags.push(opentelemetry::KeyValue::new(HTTP_CLIENT_IP, ip.to_string()));
+            }
+        }
+        tags
+    }
+
     fn with_request_header_tags<'a>(
         &self,
         cx: &'a opentelemetry::Context,
         extractor: &dyn opentelemetry::propagation::Extractor,
     ) -> Cow<'a, opentelemetry::Context> {
-        let header_tags = catch_panic!(
-            self.cfg.trace_header_tags().request_tags(extractor),
-            Vec::new()
-        );
+        let header_tags = catch_panic!(self.request_tags(extractor), Vec::new());
         // A context can't drop a value: replace the tags of a previous request whose context is
         // still attached, so that they aren't set on the span of this one
         if header_tags.is_empty() && cx.get::<RequestHeaderTags>().is_none() {
