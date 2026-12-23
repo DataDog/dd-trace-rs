@@ -310,20 +310,80 @@ mod tests {
         );
     }
 
-    /// Headers in a given order, unlike a `HashMap`
+    /// A value that isn't a valid string, e.g. a non-ASCII HTTP header value
+    const NOT_A_STRING: &str = "<not a string>";
+
+    /// Headers like an HTTP `HeaderMap`, unlike a `HashMap`: in a given order, with names in any
+    /// case, repeated headers, and values that aren't valid strings, that `get_all` skips
     struct OrderedHeaders<'a>(&'a [(&'a str, &'a str)]);
 
     impl Extractor for OrderedHeaders<'_> {
         fn get(&self, key: &str) -> Option<&str> {
-            self.0
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| *v)
+            self.get_all(key)?.first().copied()
         }
 
         fn keys(&self) -> Vec<&str> {
-            self.0.iter().map(|(k, _)| *k).collect()
+            let mut keys: Vec<&str> = Vec::new();
+            for (k, _) in self.0 {
+                if !keys.iter().any(|key| key.eq_ignore_ascii_case(k)) {
+                    keys.push(k);
+                }
+            }
+            keys
         }
+
+        fn get_all(&self, key: &str) -> Option<Vec<&str>> {
+            let mut found = false;
+            let values = self
+                .0
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+                .inspect(|_| found = true)
+                .map(|(_, v)| *v)
+                .filter(|v| *v != NOT_A_STRING)
+                .collect();
+            found.then_some(values)
+        }
+    }
+
+    fn ordered_tags(config: &str, headers: &[(&str, &str)]) -> Vec<(String, String)> {
+        parse(config)
+            .request_tags(&OrderedHeaders(headers))
+            .into_iter()
+            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_request_tags_repeated_header() {
+        assert_eq!(
+            ordered_tags(
+                "x-multi",
+                &[("x-multi", "a"), ("X-Multi", " b "), ("x-multi", "c")]
+            ),
+            pairs(&[("http.request.headers.x-multi", "a,b,c")])
+        );
+    }
+
+    #[test]
+    fn test_request_tags_skips_values_not_strings() {
+        assert!(ordered_tags("bad", &[("bad", NOT_A_STRING)]).is_empty());
+        assert_eq!(
+            ordered_tags("mixed", &[("mixed", "a"), ("mixed", NOT_A_STRING)]),
+            pairs(&[("http.request.headers.mixed", "a")])
+        );
+    }
+
+    #[test]
+    fn test_request_tags_header_name_in_any_case() {
+        assert_eq!(
+            ordered_tags("HEADER1,header2:t", &[("Header1", "1"), ("HEADER2", "2")]),
+            pairs(&[("http.request.headers.header1", "1"), ("t", "2")])
+        );
+        assert_eq!(
+            ordered_tags("*", &[("X-Custom", "1")]),
+            pairs(&[("http.request.headers.x-custom", "1")])
+        );
     }
 
     #[test]
