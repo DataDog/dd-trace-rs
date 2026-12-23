@@ -33,6 +33,7 @@ pub(crate) use configuration::{
     ConfigParser, ConfigurationProvider, HttpErrorStatuses, RemoteConfigUpdate,
 };
 
+mod client_ip;
 mod header_tags;
 
 mod query_string_obfuscation;

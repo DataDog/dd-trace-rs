@@ -26,7 +26,7 @@ use crate::{
     resolve_service_name,
     span_exporter::{DatadogExporter, DatadogExporterError, DatadogExporterInitError},
     spans_metrics::TelemetryMetricsCollector,
-    text_map_propagator::{DatadogExtractData, RequestHeaderTags},
+    text_map_propagator::{DatadogExtractData, RequestHeaderTags, HTTP_CLIENT_IP},
 };
 use opentelemetry::{
     baggage::BaggageExt as _,
@@ -677,11 +677,19 @@ fn apply_request_header_tags(
     let Some(RequestHeaderTags(tags)) = parent_ctx.get::<RequestHeaderTags>() else {
         return;
     };
-    let is_server = span
-        .exported_data()
-        .is_some_and(|data| data.span_kind == opentelemetry::trace::SpanKind::Server);
-    if is_server {
-        for kv in tags {
+    let Some(data) = span.exported_data() else {
+        return;
+    };
+    if data.span_kind != opentelemetry::trace::SpanKind::Server {
+        return;
+    }
+    // The client address set by the instrumentation, exported as `http.client_ip`, wins
+    let has_client_ip = data
+        .attributes
+        .iter()
+        .any(|kv| matches!(kv.key.as_str(), HTTP_CLIENT_IP | "client.address"));
+    for kv in tags {
+        if !(has_client_ip && kv.key.as_str() == HTTP_CLIENT_IP) {
             span.set_attribute(kv.clone());
         }
     }

@@ -19,6 +19,7 @@ use libdd_library_config::tracer_metadata::TracerMetadata;
 
 use rustc_version_runtime::version;
 
+use super::client_ip::ClientIpHeader;
 use super::header_tags::HeaderTags;
 use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
@@ -1222,7 +1223,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation, HeaderTags);
+impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation, HeaderTags, ClientIpHeader);
 impl_config_value_provider!(option: String, f64, bool);
 
 #[derive(Clone)]
@@ -1387,6 +1388,11 @@ pub struct Config {
 
     /// HTTP request headers reported as span tags
     trace_header_tags: ConfigItem<HeaderTags>,
+
+    /// Whether `http.client_ip` is resolved from the request headers
+    trace_client_ip_enabled: ConfigItem<bool>,
+    /// The only header to resolve `http.client_ip` from
+    trace_client_ip_header: ConfigItem<ClientIpHeader>,
 
     /// Trace propagation configuration
     trace_propagation_style: ConfigItem<Option<Vec<TracePropagationStyle>>>,
@@ -1585,6 +1591,8 @@ impl Config {
             trace_obfuscation_query_string_regexp: cisu
                 .update_parsed(default.trace_obfuscation_query_string_regexp),
             trace_header_tags: cisu.update_parsed(default.trace_header_tags),
+            trace_client_ip_enabled: cisu.update_bool(default.trace_client_ip_enabled),
+            trace_client_ip_header: cisu.update_parsed(default.trace_client_ip_header),
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
@@ -1775,6 +1783,8 @@ impl Config {
             &self.trace_http_client_error_statuses,
             &self.trace_obfuscation_query_string_regexp,
             &self.trace_header_tags,
+            &self.trace_client_ip_enabled,
+            &self.trace_client_ip_header,
             &self.trace_propagation_style,
             &self.trace_propagation_style_extract,
             &self.trace_propagation_style_inject,
@@ -2213,6 +2223,16 @@ impl Config {
         self.trace_header_tags.value()
     }
 
+    /// Returns whether `http.client_ip` is resolved from the request headers.
+    pub(crate) fn trace_client_ip_enabled(&self) -> bool {
+        *self.trace_client_ip_enabled.value()
+    }
+
+    /// Returns the header to resolve `http.client_ip` from.
+    pub(crate) fn trace_client_ip_header(&self) -> &ClientIpHeader {
+        self.trace_client_ip_header.value()
+    }
+
     /// Returns the trace propagation behavior when extracting trace context.
     pub fn trace_propagation_behavior_extract(&self) -> TracePropagationBehaviorExtract {
         *self.trace_propagation_behavior_extract.value()
@@ -2499,6 +2519,8 @@ impl std::fmt::Debug for Config {
                 &self.trace_obfuscation_query_string_regexp,
             )
             .field("trace_header_tags", &self.trace_header_tags)
+            .field("trace_client_ip_enabled", &self.trace_client_ip_enabled)
+            .field("trace_client_ip_header", &self.trace_client_ip_header)
             .field("trace_propagation_style", &self.trace_propagation_style)
             .field(
                 "trace_propagation_style_extract",
@@ -2688,6 +2710,14 @@ fn default_config() -> Config {
         trace_header_tags: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_HEADER_TAGS,
             HeaderTags::default(),
+        ),
+        trace_client_ip_enabled: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_CLIENT_IP_ENABLED,
+            false,
+        ),
+        trace_client_ip_header: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_CLIENT_IP_HEADER,
+            ClientIpHeader::default(),
         ),
         trace_propagation_style: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PROPAGATION_STYLE,
