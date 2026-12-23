@@ -14,13 +14,28 @@ use crate::dd_warn;
 
 const REQUEST_HEADERS_PREFIX: &str = "http.request.headers.";
 
+/// The headers that hold credentials, not reported by `*`: only an entry that lists them does
+const WILDCARD_DENIED_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-amz-security-token",
+    "dd-api-key",
+];
+
 /// DD_TRACE_HEADER_TAGS
 ///
 /// A comma-separated list of HTTP headers to report as span tags. An entry is a header name,
 /// reported as `http.request.headers.<normalized name>`, or `<header>:<tag>` to choose the tag.
-/// `*` reports every header. Header names are case-insensitive, and the names, tags and values
-/// are trimmed. When a header is listed more than once, the last entry wins. An entry with an empty
-/// header or tag, like `:tag` or `header:`, is ignored.
+/// `*` reports every header, except the ones that hold credentials, like `authorization` or
+/// `cookie`, unless an entry lists them. Header names are case-insensitive, and the names, tags and
+/// values are trimmed. When a header is listed more than once, the last entry wins. An entry with
+/// an empty header or tag, like `:tag` or `header:`, is ignored.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HeaderTags {
     /// `(lowercase header, tag)`, in the configured order, a header at most once
@@ -39,7 +54,7 @@ impl HeaderTags {
         if let Some((_, tag)) = self.headers.iter().find(|(name, _)| name == header) {
             return Some(tag.clone());
         }
-        self.all.then(|| default_tag(header))
+        (self.all && !WILDCARD_DENIED_HEADERS.contains(&header)).then(|| default_tag(header))
     }
 
     /// The tags of the headers of a request, from the extractor of the propagator. Multiple
@@ -236,6 +251,28 @@ mod tests {
             pairs(&[
                 ("http.request.headers.header1", "val"),
                 ("mapped-header", "val2"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_request_tags_all_skips_credentials() {
+        let headers = [
+            ("header1", "val"),
+            ("authorization", "Bearer secret"),
+            ("cookie", "session=secret"),
+            ("x-api-key", "secret"),
+        ];
+        assert_eq!(
+            tags("*", &headers),
+            pairs(&[("http.request.headers.header1", "val")])
+        );
+        // Unless an entry lists them
+        assert_eq!(
+            tags("*,Authorization", &headers),
+            pairs(&[
+                ("http.request.headers.authorization", "Bearer secret"),
+                ("http.request.headers.header1", "val"),
             ])
         );
     }
