@@ -26,7 +26,7 @@ use crate::{
     resolve_service_name,
     span_exporter::{DatadogExporter, DatadogExporterError, DatadogExporterInitError},
     spans_metrics::TelemetryMetricsCollector,
-    text_map_propagator::DatadogExtractData,
+    text_map_propagator::{DatadogExtractData, RequestHeaderTags},
 };
 use opentelemetry::{
     baggage::BaggageExt as _,
@@ -668,6 +668,25 @@ fn baggage_span_tags(
     }
 }
 
+/// Sets the `DD_TRACE_HEADER_TAGS` tags captured by the propagator on a server span: they are
+/// meant for HTTP requests, not e.g. for consumed messages, whose headers are extracted too.
+fn apply_request_header_tags(
+    span: &mut opentelemetry_sdk::trace::Span,
+    parent_ctx: &opentelemetry::Context,
+) {
+    let Some(RequestHeaderTags(tags)) = parent_ctx.get::<RequestHeaderTags>() else {
+        return;
+    };
+    let is_server = span
+        .exported_data()
+        .is_some_and(|data| data.span_kind == opentelemetry::trace::SpanKind::Server);
+    if is_server {
+        for kv in tags {
+            span.set_attribute(kv.clone());
+        }
+    }
+}
+
 impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
     fn on_start(
         &self,
@@ -707,6 +726,7 @@ impl opentelemetry_sdk::trace::SpanProcessor for DatadogSpanProcessor {
             {
                 span.set_attribute(kv);
             }
+            apply_request_header_tags(span, parent_ctx);
         }
     }
 

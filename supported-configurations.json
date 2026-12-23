@@ -212,6 +212,14 @@
         "propertyKeys": ["enabled"]
       }
     ],
+    "DD_TRACE_HEADER_TAGS": [
+      {
+        "version": "A",
+        "type": "array",
+        "default": "",
+        "propertyKeys": ["trace_header_tags"]
+      }
+    ],
     "DD_TRACE_HTTP_CLIENT_ERROR_STATUSES": [
       {
         "version": "A",

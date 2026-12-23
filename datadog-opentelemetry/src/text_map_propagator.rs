@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use crate::{
     catch_panic,
@@ -34,6 +34,14 @@ pub struct DatadogExtractData {
     pub sampling: Sampling,
     pub ot: Option<String>,
 }
+
+/// The `DD_TRACE_HEADER_TAGS` tags of the headers of an extracted request, stored in the
+/// [`opentelemetry::Context`] returned by [`DatadogPropagator`]: the [`DatadogSpanProcessor`]
+/// sets them on the server span started with this context.
+///
+/// [`DatadogSpanProcessor`]: crate::span_processor::DatadogSpanProcessor
+#[derive(Clone, Debug)]
+pub(crate) struct RequestHeaderTags(pub(crate) Vec<opentelemetry::KeyValue>);
 
 impl DatadogExtractData {
     fn from_span_context(
@@ -235,6 +243,24 @@ impl DatadogPropagator {
     }
 }
 
+impl DatadogPropagator {
+    fn with_request_header_tags<'a>(
+        &self,
+        cx: &'a opentelemetry::Context,
+        extractor: &dyn opentelemetry::propagation::Extractor,
+    ) -> Cow<'a, opentelemetry::Context> {
+        let header_tags = catch_panic!(
+            self.cfg.trace_header_tags().request_tags(extractor),
+            Vec::new()
+        );
+        if header_tags.is_empty() {
+            Cow::Borrowed(cx)
+        } else {
+            Cow::Owned(cx.with_value(RequestHeaderTags(header_tags)))
+        }
+    }
+}
+
 impl TextMapPropagator for DatadogPropagator {
     fn inject_context(
         &self,
@@ -256,9 +282,13 @@ impl TextMapPropagator for DatadogPropagator {
             return cx.clone();
         }
 
+        // The application hands the request headers to the propagator: capture the header tags
+        // here, whatever the propagation styles, as the tracer doesn't see the request otherwise
+        let cx = self.with_request_header_tags(cx, extractor);
+
         catch_panic!(
-            DatadogPropagator::extract_with_context(self, cx, extractor),
-            cx.clone()
+            DatadogPropagator::extract_with_context(self, &cx, extractor),
+            cx.into_owned()
         )
     }
 

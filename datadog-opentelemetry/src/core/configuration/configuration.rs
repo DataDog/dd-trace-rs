@@ -19,6 +19,7 @@ use libdd_library_config::tracer_metadata::TracerMetadata;
 
 use rustc_version_runtime::version;
 
+use super::header_tags::HeaderTags;
 use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
@@ -1221,7 +1222,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation);
+impl_config_value_provider!(simple: Cow<'static, str>, String, bool, u32, usize, i32, f64, ServiceName, LevelFilter, ParsedSamplingRules, TracePropagationBehaviorExtract, TracingEnabled, HttpErrorStatuses, QueryStringObfuscation, HeaderTags);
 impl_config_value_provider!(option: String, f64, bool);
 
 #[derive(Clone)]
@@ -1383,6 +1384,9 @@ pub struct Config {
 
     /// Obfuscation of the query string of the `http.url` and `url.query` tags
     trace_obfuscation_query_string_regexp: ConfigItem<QueryStringObfuscation>,
+
+    /// HTTP request headers reported as span tags
+    trace_header_tags: ConfigItem<HeaderTags>,
 
     /// Trace propagation configuration
     trace_propagation_style: ConfigItem<Option<Vec<TracePropagationStyle>>>,
@@ -1580,6 +1584,7 @@ impl Config {
                 .update_parsed(default.trace_http_client_error_statuses),
             trace_obfuscation_query_string_regexp: cisu
                 .update_parsed(default.trace_obfuscation_query_string_regexp),
+            trace_header_tags: cisu.update_parsed(default.trace_header_tags),
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
@@ -1704,7 +1709,7 @@ impl Config {
         }
     }
 
-    fn builder_with_sources(sources: &CompositeSource) -> ConfigBuilder {
+    pub(crate) fn builder_with_sources(sources: &CompositeSource) -> ConfigBuilder {
         ConfigBuilder {
             config: Config::from_sources(sources),
         }
@@ -1769,6 +1774,7 @@ impl Config {
             &self.trace_http_server_error_statuses,
             &self.trace_http_client_error_statuses,
             &self.trace_obfuscation_query_string_regexp,
+            &self.trace_header_tags,
             &self.trace_propagation_style,
             &self.trace_propagation_style_extract,
             &self.trace_propagation_style_inject,
@@ -2202,6 +2208,11 @@ impl Config {
         self.trace_obfuscation_query_string_regexp.value()
     }
 
+    /// Returns the HTTP request headers reported as span tags.
+    pub(crate) fn trace_header_tags(&self) -> &HeaderTags {
+        self.trace_header_tags.value()
+    }
+
     /// Returns the trace propagation behavior when extracting trace context.
     pub fn trace_propagation_behavior_extract(&self) -> TracePropagationBehaviorExtract {
         *self.trace_propagation_behavior_extract.value()
@@ -2487,6 +2498,7 @@ impl std::fmt::Debug for Config {
                 "trace_obfuscation_query_string_regexp",
                 &self.trace_obfuscation_query_string_regexp,
             )
+            .field("trace_header_tags", &self.trace_header_tags)
             .field("trace_propagation_style", &self.trace_propagation_style)
             .field(
                 "trace_propagation_style_extract",
@@ -2672,6 +2684,10 @@ fn default_config() -> Config {
         trace_obfuscation_query_string_regexp: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
             QueryStringObfuscation::default(),
+        ),
+        trace_header_tags: ConfigItem::new(
+            SupportedConfigurations::DD_TRACE_HEADER_TAGS,
+            HeaderTags::default(),
         ),
         trace_propagation_style: ConfigItem::new(
             SupportedConfigurations::DD_TRACE_PROPAGATION_STYLE,

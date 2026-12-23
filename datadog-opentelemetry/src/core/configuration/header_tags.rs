@@ -1,0 +1,359 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! `DD_TRACE_HEADER_TAGS`
+
+use std::convert::Infallible;
+use std::fmt::Display;
+
+use opentelemetry::propagation::Extractor;
+use opentelemetry::KeyValue;
+
+use crate::configuration::sources::ConfigParser;
+use crate::dd_warn;
+
+const REQUEST_HEADERS_PREFIX: &str = "http.request.headers.";
+
+/// DD_TRACE_HEADER_TAGS
+///
+/// A comma-separated list of HTTP headers to report as span tags. An entry is a header name,
+/// reported as `http.request.headers.<normalized name>`, or `<header>:<tag>` to choose the tag.
+/// `*` reports every header. Header names are case-insensitive, and the names, tags and values
+/// are trimmed. An entry with an empty header or tag, like `:tag` or `header:`, is ignored.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct HeaderTags {
+    /// `(lowercase header, tag)`, in the configured order
+    headers: Vec<(String, String)>,
+    /// `*`: report every header, with the default tag unless an entry chooses one
+    all: bool,
+}
+
+impl HeaderTags {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.headers.is_empty() && !self.all
+    }
+
+    /// The tag of a header, `None` if it isn't reported
+    fn tag(&self, header: &str) -> Option<String> {
+        if let Some((_, tag)) = self.headers.iter().find(|(name, _)| name == header) {
+            return Some(tag.clone());
+        }
+        self.all.then(|| default_tag(header))
+    }
+
+    /// The tags of the headers of a request, from the extractor of the propagator. Multiple
+    /// values of a header are joined with commas.
+    pub(crate) fn request_tags(&self, extractor: &dyn Extractor) -> Vec<KeyValue> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut tags: Vec<KeyValue> = Vec::new();
+        for key in extractor.keys() {
+            let header = key.to_ascii_lowercase();
+            let Some(tag) = self.tag(&header) else {
+                continue;
+            };
+            if tags.iter().any(|kv| kv.key.as_str() == tag) {
+                continue;
+            }
+            // Values that aren't valid strings, e.g. non-ASCII HTTP header values, are skipped
+            let Some(values) = extractor.get_all(key).filter(|values| !values.is_empty()) else {
+                continue;
+            };
+            let value = values
+                .iter()
+                .map(|value| value.trim())
+                .collect::<Vec<_>>()
+                .join(",");
+            tags.push(KeyValue::new(tag, value));
+        }
+        tags
+    }
+}
+
+/// `http.request.headers.<header>`, with the characters other than letters, digits, `-` and `_`
+/// replaced with `_`
+fn default_tag(header: &str) -> String {
+    let normalized: String = header
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{REQUEST_HEADERS_PREFIX}{normalized}")
+}
+
+impl ConfigParser for HeaderTags {
+    type Parsed = Self;
+    type ParseError = Infallible;
+
+    fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        let mut header_tags = Self::default();
+        for entry in s.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if entry == "*" {
+                header_tags.all = true;
+                continue;
+            }
+            let (header, tag) = match entry.split_once(':') {
+                Some((header, tag)) => (header.trim().to_ascii_lowercase(), tag.trim().to_owned()),
+                None => {
+                    let header = entry.to_ascii_lowercase();
+                    let tag = default_tag(&header);
+                    (header, tag)
+                }
+            };
+            if header.is_empty() || tag.is_empty() {
+                dd_warn!("DD_TRACE_HEADER_TAGS: ignoring the entry {entry:?}: the header and the tag must not be empty");
+                continue;
+            }
+            header_tags.headers.push((header, tag));
+        }
+        Ok(header_tags)
+    }
+}
+
+impl Display for HeaderTags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut entries: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(header, tag)| format!("{header}:{tag}"))
+            .collect();
+        if self.all {
+            entries.push("*".to_owned());
+        }
+        f.write_str(&entries.join(","))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn parse(s: &str) -> HeaderTags {
+        let Ok(header_tags) = HeaderTags::parse(s);
+        header_tags
+    }
+
+    fn tags(config: &str, headers: &[(&str, &str)]) -> Vec<(String, String)> {
+        let headers: HashMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let mut tags: Vec<(String, String)> = parse(config)
+            .request_tags(&headers)
+            .into_iter()
+            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+            .collect();
+        tags.sort();
+        tags
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse() {
+        assert!(parse("").is_empty());
+        assert!(parse(" , ").is_empty());
+        assert_eq!(
+            parse(" Header1 , header2:mapped-header,header4: t a g ,*").to_string(),
+            "header1:http.request.headers.header1,header2:mapped-header,header4:t a g,*"
+        );
+    }
+
+    #[test]
+    fn test_parse_ignores_empty_header_or_tag() {
+        assert!(parse(":header7").is_empty());
+        assert!(parse("header8:").is_empty());
+        assert!(parse(" : ").is_empty());
+        assert_eq!(
+            parse(":header7,header1").to_string(),
+            "header1:http.request.headers.header1"
+        );
+    }
+
+    #[test]
+    fn test_default_tag_is_normalized() {
+        assert_eq!(
+            parse("x.custom header").to_string(),
+            "x.custom header:http.request.headers.x_custom_header"
+        );
+    }
+
+    #[test]
+    fn test_request_tags() {
+        assert_eq!(
+            tags(
+                "header1,header2:mapped-header,missing",
+                &[("header1", "val"), ("header2", " v a l "), ("other", "x")]
+            ),
+            pairs(&[
+                ("http.request.headers.header1", "val"),
+                ("mapped-header", "v a l"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_request_tags_all() {
+        assert_eq!(
+            tags(
+                "*,header2:mapped-header",
+                &[("header1", "val"), ("header2", "val2")]
+            ),
+            pairs(&[
+                ("http.request.headers.header1", "val"),
+                ("mapped-header", "val2"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_request_tags_empty_config() {
+        assert!(tags("", &[("header1", "val")]).is_empty());
+    }
+
+    /// The tags captured by the propagator are set on the server span started with the extracted
+    /// context, and only on it
+    #[test]
+    fn test_header_tags_set_on_server_span() {
+        use std::sync::{Arc, RwLock};
+
+        use opentelemetry::propagation::TextMapPropagator;
+        use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer, TracerProvider};
+
+        use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
+        use crate::core::configuration::Config;
+        use crate::span_processor::DatadogSpanProcessor;
+        use crate::text_map_propagator::DatadogPropagator;
+        use crate::TraceRegistry;
+
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [("DD_TRACE_HEADER_TAGS", "header1,header2:mapped-header")],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Arc::new(Config::builder_with_sources(&sources).build());
+        let registry = TraceRegistry::new(config.clone());
+        let propagator = DatadogPropagator::new(config.clone(), registry.clone());
+        let resource = Arc::new(RwLock::new(
+            opentelemetry_sdk::Resource::builder_empty().build(),
+        ));
+        let processor = DatadogSpanProcessor::new(config, registry, resource, None).unwrap();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_span_processor(processor)
+            .build();
+        let tracer = provider.tracer("test");
+
+        let span_tags = |span: &opentelemetry_sdk::trace::Span| -> Vec<(String, String)> {
+            let mut tags: Vec<(String, String)> = span
+                .exported_data()
+                .unwrap()
+                .attributes
+                .into_iter()
+                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .filter(|(key, _)| key.starts_with("http.") || key == "mapped-header")
+                .collect();
+            tags.sort();
+            tags
+        };
+        let expected = pairs(&[
+            ("http.request.headers.header1", "val"),
+            ("mapped-header", "val2"),
+        ]);
+
+        // With and without a trace context to continue
+        for trace_context in [
+            &[][..],
+            &[
+                ("x-datadog-trace-id", "1"),
+                ("x-datadog-parent-id", "2"),
+                ("x-datadog-sampling-priority", "1"),
+            ],
+        ] {
+            let headers: HashMap<String, String> = [("header1", "val"), ("header2", "val2")]
+                .iter()
+                .chain(trace_context)
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let cx = propagator.extract(&headers);
+
+            let server = tracer
+                .span_builder("server")
+                .with_kind(SpanKind::Server)
+                .start_with_context(&tracer, &cx);
+            assert_eq!(span_tags(&server), expected, "{trace_context:?}");
+
+            let child = tracer.start_with_context("child", &cx.with_span(server));
+            assert!(span_tags(&child).is_empty(), "{trace_context:?}");
+
+            // The headers of a consumed message are extracted too, but not reported
+            let consumer = tracer
+                .span_builder("consumer")
+                .with_kind(SpanKind::Consumer)
+                .start_with_context(&tracer, &cx);
+            assert!(span_tags(&consumer).is_empty(), "{trace_context:?}");
+        }
+    }
+    /// A panic while capturing the header tags, e.g. in the application's extractor, only loses
+    /// the header tags: the trace context is still extracted
+    #[test]
+    fn test_header_tags_capture_panic_keeps_trace_context() {
+        use std::sync::Arc;
+
+        use opentelemetry::propagation::TextMapPropagator;
+        use opentelemetry::trace::TraceContextExt;
+
+        use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
+        use crate::core::configuration::Config;
+        use crate::text_map_propagator::{DatadogPropagator, RequestHeaderTags};
+        use crate::TraceRegistry;
+
+        /// Has a trace context, but panics when its keys are listed, which only the header
+        /// tags capture does
+        struct PanickingKeys;
+
+        impl Extractor for PanickingKeys {
+            fn get(&self, key: &str) -> Option<&str> {
+                match key {
+                    "x-datadog-trace-id" => Some("1"),
+                    "x-datadog-parent-id" => Some("2"),
+                    "x-datadog-sampling-priority" => Some("1"),
+                    _ => None,
+                }
+            }
+
+            fn keys(&self) -> Vec<&str> {
+                panic!("keys");
+            }
+        }
+
+        let mut sources = CompositeSource::new();
+        sources.add_source(HashMapSource::from_iter(
+            [
+                ("DD_TRACE_HEADER_TAGS", "*"),
+                ("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog"),
+            ],
+            ConfigSourceOrigin::EnvVar,
+        ));
+        let config = Arc::new(Config::builder_with_sources(&sources).build());
+        let propagator = DatadogPropagator::new(config.clone(), TraceRegistry::new(config));
+
+        let cx = propagator.extract(&PanickingKeys);
+        assert!(cx.get::<RequestHeaderTags>().is_none());
+        let span_context = cx.span().span_context().clone();
+        assert!(span_context.is_remote());
+        assert_eq!(span_context.span_id(), opentelemetry::SpanId::from(2));
+    }
+}
