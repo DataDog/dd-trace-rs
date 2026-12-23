@@ -19,10 +19,11 @@ const REQUEST_HEADERS_PREFIX: &str = "http.request.headers.";
 /// A comma-separated list of HTTP headers to report as span tags. An entry is a header name,
 /// reported as `http.request.headers.<normalized name>`, or `<header>:<tag>` to choose the tag.
 /// `*` reports every header. Header names are case-insensitive, and the names, tags and values
-/// are trimmed. An entry with an empty header or tag, like `:tag` or `header:`, is ignored.
+/// are trimmed. When a header is listed more than once, the last entry wins. An entry with an empty
+/// header or tag, like `:tag` or `header:`, is ignored.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HeaderTags {
-    /// `(lowercase header, tag)`, in the configured order
+    /// `(lowercase header, tag)`, in the configured order, a header at most once
     headers: Vec<(String, String)>,
     /// `*`: report every header, with the default tag unless an entry chooses one
     all: bool,
@@ -110,7 +111,15 @@ impl ConfigParser for HeaderTags {
                 dd_warn!("DD_TRACE_HEADER_TAGS: ignoring the entry {entry:?}: the header and the tag must not be empty");
                 continue;
             }
-            header_tags.headers.push((header, tag));
+            // As in most tracers, the last entry of a header wins
+            match header_tags
+                .headers
+                .iter_mut()
+                .find(|(name, _)| *name == header)
+            {
+                Some((_, existing)) => *existing = tag,
+                None => header_tags.headers.push((header, tag)),
+            }
         }
         Ok(header_tags)
     }
@@ -169,6 +178,18 @@ mod tests {
         assert_eq!(
             parse(" Header1 , header2:mapped-header,header4: t a g ,*").to_string(),
             "header1:http.request.headers.header1,header2:mapped-header,header4:t a g,*"
+        );
+    }
+
+    #[test]
+    fn test_parse_last_duplicate_wins() {
+        assert_eq!(
+            parse("x-user:a,header1,X-User:b").to_string(),
+            "x-user:b,header1:http.request.headers.header1"
+        );
+        assert_eq!(
+            parse("x-user:a,x-user").to_string(),
+            "x-user:http.request.headers.x-user"
         );
     }
 
