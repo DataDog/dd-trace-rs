@@ -49,27 +49,33 @@ impl HeaderTags {
         self.headers.is_empty() && !self.all
     }
 
-    /// The tag of a header, `None` if it isn't reported
-    fn tag(&self, header: &str) -> Option<String> {
-        if let Some((_, tag)) = self.headers.iter().find(|(name, _)| name == header) {
-            return Some(tag.clone());
+    /// The tag of a header, with the position of its entry, `None` if it isn't reported. The
+    /// headers that only `*` reports come after the entries.
+    fn tag(&self, header: &str) -> Option<(usize, String)> {
+        if let Some(index) = self.headers.iter().position(|(name, _)| name == header) {
+            return Some((index, self.headers[index].1.clone()));
         }
-        (self.all && !WILDCARD_DENIED_HEADERS.contains(&header)).then(|| default_tag(header))
+        (self.all && !WILDCARD_DENIED_HEADERS.contains(&header))
+            .then(|| (self.headers.len(), default_tag(header)))
     }
 
     /// The tags of the headers of a request, from the extractor of the propagator. Multiple
-    /// values of a header are joined with commas.
+    /// values of a header are joined with commas. When headers have the same tag, the one whose
+    /// entry comes first wins, then, among the headers only `*` reports, the first by name: not the
+    /// first in the request, whose order depends on the extractor.
     pub(crate) fn request_tags(&self, extractor: &dyn Extractor) -> Vec<KeyValue> {
         if self.is_empty() {
             return Vec::new();
         }
-        let mut tags: Vec<KeyValue> = Vec::new();
+        let mut tags: Vec<((usize, String), KeyValue)> = Vec::new();
         for key in extractor.keys() {
             let header = key.to_ascii_lowercase();
-            let Some(tag) = self.tag(&header) else {
+            let Some((index, tag)) = self.tag(&header) else {
                 continue;
             };
-            if tags.iter().any(|kv| kv.key.as_str() == tag) {
+            let rank = (index, header);
+            let existing = tags.iter().position(|(_, kv)| kv.key.as_str() == tag);
+            if existing.is_some_and(|i| tags[i].0 <= rank) {
                 continue;
             }
             // Values that aren't valid strings, e.g. non-ASCII HTTP header values, are skipped
@@ -81,9 +87,13 @@ impl HeaderTags {
                 .map(|value| value.trim())
                 .collect::<Vec<_>>()
                 .join(",");
-            tags.push(KeyValue::new(tag, value));
+            let tag = (rank, KeyValue::new(tag, value));
+            match existing {
+                Some(i) => tags[i] = tag,
+                None => tags.push(tag),
+            }
         }
-        tags
+        tags.into_iter().map(|(_, kv)| kv).collect()
     }
 }
 
@@ -134,6 +144,11 @@ impl ConfigParser for HeaderTags {
             {
                 Some((_, existing)) => *existing = tag,
                 None => header_tags.headers.push((header, tag)),
+            }
+        }
+        for (i, (header, tag)) in header_tags.headers.iter().enumerate() {
+            if let Some((first, _)) = header_tags.headers[..i].iter().find(|(_, t)| t == tag) {
+                dd_warn!("DD_TRACE_HEADER_TAGS: the headers {first:?} and {header:?} have the same tag {tag:?}: only {first:?} is reported when a request has both");
             }
         }
         Ok(header_tags)
@@ -275,6 +290,58 @@ mod tests {
                 ("http.request.headers.header1", "val"),
             ])
         );
+    }
+
+    /// Headers in a given order, unlike a `HashMap`
+    struct OrderedHeaders<'a>(&'a [(&'a str, &'a str)]);
+
+    impl Extractor for OrderedHeaders<'_> {
+        fn get(&self, key: &str) -> Option<&str> {
+            self.0
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| *v)
+        }
+
+        fn keys(&self) -> Vec<&str> {
+            self.0.iter().map(|(k, _)| *k).collect()
+        }
+    }
+
+    #[test]
+    fn test_request_tags_same_tag() {
+        let tags = |config: &str, headers: &[(&str, &str)]| {
+            let header_tags = parse(config);
+            let mut reversed = headers.to_vec();
+            reversed.reverse();
+            let tags = header_tags.request_tags(&OrderedHeaders(headers));
+            // Whatever the order of the headers
+            assert_eq!(tags, header_tags.request_tags(&OrderedHeaders(&reversed)));
+            tags.into_iter()
+                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        // The first entry
+        assert_eq!(
+            tags("a:t,b:t", &[("a", "1"), ("b", "2")]),
+            pairs(&[("t", "1")])
+        );
+        assert_eq!(
+            tags("b:t,a:t", &[("a", "1"), ("b", "2")]),
+            pairs(&[("t", "2")])
+        );
+        // An entry before the headers only `*` reports
+        assert_eq!(
+            tags("*,b:http.request.headers.a", &[("a", "1"), ("b", "2")]),
+            pairs(&[("http.request.headers.a", "2")])
+        );
+        // The first header by name among the ones only `*` reports
+        assert_eq!(
+            tags("*", &[("x_a", "1"), ("x.a", "2")]),
+            pairs(&[("http.request.headers.x_a", "2")])
+        );
+        // The other header, when the request only has it
+        assert_eq!(tags("a:t,b:t", &[("b", "2")]), pairs(&[("t", "2")]));
     }
 
     #[test]
