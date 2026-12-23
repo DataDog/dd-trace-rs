@@ -235,6 +235,8 @@ mod tests {
 
         use crate::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
         use crate::core::configuration::Config;
+        use opentelemetry_sdk::trace::SpanProcessor;
+
         use crate::span_processor::DatadogSpanProcessor;
         use crate::text_map_propagator::DatadogPropagator;
         use crate::TraceRegistry;
@@ -250,10 +252,10 @@ mod tests {
         let resource = Arc::new(RwLock::new(
             opentelemetry_sdk::Resource::builder_empty().build(),
         ));
+        // The processor isn't registered in the provider, which would start the global telemetry
+        // that other tests replace, so it's called directly
         let processor = DatadogSpanProcessor::new(config, registry, resource, None).unwrap();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_span_processor(processor)
-            .build();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
         let tracer = provider.tracer("test");
 
         let span_tags = |span: &opentelemetry_sdk::trace::Span| -> Vec<(String, String)> {
@@ -289,20 +291,24 @@ mod tests {
                 .collect();
             let cx = propagator.extract(&headers);
 
-            let server = tracer
+            let mut server = tracer
                 .span_builder("server")
                 .with_kind(SpanKind::Server)
                 .start_with_context(&tracer, &cx);
+            processor.on_start(&mut server, &cx);
             assert_eq!(span_tags(&server), expected, "{trace_context:?}");
 
-            let child = tracer.start_with_context("child", &cx.with_span(server));
+            let child_cx = cx.with_span(server);
+            let mut child = tracer.start_with_context("child", &child_cx);
+            processor.on_start(&mut child, &child_cx);
             assert!(span_tags(&child).is_empty(), "{trace_context:?}");
 
             // The headers of a consumed message are extracted too, but not reported
-            let consumer = tracer
+            let mut consumer = tracer
                 .span_builder("consumer")
                 .with_kind(SpanKind::Consumer)
                 .start_with_context(&tracer, &cx);
+            processor.on_start(&mut consumer, &cx);
             assert!(span_tags(&consumer).is_empty(), "{trace_context:?}");
 
             // A request without tagged headers, extracted while the context of the previous one
@@ -314,10 +320,11 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             let next_cx = propagator.extract(&headers);
-            let next_server = tracer
+            let mut next_server = tracer
                 .span_builder("next_server")
                 .with_kind(SpanKind::Server)
                 .start_with_context(&tracer, &next_cx);
+            processor.on_start(&mut next_server, &next_cx);
             assert!(span_tags(&next_server).is_empty(), "{trace_context:?}");
         }
     }
