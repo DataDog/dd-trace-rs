@@ -6,7 +6,7 @@
 
 use std::convert::Infallible;
 use std::fmt::Display;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use opentelemetry::propagation::Extractor;
 
@@ -77,54 +77,45 @@ impl ClientIpHeader {
     }
 }
 
-/// The addresses of a header value: a comma-separated list of addresses, with an optional port,
-/// or of `for=` directives as in `Forwarded`
+/// The addresses of a header value: a comma-separated list of addresses, or of `for=` directives
+/// as in `Forwarded`
 fn parse_ips(value: &str) -> impl Iterator<Item = IpAddr> + '_ {
     value.split(',').filter_map(|element| {
-        let address = match element.split(';').find_map(|directive| {
-            let (key, value) = directive.split_once('=')?;
-            key.trim().eq_ignore_ascii_case("for").then_some(value)
-        }) {
-            Some(address) => address,
-            None if element.contains('=') => return None,
-            None => element,
-        };
+        let address = element
+            .split(';')
+            .find_map(|directive| {
+                let (key, value) = directive.split_once('=')?;
+                key.trim().eq_ignore_ascii_case("for").then_some(value)
+            })
+            .unwrap_or(element);
         parse_ip(address.trim().trim_matches('"'))
     })
 }
 
-/// An address, `[IPv6]` with an optional port, or IPv4 with an optional port
+/// An address with an optional port, IPv6 in brackets
 fn parse_ip(address: &str) -> Option<IpAddr> {
-    if let Some(rest) = address.strip_prefix('[') {
-        return rest
-            .split_once(']')?
-            .0
-            .parse::<Ipv6Addr>()
-            .ok()
-            .map(IpAddr::V6);
-    }
-    if let Ok(ip) = address.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    let (ip, _port) = address.rsplit_once(':')?;
-    ip.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+    address
+        .parse::<SocketAddr>()
+        .map(|address| address.ip())
+        .or_else(|_| {
+            address
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse()
+        })
+        .ok()
 }
 
 /// Whether an address isn't private, loopback, link-local, unspecified or otherwise reserved
 fn is_public(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_v4(ip),
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(ip) => is_public_v4(&ip),
-            None => {
-                let first = ip.segments()[0];
-                !(ip.is_unspecified()
-                    || ip.is_loopback()
-                    // Unique local fc00::/7 and link-local fe80::/10
-                    || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80)
-            }
-        },
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => is_public_v4(&ip),
+        IpAddr::V6(ip) => {
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
     }
 }
 
@@ -229,7 +220,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ips(" 1.2.3.4 , 5.6.7.8:80"), ["1.2.3.4", "5.6.7.8"]);
-        assert_eq!(ips("[2001:db8::1]:8080, ::1"), ["2001:db8::1", "::1"]);
+        assert_eq!(
+            ips("[2001:db8::1]:8080, ::1, [2001:db8::3]"),
+            ["2001:db8::1", "::1", "2001:db8::3"]
+        );
         assert_eq!(
             ips(r#"for=1.2.3.4;proto=http, For="[2001:db8::2]:80", by=5.6.7.8"#),
             ["1.2.3.4", "2001:db8::2"]
