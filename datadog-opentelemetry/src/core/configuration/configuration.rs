@@ -414,7 +414,7 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
                 ConfigSourceOrigin::Calculated,
             ));
         }
-        // By increasing seq_id
+        // Lowest priority first, so the entries are in increasing seq_id order
         for (origin, value) in self.values_by_priority().into_iter().rev() {
             if let Some(value) = value {
                 configurations.push(configuration(value, origin));
