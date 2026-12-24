@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::{Arc, LazyLock};
 
 use crate::{
     catch_panic,
@@ -9,9 +9,12 @@ use crate::{
     propagation::{
         baggage::extract_baggage,
         config::{get_extractors, get_injectors},
-        context::{InjectSpanContext, InjectTraceState, Sampling, SpanContext, SpanLink},
+        context::{
+            ExtractedSpanContext, InjectTraceState, InternalInjectSpanContext, PropagationTags,
+            Sampling, SpanLink, TagSource,
+        },
         tracecontext::ot_sanitize,
-        DatadogCompositePropagator, ExtractResult, TracePropagationStyle,
+        DatadogCompositePropagator, InternalExtractResult, TracePropagationStyle,
     },
 };
 use opentelemetry::{
@@ -26,36 +29,48 @@ use crate::TraceRegistry;
 pub(crate) const TRACE_FLAG_DEFERRED: opentelemetry::TraceFlags =
     opentelemetry::TraceFlags::new(0x02);
 
-#[derive(Clone, Default, Debug)]
+static EMPTY_PROPAGATION_TAGS: LazyLock<Arc<PropagationTags>> =
+    LazyLock::new(|| Arc::new(PropagationTags::new()));
+
+#[derive(Clone, Debug)]
 pub struct DatadogExtractData {
     pub links: Vec<SpanLink>,
     pub origin: Option<String>,
-    pub internal_tags: HashMap<String, String>,
+    pub internal_tags: Arc<PropagationTags>,
     pub sampling: Sampling,
     pub ot: Option<String>,
 }
 
+impl Default for DatadogExtractData {
+    fn default() -> Self {
+        Self {
+            links: Vec::new(),
+            origin: None,
+            internal_tags: Arc::clone(&EMPTY_PROPAGATION_TAGS),
+            sampling: Sampling::default(),
+            ot: None,
+        }
+    }
+}
+
 impl DatadogExtractData {
     fn from_span_context(
-        SpanContext {
+        ExtractedSpanContext {
             origin,
-            tags,
+            mut tags,
             links,
             sampling,
             tracestate,
             ..
-        }: SpanContext,
+        }: ExtractedSpanContext,
     ) -> Self {
-        let internal_tags = tags
-            .iter()
-            .filter_map(|tag| {
-                if tag.0.starts_with("_dd.") {
-                    Some((tag.0.clone(), tag.1.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        tags.retain_dd_internal();
+
+        let internal_tags = if tags.is_empty() {
+            Arc::clone(&EMPTY_PROPAGATION_TAGS)
+        } else {
+            Arc::new(tags)
+        };
 
         DatadogExtractData {
             links,
@@ -122,7 +137,7 @@ impl DatadogPropagator {
         let trace_id = otel_span_context.trace_id().to_bytes();
         let trace_propagation_data = self.registry.get_trace_propagation_data(trace_id);
         let is_trace_registered = trace_propagation_data.is_some();
-        let mut propagation_data = trace_propagation_data.unwrap_or_default();
+        let propagation_data = trace_propagation_data.unwrap_or_default();
 
         // get Trace's sampling decision and if it is not present obtain it from otel's SpanContext
         // flags
@@ -153,33 +168,33 @@ impl DatadogPropagator {
 
         // If the trace is not registered yet, fall back to the `ot` value that was
         // extracted from the incoming context (if any).
-        let ot = match propagation_data.ot.take() {
-            Some(ot) => Some(ot),
-            None if !is_trace_registered => cx
-                .get::<DatadogExtractData>()
-                .and_then(|data| data.ot.clone()),
-            None => None,
-        };
-        let ot = ot.as_deref().and_then(ot_sanitize);
+        let raw_ot = propagation_data.ot.as_deref().or_else(|| {
+            if !is_trace_registered {
+                cx.get::<DatadogExtractData>()
+                    .and_then(|data| data.ot.as_deref())
+            } else {
+                None
+            }
+        });
+        let ot = raw_ot.and_then(ot_sanitize);
 
-        let tags = if let Some(propagation_tags) = &mut propagation_data.tags {
-            propagation_tags
-        } else {
-            &mut HashMap::new()
+        let tags = match propagation_data.tags.as_deref() {
+            Some(propagation_tags) => TagSource::Propagation(propagation_tags),
+            None => TagSource::Empty,
         };
 
-        let dd_span_context = &mut InjectSpanContext {
+        let dd_span_context = InternalInjectSpanContext {
             trace_id: u128::from_be_bytes(trace_id),
             span_id: u64::from_be_bytes(otel_span_context.span_id().to_bytes()),
             is_remote: otel_span_context.is_remote(),
             sampling,
             origin: propagation_data.origin.as_deref(),
             tags,
-            tracestate,
+            tracestate: tracestate.as_ref(),
             ot_member: ot.as_deref(),
         };
 
-        self.inner.inject(dd_span_context, &mut injector)
+        self.inner.inject_internal(&dd_span_context, &mut injector)
     }
 
     /// Extracts otel remote context delegating into [`DatadogCompositePropagator`]
@@ -193,11 +208,11 @@ impl DatadogPropagator {
         cx: &opentelemetry::Context,
         extractor: &dyn opentelemetry::propagation::Extractor,
     ) -> opentelemetry::Context {
-        let extracted = self.inner.extract(&extractor);
+        let extracted = self.inner.extract_internal(&extractor);
         let cx = match extracted {
-            ExtractResult::Continue(dd_span_context) => {
+            InternalExtractResult::Continue(mut dd_span_context) => {
                 let trace_flags = extract_trace_flags(&dd_span_context);
-                let trace_state = extract_trace_state_from_context(&dd_span_context);
+                let trace_state = extract_trace_state_from_context(&mut dd_span_context);
 
                 let otel_span_context = opentelemetry::trace::SpanContext::new(
                     opentelemetry::TraceId::from(dd_span_context.trace_id),
@@ -213,15 +228,15 @@ impl DatadogPropagator {
             // restart: start a new trace with a fresh trace ID and sampling decision. Incoming
             // context is referenced via a span link with reason=propagation_behavior_extract and
             // baggage is propagated.
-            ExtractResult::Restart(span_link) => cx.with_value(DatadogExtractData {
+            InternalExtractResult::Restart(span_link) => cx.with_value(DatadogExtractData {
                 links: vec![span_link],
                 origin: None,
-                internal_tags: HashMap::new(),
+                internal_tags: Arc::clone(&EMPTY_PROPAGATION_TAGS),
                 sampling: Sampling::default(),
                 ot: None,
             }),
-            ExtractResult::Passthrough => cx.clone(),
-            ExtractResult::Ignore => return cx.clone(),
+            InternalExtractResult::Passthrough => cx.clone(),
+            InternalExtractResult::Ignore => return cx.clone(),
         };
         // Propagate baggage for continue and restart modes
         if self.baggage_extract {
@@ -272,7 +287,7 @@ impl TextMapPropagator for DatadogPropagator {
     }
 }
 
-fn extract_trace_flags(sc: &SpanContext) -> opentelemetry::TraceFlags {
+fn extract_trace_flags(sc: &ExtractedSpanContext) -> opentelemetry::TraceFlags {
     match sc.sampling.priority {
         Some(priority) => {
             if priority.is_keep() {
@@ -285,12 +300,12 @@ fn extract_trace_flags(sc: &SpanContext) -> opentelemetry::TraceFlags {
     }
 }
 
-fn extract_trace_state_from_context(sc: &SpanContext) -> opentelemetry::trace::TraceState {
-    let tracestate = match &sc.tracestate {
-        Some(tracestate) => match &tracestate.additional_values {
-            Some(additional) => {
-                opentelemetry::trace::TraceState::from_key_value(additional.clone()).ok()
-            }
+fn extract_trace_state_from_context(
+    sc: &mut ExtractedSpanContext,
+) -> opentelemetry::trace::TraceState {
+    let tracestate = match &mut sc.tracestate {
+        Some(tracestate) => match tracestate.additional_values.take() {
+            Some(additional) => opentelemetry::trace::TraceState::from_key_value(additional).ok(),
             None => None,
         },
         None => None,
@@ -301,7 +316,12 @@ fn extract_trace_state_from_context(sc: &SpanContext) -> opentelemetry::trace::T
 
 #[cfg(test)]
 pub mod tests {
-    use std::{borrow::Cow, collections::HashMap, str::FromStr, sync::Arc};
+    use std::{
+        borrow::Cow,
+        collections::HashMap,
+        str::FromStr,
+        sync::{Arc, RwLock},
+    };
 
     use crate::core::{
         configuration::{Config, TracePropagationStyle},
@@ -311,18 +331,22 @@ pub mod tests {
     use opentelemetry::{
         baggage::BaggageExt,
         propagation::{Extractor, TextMapPropagator},
-        trace::{Span, SpanContext as OtelSpanContext, Status, TraceContextExt, TraceState},
+        trace::{
+            Span, SpanContext as OtelSpanContext, SpanKind, Status, TraceContextExt, TraceState,
+        },
         Context, KeyValue, SpanId, TraceFlags, TraceId,
     };
+    use opentelemetry_sdk::{trace::ShouldSample, Resource};
 
     use crate::propagation::{
-        context::Tracestate,
+        context::{CachedDatadogTags, ExtractedSpanContext, PropagationTags, Tracestate},
+        datadog::DATADOG_TAGS_KEY,
         tracecontext::{TRACEPARENT_KEY, TRACESTATE_KEY},
     };
 
     use crate::{
-        span_processor::TracePropagationData, text_map_propagator::DatadogExtractData,
-        TraceRegistry,
+        sampler::Sampler, span_processor::TracePropagationData,
+        text_map_propagator::DatadogExtractData, TraceRegistry,
     };
 
     use super::DatadogPropagator;
@@ -658,11 +682,12 @@ pub mod tests {
             let span_id = span_context.span_id().to_bytes();
 
             let mut origin = None;
-            let mut tags = HashMap::from([("_dd.p.dm".to_string(), "-0".to_string())]);
+            let mut tags = PropagationTags::new();
+            tags.insert(Cow::Borrowed("_dd.p.dm"), "-0".to_string());
 
             if trace_state.contains("dd=") {
                 origin = Some("rum".to_string());
-                tags.insert("_dd.p.pfoo".to_string(), "bar".to_string());
+                tags.insert(Cow::Borrowed("_dd.p.pfoo"), "bar".to_string());
             }
 
             // fake span register
@@ -675,7 +700,7 @@ pub mod tests {
                         priority: None,
                         mechanism: None,
                     },
-                    tags: Some(tags),
+                    tags: Some(Arc::new(tags)),
                     ot: None,
                     inherited_ot: false,
                 },
@@ -815,7 +840,11 @@ pub mod tests {
                     mechanism: Some(mechanism::DEFAULT),
                 },
                 origin: Some("rum".to_string()),
-                tags: Some(HashMap::from([("_dd.p.dm".to_string(), "-0".to_string())])),
+                tags: Some(Arc::new({
+                    let mut tags = PropagationTags::new();
+                    tags.insert(Cow::Borrowed("_dd.p.dm"), "-0".to_string());
+                    tags
+                })),
                 ot: Some("rv:65cd67504a538e;th:e6666666666666".to_string()),
                 // The rv was inherited from the extracted `ot` member of the upstream context.
                 inherited_ot: true,
@@ -1418,6 +1447,179 @@ pub mod tests {
         assert!(
             cx.get::<DatadogExtractData>().is_none(),
             "Restart with no headers must not attach DatadogExtractData"
+        );
+    }
+
+    #[test]
+    fn from_span_context_filters_internal_tags_and_preserves_cached_raw_tags() {
+        let mut tags = PropagationTags::new();
+        tags.insert(Cow::Borrowed("_dd.p.dm"), "-0".to_string());
+        tags.insert(Cow::Borrowed("_dd.p.tid"), "4bf92f3577b34da6".to_string());
+        tags.insert(Cow::Owned("_dd.p.custom".to_string()), "val".to_string());
+        tags.insert(
+            Cow::Borrowed("_dd.parent_id"),
+            "00f067aa0ba902b7".to_string(),
+        );
+        tags.insert(Cow::Borrowed("traceparent"), "00-abc-def-01".to_string());
+        tags.insert(Cow::Borrowed("tracestate"), "foo=bar".to_string());
+        tags.insert(Cow::Owned("user.id".to_string()), "42".to_string());
+        tags.set_cached_raw(CachedDatadogTags {
+            raw: "_dd.p.dm=-0,_dd.p.tid=4bf92f3577b34da6,_dd.p.custom=val".to_string(),
+            tid: Some(0x4bf9_2f35_77b3_4da6),
+            dm: Some(mechanism::DEFAULT),
+        });
+
+        let extracted = ExtractedSpanContext {
+            tags,
+            ..ExtractedSpanContext::default()
+        };
+
+        let data = DatadogExtractData::from_span_context(extracted);
+
+        assert_eq!(data.internal_tags.get("_dd.p.dm"), Some("-0"));
+        assert_eq!(
+            data.internal_tags.get("_dd.p.tid"),
+            Some("4bf92f3577b34da6")
+        );
+        assert_eq!(data.internal_tags.get("_dd.p.custom"), Some("val"));
+        assert_eq!(
+            data.internal_tags.get("_dd.parent_id"),
+            Some("00f067aa0ba902b7")
+        );
+        assert!(!data.internal_tags.contains_key("traceparent"));
+        assert!(!data.internal_tags.contains_key("tracestate"));
+        assert!(!data.internal_tags.contains_key("user.id"));
+        assert_eq!(
+            data.internal_tags
+                .cached_datadog_tags()
+                .map(|c| c.raw.as_str()),
+            Some("_dd.p.dm=-0,_dd.p.tid=4bf92f3577b34da6,_dd.p.custom=val")
+        );
+    }
+
+    #[test]
+    fn extract_inject_datadog_tags_verbatim_passthrough() {
+        let config = Arc::new(
+            Config::builder()
+                .set_trace_propagation_style(vec![TracePropagationStyle::Datadog])
+                .build(),
+        );
+        let registry = TraceRegistry::new(Arc::clone(&config));
+        let propagator = DatadogPropagator::new(Arc::clone(&config), registry.clone());
+        let sampler = Sampler::new(
+            config,
+            Arc::new(RwLock::new(Resource::builder_empty().build())),
+            Some(registry.clone()),
+        );
+
+        let raw_tags = "_dd.p.z_tag=last,_dd.p.a_tag=first,_dd.p.tid=4bf92f3577b34da6,_dd.p.dm=-1";
+        let incoming = HashMap::from([
+            (DATADOG_TRACE_ID_KEY.to_string(), "123456789".to_string()),
+            (DATADOG_PARENT_ID_KEY.to_string(), "987654321".to_string()),
+            ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+            (DATADOG_TAGS_KEY.to_string(), raw_tags.to_string()),
+        ]);
+
+        let extracted_cx = propagator.extract(&incoming);
+        let extract_data = extracted_cx
+            .get::<DatadogExtractData>()
+            .expect("DatadogExtractData should be attached");
+        assert_eq!(
+            extract_data
+                .internal_tags
+                .cached_datadog_tags()
+                .map(|c| c.raw.as_str()),
+            Some(raw_tags)
+        );
+
+        let trace_id = extracted_cx.span().span_context().trace_id();
+        sampler.should_sample(
+            Some(&extracted_cx),
+            trace_id,
+            "handler",
+            &SpanKind::Server,
+            &[],
+            &[],
+        );
+
+        for _ in 0..2 {
+            let mut outgoing = HashMap::new();
+            propagator.inject_context(&extracted_cx, &mut outgoing);
+            assert_eq!(
+                outgoing.get(DATADOG_TAGS_KEY).map(String::as_str),
+                Some(raw_tags),
+                "unchanged x-datadog-tags must be injected verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_inject_datadog_tags_invalidated_on_sampling_decision_mutation() {
+        let config = Arc::new(
+            Config::builder()
+                .set_trace_propagation_style(vec![TracePropagationStyle::Datadog])
+                .build(),
+        );
+        let registry = TraceRegistry::new(Arc::clone(&config));
+        let propagator = DatadogPropagator::new(Arc::clone(&config), registry.clone());
+        let sampler = Sampler::new(
+            config,
+            Arc::new(RwLock::new(Resource::builder_empty().build())),
+            Some(registry.clone()),
+        );
+
+        let raw_tags = "_dd.p.z_tag=last,_dd.p.tid=4bf92f3577b34da6,_dd.p.dm=-1";
+        let incoming = HashMap::from([
+            (DATADOG_TRACE_ID_KEY.to_string(), "123456789".to_string()),
+            (DATADOG_PARENT_ID_KEY.to_string(), "987654321".to_string()),
+            ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+            (DATADOG_TAGS_KEY.to_string(), raw_tags.to_string()),
+        ]);
+
+        let extracted_cx = propagator.extract(&incoming);
+        let trace_id = extracted_cx.span().span_context().trace_id();
+        sampler.should_sample(
+            Some(&extracted_cx),
+            trace_id,
+            "handler",
+            &SpanKind::Server,
+            &[],
+            &[],
+        );
+
+        // Mutating sampling decision updates `_dd.p.dm` and must invalidate the cached raw header.
+        registry.set_sampling_decision(
+            trace_id.to_bytes(),
+            SamplingDecision {
+                priority: Some(priority::USER_KEEP),
+                mechanism: Some(mechanism::MANUAL),
+            },
+        );
+
+        let stored = registry
+            .get_trace_propagation_data(trace_id.to_bytes())
+            .expect("trace must be registered");
+        assert!(
+            stored
+                .tags
+                .as_ref()
+                .and_then(|t| t.cached_datadog_tags())
+                .is_none(),
+            "mutating `_dd.p.dm` must invalidate the cached raw x-datadog-tags header"
+        );
+
+        let mut outgoing = HashMap::new();
+        propagator.inject_context(&extracted_cx, &mut outgoing);
+        let injected_tags = outgoing
+            .get(DATADOG_TAGS_KEY)
+            .expect("x-datadog-tags must still be injected after rebuild");
+        assert_eq_unordered!(
+            injected_tags.split(',').collect::<Vec<_>>(),
+            vec![
+                "_dd.p.z_tag=last",
+                "_dd.p.tid=4bf92f3577b34da6",
+                "_dd.p.dm=-4",
+            ]
         );
     }
 }
