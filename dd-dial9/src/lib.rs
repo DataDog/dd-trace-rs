@@ -20,6 +20,8 @@ mod debug_archive;
 #[allow(dead_code)]
 mod export;
 #[allow(dead_code)]
+mod sink;
+#[allow(dead_code)]
 mod stack_curation;
 #[allow(dead_code)]
 mod symbolize;
