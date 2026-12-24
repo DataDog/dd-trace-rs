@@ -341,7 +341,7 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
 
     /// The values set by the configuration sources and in code, by decreasing priority:
     /// code > fleet_stable_config > env_var > local_stable_config
-    fn set_values(&self) -> [(ConfigSourceOrigin, Option<&T>); 4] {
+    fn values_by_priority(&self) -> [(ConfigSourceOrigin, Option<&T>); 4] {
         [
             (ConfigSourceOrigin::Code, self.code_value.as_ref()),
             (
@@ -359,7 +359,7 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
     /// Gets the current value based on priority:
     /// code > fleet_stable_config > env_var > local_stable_config > default
     fn value(&self) -> &T {
-        self.set_values()
+        self.values_by_priority()
             .into_iter()
             .find_map(|(_, value)| value)
             .unwrap_or(&self.default_value)
@@ -367,17 +367,17 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
 
     /// Gets the source of the current value
     fn source(&self) -> ConfigSourceOrigin {
-        self.set_values()
+        self.values_by_priority()
             .into_iter()
             .find_map(|(origin, value)| value.map(|_| origin))
             .unwrap_or(ConfigSourceOrigin::Default)
     }
 
     /// The value set by the configuration sources, ignoring the code value
-    fn source_value(&self) -> Option<&T> {
-        self.set_values()
+    fn value_from_sources(&self) -> Option<&T> {
+        self.values_by_priority()
             .into_iter()
-            .skip(1)
+            .filter(|(origin, _)| *origin != ConfigSourceOrigin::Code)
             .find_map(|(_, value)| value)
     }
 
@@ -415,7 +415,7 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
             ));
         }
         // By increasing seq_id
-        for (origin, value) in self.set_values().into_iter().rev() {
+        for (origin, value) in self.values_by_priority().into_iter().rev() {
             if let Some(value) = value {
                 configurations.push(configuration(value, origin));
             }
@@ -2982,7 +2982,7 @@ impl ConfigBuilder {
         let mut merged = self
             .config
             .otel_resource_attributes
-            .source_value()
+            .value_from_sources()
             .cloned()
             .unwrap_or_default();
         for (key, value) in attributes {
