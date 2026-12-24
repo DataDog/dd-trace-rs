@@ -65,7 +65,7 @@ libdd-telemetry = { workspace = true }
 libdd-types = { workspace = true }
 libdd-host-identity = { workspace = true }
 libdd-tinybytes = { workspace = true }
-libdd-sampling = { workspace = true }
+libdd-sampling = { workspace = true, features = ["v04_span"] }
 libdd-shared-runtime = { workspace = true }
 libdd-remote-config = { workspace = true }
 libdd-heap-allocator = { workspace = true, optional = true }
