@@ -675,7 +675,9 @@ name = "datadog-telemetry-api"
 version = "0.7.0"
 dependencies = [
  "arc-swap",
+ "libc",
  "opentelemetry",
+ "opentelemetry_sdk",
 ]
 
 [[package]]

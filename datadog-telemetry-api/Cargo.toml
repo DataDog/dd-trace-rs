@@ -16,3 +16,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 arc-swap = "1.9.3"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true }

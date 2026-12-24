@@ -34,6 +34,8 @@
 
 #![deny(missing_docs)]
 
+pub mod test_context;
+
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -61,6 +63,16 @@ pub trait DatadogTelemetryApi {
         span: &opentelemetry::trace::SpanContext,
         decision: SamplingDecision,
     );
+
+    /// Decorates a `dd-test-rs` remote parent [`opentelemetry::Context`] with tracer-specific
+    /// propagation metadata (such as `_dd.origin = "ciapp-test"` and `AUTO_KEEP` sampling
+    /// priority) when a Datadog tracer is installed.
+    ///
+    /// The default implementation returns `cx` unchanged, so stock OpenTelemetry SDK users and
+    /// custom implementations continue to work without changes.
+    fn decorate_test_context(&self, cx: opentelemetry::Context) -> opentelemetry::Context {
+        cx
+    }
 }
 
 static DATADOG_TELEMETRY: ArcSwapOption<Box<dyn DatadogTelemetryApi + Sync + Send>> =
@@ -84,6 +96,14 @@ pub fn set_sampling_decision(span: &opentelemetry::trace::SpanContext, decision:
         return;
     };
     setter.set_sampling_decision(span, decision);
+}
+
+pub(crate) fn decorate_test_context(cx: opentelemetry::Context) -> opentelemetry::Context {
+    let api = DATADOG_TELEMETRY.load();
+    match api.as_deref() {
+        Some(api) => api.decorate_test_context(cx),
+        None => cx,
+    }
 }
 
 #[cfg(test)]
