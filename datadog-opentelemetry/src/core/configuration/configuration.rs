@@ -288,6 +288,8 @@ trait ValueSourceUpdater {
     fn name(&self) -> SupportedConfigurations;
     /// Updates the configuration value while recording its source origin.
     fn set_value_source(&mut self, value: Self::Value, source: ConfigSourceOrigin);
+    /// Records the id of the fleet stable configuration that set the value.
+    fn set_fleet_config_id(&mut self, config_id: Option<String>);
 }
 
 /// Configuration item that tracks the value of a setting and where it came from
@@ -296,8 +298,11 @@ trait ValueSourceUpdater {
 struct ConfigItem<T: ConfigurationValueProvider> {
     name: SupportedConfigurations,
     default_value: T,
+    local_stable_value: Option<T>,
     env_value: Option<T>,
+    fleet_stable_value: Option<T>,
     code_value: Option<T>,
+    /// The id of the fleet stable configuration that set `fleet_stable_value`
     config_id: Option<String>,
 }
 
@@ -306,7 +311,9 @@ impl<T: Clone + ConfigurationValueProvider> Clone for ConfigItem<T> {
         Self {
             name: self.name,
             default_value: self.default_value.clone(),
+            local_stable_value: self.local_stable_value.clone(),
             env_value: self.env_value.clone(),
+            fleet_stable_value: self.fleet_stable_value.clone(),
             code_value: self.code_value.clone(),
             config_id: self.config_id.clone(),
         }
@@ -319,7 +326,9 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
         Self {
             name,
             default_value: default,
+            local_stable_value: None,
             env_value: None,
+            fleet_stable_value: None,
             code_value: None,
             config_id: None,
         }
@@ -330,24 +339,46 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
         self.code_value = Some(value);
     }
 
+    /// The values set by the configuration sources and in code, by decreasing priority:
+    /// code > fleet_stable_config > env_var > local_stable_config
+    fn set_values(&self) -> [(ConfigSourceOrigin, Option<&T>); 4] {
+        [
+            (ConfigSourceOrigin::Code, self.code_value.as_ref()),
+            (
+                ConfigSourceOrigin::FleetStableConfig,
+                self.fleet_stable_value.as_ref(),
+            ),
+            (ConfigSourceOrigin::EnvVar, self.env_value.as_ref()),
+            (
+                ConfigSourceOrigin::LocalStableConfig,
+                self.local_stable_value.as_ref(),
+            ),
+        ]
+    }
+
     /// Gets the current value based on priority:
-    /// code > env_var > default
+    /// code > fleet_stable_config > env_var > local_stable_config > default
     fn value(&self) -> &T {
-        self.code_value
-            .as_ref()
-            .or(self.env_value.as_ref())
+        self.set_values()
+            .into_iter()
+            .find_map(|(_, value)| value)
             .unwrap_or(&self.default_value)
     }
 
     /// Gets the source of the current value
     fn source(&self) -> ConfigSourceOrigin {
-        if self.code_value.is_some() {
-            ConfigSourceOrigin::Code
-        } else if self.env_value.is_some() {
-            ConfigSourceOrigin::EnvVar
-        } else {
-            ConfigSourceOrigin::Default
-        }
+        self.set_values()
+            .into_iter()
+            .find_map(|(origin, value)| value.map(|_| origin))
+            .unwrap_or(ConfigSourceOrigin::Default)
+    }
+
+    /// The value set by the configuration sources, ignoring the code value
+    fn source_value(&self) -> Option<&T> {
+        self.set_values()
+            .into_iter()
+            .skip(1)
+            .find_map(|(_, value)| value)
     }
 
     fn is_default_value(&self) -> bool {
@@ -361,40 +392,33 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
 
     fn build_configurations_list(&self, calculated_value: Option<&T>) -> Vec<Configuration> {
         let mut configurations = Vec::new();
-        // Always include the default value
-        configurations.push(Configuration {
+        let configuration = |value: &T, origin: ConfigSourceOrigin| Configuration {
             name: self.name.as_str().to_string(),
-            value: self.default_value.get_configuration_value(),
-            origin: ConfigSourceOrigin::Default.into(),
-            config_id: self.config_id.clone(),
-            seq_id: Some(ConfigSourceOrigin::Default as u64),
-        });
+            value: value.get_configuration_value(),
+            origin: origin.into(),
+            config_id: if origin == ConfigSourceOrigin::FleetStableConfig {
+                self.config_id.clone()
+            } else {
+                None
+            },
+            seq_id: Some(origin as u64),
+        };
+        // Always include the default value
+        configurations.push(configuration(
+            &self.default_value,
+            ConfigSourceOrigin::Default,
+        ));
         if let Some(calculated_value) = calculated_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: calculated_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::Calculated.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::Calculated as u64),
-            });
+            configurations.push(configuration(
+                calculated_value,
+                ConfigSourceOrigin::Calculated,
+            ));
         }
-        if let Some(ref env_value) = self.env_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: env_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::EnvVar.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::EnvVar as u64),
-            });
-        }
-        if let Some(ref code_value) = self.code_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: code_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::Code.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::Code as u64),
-            });
+        // By increasing seq_id
+        for (origin, value) in self.set_values().into_iter().rev() {
+            if let Some(value) = value {
+                configurations.push(configuration(value, origin));
+            }
         }
         configurations
     }
@@ -424,7 +448,9 @@ impl<T: ConfigurationValueProvider> ValueSourceUpdater for ConfigItem<T> {
     fn set_value_source(&mut self, value: T, source: ConfigSourceOrigin) {
         match source {
             ConfigSourceOrigin::Code => self.code_value = Some(value),
+            ConfigSourceOrigin::FleetStableConfig => self.fleet_stable_value = Some(value),
             ConfigSourceOrigin::EnvVar => self.env_value = Some(value),
+            ConfigSourceOrigin::LocalStableConfig => self.local_stable_value = Some(value),
             ConfigSourceOrigin::Calculated => {
                 dd_warn!("Cannot set a calculated value");
             }
@@ -435,6 +461,10 @@ impl<T: ConfigurationValueProvider> ValueSourceUpdater for ConfigItem<T> {
                 dd_warn!("Cannot set default value after initialization");
             }
         }
+    }
+
+    fn set_fleet_config_id(&mut self, config_id: Option<String>) {
+        self.config_id = config_id;
     }
 }
 /// Configuration item that tracks the value of a setting and where it came from
@@ -593,6 +623,10 @@ impl<T: Clone + ConfigurationValueProvider + Deref> ValueSourceUpdater
             self.config_item.set_value_source(value, source);
         }
     }
+
+    fn set_fleet_config_id(&mut self, config_id: Option<String>) {
+        self.config_item.set_fleet_config_id(config_id);
+    }
 }
 
 struct ConfigItemSourceUpdater<'a> {
@@ -620,6 +654,9 @@ impl ConfigItemSourceUpdater<'_> {
 
         if let Some(ConfigKey { value, origin }) = result.value {
             item.set_value_source(transform(value), origin);
+            if origin == ConfigSourceOrigin::FleetStableConfig {
+                item.set_fleet_config_id(self.sources.config_id(origin));
+            }
         }
         item
     }
@@ -1522,17 +1559,15 @@ impl Config {
         let parsed_sampling_rules_config = sources
             .get_parse::<ParsedSamplingRules>(SupportedConfigurations::DD_TRACE_SAMPLING_RULES);
 
-        let mut sampling_rules_item = ConfigItemWithOverride::new_rc(
-            parsed_sampling_rules_config.name,
-            ParsedSamplingRules::default(), // default is empty rules
-        );
-
-        // Set env value if it was parsed from environment
-        if let Some(rules) = parsed_sampling_rules_config.value {
-            sampling_rules_item.set_value_source(rules.value, rules.origin);
-        }
-
         let cisu = ConfigItemSourceUpdater { sources };
+        let sampling_rules_item = cisu.apply_result(
+            ConfigItemWithOverride::new_rc(
+                parsed_sampling_rules_config.name,
+                ParsedSamplingRules::default(), // default is empty rules
+            ),
+            parsed_sampling_rules_config,
+            |rules| rules,
+        );
         let otel_sdk_disabled =
             cisu.update_parse_custom::<OtelBooleanFlag, _>(default.otel_sdk_disabled);
 
@@ -2947,8 +2982,8 @@ impl ConfigBuilder {
         let mut merged = self
             .config
             .otel_resource_attributes
-            .env_value
-            .clone()
+            .source_value()
+            .cloned()
             .unwrap_or_default();
         for (key, value) in attributes {
             if merged.iter().any(|(k, _)| *k == key) {
@@ -3652,8 +3687,11 @@ mod tests {
     use super::Config;
     use super::*;
     use crate::core::configuration::query_string_obfuscation::DEFAULT_QUERY_STRING_PATTERN;
-    use crate::core::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
+    use crate::core::configuration::sources::{
+        CompositeSource, ConfigSourceOrigin, HashMapSource, StableConfigSource,
+    };
     use crate::propagation::config::{get_extractors, get_injectors};
+    use libdd_library_config::{LibraryConfig, LibraryConfigSource};
 
     #[test]
     fn test_trace_startup_logs() {
@@ -5371,6 +5409,143 @@ mod tests {
         let config = builder.build();
         assert!(!config.metrics_otel_enabled());
         assert!(!config.logs_otel_enabled());
+    }
+
+    /// The default sources, with the given stable configurations and environment
+    fn stable_config_sources(
+        local: &[(&str, &str)],
+        env: &[(&str, &str)],
+        fleet: &[(&str, &str)],
+    ) -> CompositeSource {
+        let library_configs = |configs: &[(&str, &str)], source| {
+            configs
+                .iter()
+                .map(move |(name, value)| LibraryConfig {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                    source,
+                    config_id: (source == LibraryConfigSource::FleetStableConfig)
+                        .then(|| "fleet-id".to_owned()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (local, fleet) = StableConfigSource::from_configs(
+            library_configs(local, LibraryConfigSource::LocalStableConfig)
+                .into_iter()
+                .chain(library_configs(
+                    fleet,
+                    LibraryConfigSource::FleetStableConfig,
+                ))
+                .collect(),
+        );
+        CompositeSource::with_stable_config(
+            local,
+            HashMapSource::from_iter(env.iter().copied(), ConfigSourceOrigin::EnvVar),
+            fleet,
+        )
+    }
+
+    #[test]
+    fn test_stable_config_values() {
+        let sources = stable_config_sources(
+            &[("DD_VERSION", "local"), ("DD_SERVICE", "local-service")],
+            &[("DD_ENV", "env"), ("DD_VERSION", "env")],
+            &[("DD_ENV", "fleet")],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(config.env(), Some("fleet"));
+        assert_eq!(config.version(), Some("env"));
+        assert_eq!(&*config.service(), "local-service");
+
+        // Code wins over the fleet stable configuration
+        let mut builder = Config::builder_with_sources(&sources);
+        builder.set_env("code".to_owned());
+        assert_eq!(builder.build().env(), Some("code"));
+    }
+
+    #[test]
+    fn test_stable_config_telemetry() {
+        let sources =
+            stable_config_sources(&[("DD_VERSION", "local")], &[], &[("DD_ENV", "fleet")]);
+        let config = Config::builder_with_sources(&sources).build();
+        let reported = |configurations: Vec<Configuration>| {
+            configurations
+                .into_iter()
+                .map(|c| (c.value, c.origin, c.config_id, c.seq_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reported(config.env.get_all_configurations()),
+            [
+                (None, ConfigurationOrigin::Default, None, Some(1)),
+                (
+                    Some("fleet".to_owned()),
+                    ConfigurationOrigin::FleetStableConfig,
+                    Some("fleet-id".to_owned()),
+                    Some(5)
+                ),
+            ]
+        );
+        assert_eq!(
+            reported(config.version.get_all_configurations()),
+            [
+                (None, ConfigurationOrigin::Default, None, Some(1)),
+                (
+                    Some("local".to_owned()),
+                    ConfigurationOrigin::LocalStableConfig,
+                    None,
+                    Some(3)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_stable_config_sampling_rules_telemetry() {
+        let sources = stable_config_sources(
+            &[],
+            &[],
+            &[("DD_TRACE_SAMPLING_RULES", r#"[{"sample_rate":0.5}]"#)],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        let fleet = config
+            .trace_sampling_rules
+            .get_all_configurations()
+            .into_iter()
+            .find(|c| c.origin == ConfigurationOrigin::FleetStableConfig)
+            .unwrap();
+        assert_eq!(fleet.config_id.as_deref(), Some("fleet-id"));
+    }
+
+    #[test]
+    fn test_config_item_precedence() {
+        let mut item = ConfigItem::new(SupportedConfigurations::DD_ENV, None::<String>);
+        let mut expected = vec![(None, ConfigurationOrigin::Default)];
+        for (origin, telemetry_origin) in [
+            (
+                ConfigSourceOrigin::LocalStableConfig,
+                ConfigurationOrigin::LocalStableConfig,
+            ),
+            (ConfigSourceOrigin::EnvVar, ConfigurationOrigin::EnvVar),
+            (
+                ConfigSourceOrigin::FleetStableConfig,
+                ConfigurationOrigin::FleetStableConfig,
+            ),
+            (ConfigSourceOrigin::Code, ConfigurationOrigin::Code),
+        ] {
+            let value = format!("{origin:?}");
+            item.set_value_source(Some(value.clone()), origin);
+            // Each origin wins over the previous ones
+            assert_eq!(item.value().as_deref(), Some(value.as_str()));
+            assert_eq!(item.source(), origin);
+            expected.push((Some(value), telemetry_origin));
+            let reported: Vec<_> = item
+                .get_all_configurations()
+                .into_iter()
+                .map(|c| (c.value, c.origin))
+                .collect();
+            assert_eq!(reported, expected, "by increasing seq_id");
+        }
     }
 
     #[test]
