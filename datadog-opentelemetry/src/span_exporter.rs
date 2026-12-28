@@ -387,7 +387,7 @@ fn build_trace_exporter(
                 OtlpProtocol::HttpJson => LibddOtlpProtocol::HttpJson,
             })
             .set_otlp_headers(traces::headers(config))
-            .set_connection_timeout(Some(traces::timeout(config).as_millis() as u64))
+            .set_connection_timeout(Some(otlp_connection_timeout_ms(traces::timeout(config))))
             .set_otlp_instrumentation_scope("dd-trace-rs", config.tracer_version());
     } else if config.trace_stats_computation_enabled() {
         builder.enable_stats(Duration::from_secs(10));
@@ -489,9 +489,21 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
             self.config.add_extra_services(services);
 
             let result = if !dd_trace_chunks.is_empty() {
-                self.trace_exporter
-                    .send_trace_chunks_async(span_pool.wrap_chunks(dd_trace_chunks))
-                    .await
+                let send = self
+                    .trace_exporter
+                    .send_trace_chunks_async(span_pool.wrap_chunks(dd_trace_chunks));
+                match otlp_batch_timeout(&self.config) {
+                    Some(timeout) => {
+                        tokio::time::timeout(timeout, send)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(TraceExporterError::Io(std::io::Error::from(
+                                    std::io::ErrorKind::TimedOut,
+                                )))
+                            })
+                    }
+                    None => send.await,
+                }
             } else {
                 Ok(AgentResponse::Unchanged)
             };
@@ -518,6 +530,23 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
                 .await
         })
     }
+}
+
+/// An OTLP timeout of 0 means no limit; `set_connection_timeout` would turn it into an immediate
+/// deadline, so it is replaced by the largest 32-bit millisecond value.
+fn otlp_connection_timeout_ms(timeout: Duration) -> u64 {
+    if timeout.is_zero() {
+        return u64::from(u32::MAX);
+    }
+    timeout.as_millis() as u64
+}
+
+/// The deadline for a whole OTLP batch export, retries and backoff included: the exporter applies
+/// the connection timeout to each attempt. `None` when OTLP is off or the timeout is unlimited.
+fn otlp_batch_timeout(config: &Config) -> Option<Duration> {
+    traces::enabled(config)
+        .then(|| traces::timeout(config))
+        .filter(|timeout| !timeout.is_zero())
 }
 
 #[track_caller]

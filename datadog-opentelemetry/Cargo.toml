@@ -41,7 +41,7 @@ anyhow = "1.0.97"
 async-trait = "0.1"
 rustc_version_runtime = "0.3.0"
 hyper = { version = "1.6", features = ["client", "http1"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 uuid = { version = "1.11.0", features = ["v4"] }
 getrandom = { version = "0.4", default-features = false }
 arc-swap = "1.7.1"

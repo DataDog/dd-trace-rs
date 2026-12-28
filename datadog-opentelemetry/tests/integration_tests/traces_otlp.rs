@@ -43,6 +43,11 @@ struct MockCollector {
 
 impl MockCollector {
     async fn start() -> Self {
+        Self::start_with_response_delay(Duration::ZERO).await
+    }
+
+    /// Like [`MockCollector::start`], but answers each request after `response_delay`.
+    async fn start_with_response_delay(response_delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind mock collector");
@@ -57,7 +62,7 @@ impl MockCollector {
                 };
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, tx).await;
+                    let _ = handle_connection(stream, tx, response_delay).await;
                 });
             }
         });
@@ -112,6 +117,7 @@ impl MockCollector {
 async fn handle_connection(
     mut stream: tokio::net::TcpStream,
     tx: mpsc::UnboundedSender<CapturedRequest>,
+    response_delay: Duration,
 ) -> std::io::Result<()> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -176,6 +182,7 @@ async fn handle_connection(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response_body.len()
     );
+    tokio::time::sleep(response_delay).await;
     stream.write_all(response.as_bytes()).await?;
     stream.write_all(&response_body).await?;
     stream.flush().await?;
@@ -395,5 +402,82 @@ async fn test_traces_exporter_none_does_not_export() {
             .iter()
             .any(|p| p.contains("/v1/traces") || p.contains("/v0.4/traces")),
         "no trace export expected with exporter `none`, but received: {paths:?}"
+    );
+}
+
+/// An OTLP timeout of 0 means no limit: a slow collector is waited for, with a single request,
+/// instead of every attempt timing out at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zero_timeout_is_unlimited() {
+    const RESPONSE_DELAY: Duration = Duration::from_millis(300);
+
+    let agent = MockCollector::start().await;
+    let mut slow_collector = MockCollector::start_with_response_delay(RESPONSE_DELAY).await;
+
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-zero-timeout-svc".to_string())
+        .set_trace_agent_url(agent.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", slow_collector.base_url))
+        .set_otlp_traces_protocol("http/protobuf".to_string())
+        .set_otlp_traces_timeout(0);
+
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
+
+    let trace_requests = slow_collector
+        .drain_paths()
+        .await
+        .into_iter()
+        .filter(|path| path.contains("/v1/traces"))
+        .count();
+    assert_eq!(
+        trace_requests, 1,
+        "the export should complete in one request against a slow collector"
+    );
+}
+
+/// A server that accepts connections and never answers.
+async fn start_stalled_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind stalled server");
+    let addr = listener.local_addr().expect("failed to read local addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// The OTLP timeout bounds the whole batch export, not each of its retry attempts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_otlp_timeout_bounds_the_whole_batch_export() {
+    const TIMEOUT: Duration = Duration::from_millis(400);
+    const MAX_ATTEMPTS: u32 = 5;
+
+    let agent = MockCollector::start().await;
+    let stalled_endpoint = start_stalled_server().await;
+
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-batch-timeout-svc".to_string())
+        .set_trace_agent_url(agent.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{stalled_endpoint}/v1/traces"))
+        .set_otlp_traces_protocol("http/protobuf".to_string())
+        .set_otlp_traces_timeout(TIMEOUT.as_millis() as u32);
+
+    let started = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < TIMEOUT * MAX_ATTEMPTS,
+        "the export took {elapsed:?}, longer than one timeout budget per attempt would allow"
     );
 }
