@@ -198,6 +198,7 @@ fn apply_otel_sdk_disabled_to_tracing(
 ) -> ConfigItemWithOverride<TracingEnabled> {
     if *otel_sdk_disabled.value() && enabled.source() == ConfigSourceOrigin::Default {
         enabled.set_value_source(TracingEnabled(false), otel_sdk_disabled.source());
+        enabled.set_fleet_config_id(otel_sdk_disabled.config_id.clone());
     }
     enabled
 }
@@ -5592,6 +5593,20 @@ mod tests {
         let config = Config::builder_with_sources(&sources).build();
         let fleet = config
             .trace_sampling_rules
+            .get_all_configurations()
+            .into_iter()
+            .find(|c| c.origin == ConfigurationOrigin::FleetStableConfig)
+            .unwrap();
+        assert_eq!(fleet.config_id.as_deref(), Some("fleet-id"));
+    }
+
+    #[test]
+    fn test_stable_config_otel_sdk_disabled_telemetry() {
+        let sources = stable_config_sources(&[], &[], &[("OTEL_SDK_DISABLED", "true")]);
+        let config = Config::builder_with_sources(&sources).build();
+        assert!(!config.enabled());
+        let fleet = config
+            .enabled
             .get_all_configurations()
             .into_iter()
             .find(|c| c.origin == ConfigurationOrigin::FleetStableConfig)
