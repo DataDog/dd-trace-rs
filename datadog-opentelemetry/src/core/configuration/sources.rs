@@ -185,13 +185,29 @@ impl CompositeSource {
         &self,
         name: SupportedConfigurations,
     ) -> CompositeConfigSourceValues<T::Parsed> {
+        self.get_parse_all_skipping::<T>(name, false)
+    }
+
+    /// Like [`Self::get_parse_all`], but a blank value is treated as missing
+    pub fn get_parse_all_non_blank<T: ConfigParser>(
+        &self,
+        name: SupportedConfigurations,
+    ) -> CompositeConfigSourceValues<T::Parsed> {
+        self.get_parse_all_skipping::<T>(name, true)
+    }
+
+    fn get_parse_all_skipping<T: ConfigParser>(
+        &self,
+        name: SupportedConfigurations,
+        skip_blank: bool,
+    ) -> CompositeConfigSourceValues<T::Parsed> {
         let mut all = CompositeConfigSourceValues {
             values: Vec::new(),
             errors: Vec::new(),
             overridden_errors: Vec::new(),
         };
         for s in &self.sources {
-            match Self::get_from_source::<T>(s.as_ref(), name) {
+            match Self::get_from_source::<T>(s.as_ref(), name, skip_blank) {
                 Ok(value) => all.values.push(ConfigKey {
                     value,
                     origin: s.origin(),
@@ -248,7 +264,7 @@ impl CompositeSource {
             .iter()
             .filter_map(|s| {
                 keys.iter()
-                    .filter_map(|&key| Self::get_from_source::<String>(s.as_ref(), key).ok())
+                    .filter_map(|&key| Self::get_from_source::<String>(s.as_ref(), key, false).ok())
                     .find(|value| !value.is_empty())
                     .map(|value| ConfigKey {
                         value,
@@ -263,12 +279,17 @@ impl CompositeSource {
         }
     }
 
-    /// The value of `name` in one source, from its own key or else from one of its aliases
+    /// The value of `name` in one source, from its own key or else from one of its aliases. With
+    /// `skip_blank`, a blank value is treated as missing.
     fn get_from_source<T: ConfigParser>(
         source: &dyn ConfigurationSource,
         name: SupportedConfigurations,
+        skip_blank: bool,
     ) -> ConfigSourceResult<T::Parsed> {
         let parse = |value: String| {
+            if skip_blank && value.trim().is_empty() {
+                return Err(ConfigSourceError::Missing);
+            }
             T::parse(&value).map_err(|e| ConfigSourceError::FailedParsing {
                 desired_type: std::any::type_name::<T::Parsed>(),
                 error: Cow::Owned(e.to_string()),
@@ -558,6 +579,35 @@ mod tests {
                 }],
             }
         )
+    }
+
+    #[test]
+    fn test_composite_parse_all_non_blank() {
+        // A blank value is skipped without a parse error, an invalid one is reported
+        let mut source = CompositeSource::new();
+        for (value, origin) in [
+            (" ", ConfigSourceOrigin::FleetStableConfig),
+            ("foo", ConfigSourceOrigin::EnvVar),
+            ("true", ConfigSourceOrigin::LocalStableConfig),
+        ] {
+            source.add_source(HashMapSource::from_iter(
+                [("DD_TRACE_ENABLED", value)],
+                origin,
+            ));
+        }
+        let result = source
+            .get_parse_all_non_blank::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
+        assert_eq!(
+            result.values,
+            vec![ConfigKey {
+                value: true,
+                origin: ConfigSourceOrigin::LocalStableConfig,
+            }]
+        );
+        assert_eq!(
+            result.errors.iter().map(|e| e.origin).collect::<Vec<_>>(),
+            vec![ConfigSourceOrigin::EnvVar]
+        );
     }
 
     #[test]

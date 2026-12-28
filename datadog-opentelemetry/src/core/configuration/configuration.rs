@@ -155,6 +155,33 @@ fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporalit
     }
 }
 
+/// Parses an OTLP protocol. An invalid protocol fails to parse, so a lower-precedence source is
+/// used instead.
+struct OtlpProtocolParser;
+
+impl ConfigParser for OtlpProtocolParser {
+    type Parsed = OtlpProtocol;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<OtlpProtocol, String> {
+        cfg.parse()
+    }
+}
+
+/// Parses a metrics temporality preference. An invalid preference fails to parse, so a
+/// lower-precedence source is used instead.
+struct TemporalityPreference;
+
+impl ConfigParser for TemporalityPreference {
+    type Parsed = opentelemetry_sdk::metrics::Temporality;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<Self::Parsed, String> {
+        parse_temporality(cfg.to_owned())
+            .ok_or_else(|| format!("Invalid metrics temporality preference: {}", cfg.trim()))
+    }
+}
+
 /// Validates a global trace sample rate (`DD_TRACE_SAMPLE_RATE`). Returns
 /// `Some(rate)` only for finite values in `[0.0, 1.0]`; logs and returns `None`
 /// otherwise so the rate is treated as unset rather than installed as a
@@ -772,6 +799,18 @@ impl ConfigItemSourceUpdater<'_> {
             .sources
             .get_all_non_empty_with_fallback(default.name(), fallback);
         self.apply_result(default, result, transform)
+    }
+
+    /// Updates an OTLP protocol ConfigItem. A blank or invalid protocol doesn't hide the protocol
+    /// of a lower-precedence source.
+    fn update_otlp_protocol<ConfigItemType>(&self, default: ConfigItemType) -> ConfigItemType
+    where
+        ConfigItemType: ValueSourceUpdater<Value = Option<OtlpProtocol>>,
+    {
+        let result = self
+            .sources
+            .get_parse_all_non_blank::<OtlpProtocolParser>(default.name());
+        self.apply_result(default, result, Some)
     }
 
     /// Updates a ConfigItem from sources with parsed value and transformation
@@ -1609,10 +1648,11 @@ impl Config {
             otel_resource_attributes: cisu
                 .update_parse_custom::<OtelResourceAttributes, _>(default.otel_resource_attributes),
             otel_metrics_exporter: cisu.update_string(default.otel_metrics_exporter, Cow::Owned),
-            otel_metrics_temporality_preference: cisu.update_string(
-                default.otel_metrics_temporality_preference,
-                parse_temporality,
-            ),
+            otel_metrics_temporality_preference: cisu
+                .update_parsed_with_transform::<TemporalityPreference, _>(
+                    default.otel_metrics_temporality_preference,
+                    Some,
+                ),
             agent_host: cisu.update_string(default.agent_host, Cow::Owned),
             trace_agent_port: cisu.update_parsed(default.trace_agent_port),
             trace_agent_url: cisu.update_non_empty_string(default.trace_agent_url, Cow::Owned),
@@ -1736,10 +1776,9 @@ impl Config {
             otlp_metrics_endpoint: cisu.update_string(default.otlp_metrics_endpoint, Cow::Owned),
             otlp_endpoint: cisu.update_string(default.otlp_endpoint, Cow::Owned),
             otlp_headers: cisu.update_string(default.otlp_headers, Cow::Owned),
-            otlp_metrics_protocol: cisu
-                .update_string(default.otlp_metrics_protocol, OtlpProtocol::parse_optional),
+            otlp_metrics_protocol: cisu.update_otlp_protocol(default.otlp_metrics_protocol),
             otlp_metrics_headers: cisu.update_string(default.otlp_metrics_headers, Cow::Owned),
-            otlp_protocol: cisu.update_string(default.otlp_protocol, OtlpProtocol::parse_optional),
+            otlp_protocol: cisu.update_otlp_protocol(default.otlp_protocol),
             otlp_metrics_timeout: cisu.update_parsed(default.otlp_metrics_timeout),
             otlp_timeout: cisu.update_parsed(default.otlp_timeout),
             metric_export_interval: cisu.update_parsed(default.metric_export_interval),
@@ -1748,8 +1787,7 @@ impl Config {
             otel_logs_exporter: cisu.update_string(default.otel_logs_exporter, Cow::Owned),
             otlp_logs_endpoint: cisu.update_string(default.otlp_logs_endpoint, Cow::Owned),
             otlp_logs_headers: cisu.update_string(default.otlp_logs_headers, Cow::Owned),
-            otlp_logs_protocol: cisu
-                .update_string(default.otlp_logs_protocol, OtlpProtocol::parse_optional),
+            otlp_logs_protocol: cisu.update_otlp_protocol(default.otlp_logs_protocol),
             otlp_logs_timeout: cisu.update_parsed(default.otlp_logs_timeout),
         }
     }
@@ -3860,15 +3898,15 @@ mod tests {
                 "{value:?}"
             );
         }
-        // Unset keeps the Delta default; invalid values yield `None`, which the
-        // metrics reader also maps to Delta.
+        // Unset keeps the Delta default, and so does an invalid value: it fails to parse, so a
+        // lower-precedence source or the default is used.
         assert_eq!(
             Config::builder()
                 .build()
                 .otel_metrics_temporality_preference(),
             Some(Temporality::Delta)
         );
-        assert_eq!(temporality_from_env("invalid"), None);
+        assert_eq!(temporality_from_env("invalid"), Some(Temporality::Delta));
     }
 
     #[test]
@@ -5477,6 +5515,61 @@ mod tests {
         let mut builder = Config::builder_with_sources(&sources);
         builder.set_env("code".to_owned());
         assert_eq!(builder.build().env(), Some("code"));
+    }
+
+    #[test]
+    fn test_stable_config_invalid_otlp_values_fall_back() {
+        // A blank or invalid fleet protocol or temporality doesn't hide the environment value
+        let keys = [
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+        ];
+        for fleet_value in ["invalid", "", "  "] {
+            let env: Vec<_> = keys
+                .iter()
+                .map(|key| (*key, "http/protobuf"))
+                .chain([(
+                    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                    "cumulative",
+                )])
+                .collect();
+            let fleet: Vec<_> = keys
+                .iter()
+                .map(|key| (*key, fleet_value))
+                .chain([(
+                    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                    "invalid",
+                )])
+                .collect();
+            let sources = stable_config_sources(&[], &env, &fleet);
+            let config = Config::builder_with_sources(&sources).build();
+            for (protocol, source) in [
+                (config.otlp_protocol(), config.otlp_protocol.source()),
+                (
+                    config.otlp_metrics_protocol(),
+                    config.otlp_metrics_protocol.source(),
+                ),
+                (
+                    config.otlp_logs_protocol(),
+                    config.otlp_logs_protocol.source(),
+                ),
+            ] {
+                assert_eq!(
+                    (protocol, source),
+                    (Some(OtlpProtocol::HttpProtobuf), ConfigSourceOrigin::EnvVar),
+                    "fleet value {fleet_value:?}"
+                );
+            }
+            assert_eq!(
+                config.otel_metrics_temporality_preference(),
+                Some(opentelemetry_sdk::metrics::Temporality::Cumulative)
+            );
+            assert_eq!(
+                config.otel_metrics_temporality_preference.source(),
+                ConfigSourceOrigin::EnvVar
+            );
+        }
     }
 
     #[test]
