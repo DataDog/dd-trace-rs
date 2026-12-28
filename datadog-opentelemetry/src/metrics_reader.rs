@@ -14,7 +14,8 @@ use crate::configuration::OtlpProtocol;
 use crate::core::configuration::Config;
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::otlp_utils::{
-    build_otel_resource, get_otlp_metrics_endpoint, get_otlp_metrics_timeout, get_otlp_protocol,
+    build_otel_resource, exporter_list_contains, get_otlp_metrics_endpoint,
+    get_otlp_metrics_timeout, get_otlp_protocol,
 };
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
 use crate::telemetry_metrics_exporter::TelemetryTrackingExporter;
@@ -45,7 +46,7 @@ pub fn create_meter_provider(
         return SdkMeterProvider::builder().build();
     }
 
-    if config.otel_metrics_exporter() == "none" {
+    if exporter_list_contains(config.otel_metrics_exporter(), "none") {
         dd_warn!("OTEL_METRICS_EXPORTER is set to 'none'. Metrics will not be exported.");
         return SdkMeterProvider::builder().build();
     }
@@ -70,21 +71,12 @@ pub fn create_meter_provider(
         return SdkMeterProvider::builder().build();
     }
 
-    let endpoint = match get_otlp_metrics_endpoint(&config, &protocol) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            dd_warn!(
-                "Failed to get OTLP metrics endpoint: {}. Metrics will not be exported.",
-                err
-            );
-            return SdkMeterProvider::builder().build();
-        }
-    };
+    let endpoint = get_otlp_metrics_endpoint(&config, &protocol);
 
     let temporality = config
         .otel_metrics_temporality_preference()
         .unwrap_or(opentelemetry_sdk::metrics::Temporality::Delta);
-    let timeout = Duration::from_millis(get_otlp_metrics_timeout(&config) as u64);
+    let timeout = get_otlp_metrics_timeout(&config);
 
     let exporter = match build_exporter(protocol, endpoint, timeout, temporality) {
         Ok(exporter) => exporter,
