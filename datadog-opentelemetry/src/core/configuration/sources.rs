@@ -3,10 +3,13 @@
 
 use std::{borrow::Cow, collections::HashMap, fmt::Display, str::FromStr};
 
-use libdd_library_config::{LibraryConfig, LibraryConfigSource};
+use libdd_library_config::{
+    io, ConfigRead, Configurator, LibraryConfig, LibraryConfigSource, LoggedResult, ProcessInfo,
+    StdConfigRead,
+};
 use libdd_telemetry::data::ConfigurationOrigin;
 
-use crate::{dd_debug, dd_warn};
+use crate::{dd_debug, dd_error, dd_warn};
 
 use super::supported_configurations::{is_alias_deprecated, SupportedConfigurations};
 
@@ -15,10 +18,8 @@ use super::supported_configurations::{is_alias_deprecated, SupportedConfiguratio
 pub enum ConfigSourceOrigin {
     Default = 1,
     Calculated = 2,
-    /// The local stable configuration file, written on the host
     LocalStableConfig = 3,
     EnvVar = 4,
-    /// The fleet stable configuration file, written by Fleet Automation
     FleetStableConfig = 5,
     Code = 6,
     RemoteConfig = 7,
@@ -330,11 +331,9 @@ impl StableConfigSource {
     fn from_files() -> (Self, Self) {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            use libdd_library_config::Configurator;
-
             Self::from_paths(
-                Configurator::LOCAL_STABLE_CONFIGURATION_PATH.as_ref(),
-                Configurator::FLEET_STABLE_CONFIGURATION_PATH.as_ref(),
+                Configurator::LOCAL_STABLE_CONFIGURATION_PATH,
+                Configurator::FLEET_STABLE_CONFIGURATION_PATH,
             )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -343,11 +342,7 @@ impl StableConfigSource {
 
     /// Reads each file on its own: libdatadog merges them and drops the local value of a key the
     /// fleet file also sets, so an invalid fleet value couldn't fall back to the local one.
-    fn from_paths(local: &std::path::Path, fleet: &std::path::Path) -> (Self, Self) {
-        let (Some(local), Some(fleet)) = (local.to_str(), fleet.to_str()) else {
-            dd_warn!("Stable configuration: ignoring the configuration files: invalid UTF-8 path");
-            return Self::from_configs(Vec::new());
-        };
+    fn from_paths(local: &str, fleet: &str) -> (Self, Self) {
         let (local_source, _) = Self::from_configs(Self::read(local, fleet, local));
         let (_, fleet_source) = Self::from_configs(Self::read(local, fleet, fleet));
         (local_source, fleet_source)
@@ -356,10 +351,6 @@ impl StableConfigSource {
     /// The values of the stable configuration file at `path`, one of `local` and `fleet`. The
     /// other file is treated as missing.
     fn read(local: &str, fleet: &str, path: &str) -> Vec<LibraryConfig> {
-        use libdd_library_config::{
-            io, ConfigRead, Configurator, LoggedResult, ProcessInfo, StdConfigRead,
-        };
-
         struct SingleFile<'a>(&'a str);
 
         impl ConfigRead for SingleFile<'_> {
@@ -386,7 +377,9 @@ impl StableConfigSource {
                 configs
             }
             LoggedResult::Err(e) => {
-                dd_warn!("Stable configuration: ignoring {path}: {e:?}");
+                // Reported as an error: the configured log level isn't applied yet when the files
+                // are read
+                dd_error!("Stable configuration: ignoring {path}: {e:?}");
                 Vec::new()
             }
         }
@@ -469,8 +462,6 @@ impl ConfigurationSource for HashMapSource {
 
 #[cfg(test)]
 mod tests {
-
-    use std::path::PathBuf;
 
     use super::{
         CompositeConfigSourceResult, CompositeParseError, CompositeSource, ConfigSourceOrigin,
@@ -705,26 +696,26 @@ mod tests {
         );
     }
 
-    /// Writes the local and fleet stable configuration files of a test in a new directory
-    fn stable_config_files(test: &str, local: &str, fleet: &str) -> (PathBuf, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("dd-stable-config-{}-{test}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (local_path, fleet_path) = (dir.join("local.yaml"), dir.join("fleet.yaml"));
-        std::fs::write(&local_path, local).unwrap();
-        std::fs::write(&fleet_path, fleet).unwrap();
-        (local_path, fleet_path)
-    }
-
-    /// The stable configurations around an environment, as in the default sources
+    /// The stable configurations around an environment, as in the default sources. The files are
+    /// written in a directory of the test, removed once they're read.
     fn sources_with_stable_config(
         test: &str,
         local: &str,
         env: &[(&str, &str)],
         fleet: &str,
     ) -> CompositeSource {
-        let (local_path, fleet_path) = stable_config_files(test, local, fleet);
+        let dir =
+            std::env::temp_dir().join(format!("dd-stable-config-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, contents: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (local_path, fleet_path) = (write("local.yaml", local), write("fleet.yaml", fleet));
         let (local, fleet) = StableConfigSource::from_paths(&local_path, &fleet_path);
+        std::fs::remove_dir_all(&dir).unwrap();
         CompositeSource::with_stable_config(
             local,
             HashMapSource::from_iter(env.iter().copied(), ConfigSourceOrigin::EnvVar),
@@ -803,10 +794,8 @@ rules:
 
     #[test]
     fn test_stable_config_missing_or_invalid_files() {
-        let (local, fleet) = StableConfigSource::from_paths(
-            "/nonexistent/local.yaml".as_ref(),
-            "/nonexistent/fleet.yaml".as_ref(),
-        );
+        let (local, fleet) =
+            StableConfigSource::from_paths("/nonexistent/local.yaml", "/nonexistent/fleet.yaml");
         assert!(local.values.is_empty() && fleet.values.is_empty());
 
         let sources = sources_with_stable_config(
@@ -835,20 +824,46 @@ rules:
         );
         assert_eq!(result.errors.len(), 1);
 
+        let service = |test, local, fleet| {
+            let sources = sources_with_stable_config(test, local, &[], fleet);
+            let value = sources
+                .get(SupportedConfigurations::DD_SERVICE)
+                .value
+                .unwrap();
+            (value.value, value.origin)
+        };
+        let local_service = "apm_configuration_default:\n  DD_SERVICE: local\n";
+        let fleet_service = "apm_configuration_default:\n  DD_SERVICE: fleet\n";
+        let invalid_yaml = "apm_configuration_default: [not, a, map";
+        let local = ("local".to_owned(), ConfigSourceOrigin::LocalStableConfig);
+
         // An invalid local file keeps the fleet values
-        let sources = sources_with_stable_config(
-            "invalid-local-file",
-            "apm_configuration_default: [not, a, map",
-            &[],
-            "apm_configuration_default:\n  DD_SERVICE: fleet\n",
-        );
-        let value = sources
-            .get(SupportedConfigurations::DD_SERVICE)
-            .value
-            .unwrap();
         assert_eq!(
-            (value.value, value.origin),
+            service("invalid-local-file", invalid_yaml, fleet_service),
             ("fleet".to_owned(), ConfigSourceOrigin::FleetStableConfig)
+        );
+
+        // An invalid fleet file keeps the local values
+        assert_eq!(
+            service("invalid-fleet-file", local_service, invalid_yaml),
+            local
+        );
+
+        // A template error in a fleet rule fails the whole fleet file, and keeps the local values
+        let fleet_template_error = r#"
+apm_configuration_default:
+  DD_SERVICE: fleet
+rules:
+  - selectors:
+      - origin: language
+        matches: ["rust"]
+        operator: equals
+    configuration:
+      DD_VERSION: "{{environment_variables['DD_VERSION']"
+"#;
+        assert_eq!(
+            service("fleet-template-error", local_service, fleet_template_error),
+            local
         );
     }
 }
