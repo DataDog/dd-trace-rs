@@ -528,7 +528,8 @@ impl<T: ConfigurationValueProvider + Clone + Deref> ConfigItemWithOverride<T> {
     }
 
     /// Gets the source of the current value based on priority:
-    /// remote_config > code > env_var > calculated > default
+    /// remote_config > code > fleet_stable_config > env_var > local_stable_config > calculated >
+    /// default
     fn source(&self) -> ConfigSourceOrigin {
         let config_item_source = self.config_item.source();
         if self.override_value.load().is_none() {
@@ -574,7 +575,8 @@ impl<T: ConfigurationValueProvider + Clone + Deref> ConfigItemWithOverride<T> {
     }
 
     /// Gets the current value based on priority:
-    /// remote_config > code > env_var > calculated > default
+    /// remote_config > code > fleet_stable_config > env_var > local_stable_config > calculated >
+    /// default
     fn value(&self) -> ConfigItemRef<'_, T> {
         let override_value = self.override_value.load();
         if override_value.is_some() && self.source() == self.override_origin {
@@ -2982,11 +2984,13 @@ impl ConfigBuilder {
 
     /// Set OpenTelemetry resource attributes as a list of `(key, value)` pairs.
     ///
-    /// The attributes are merged on top of `OTEL_RESOURCE_ATTRIBUTES`: on a duplicate key the
-    /// value set here wins and the position from the environment is kept, new keys are
-    /// appended. A malformed `OTEL_RESOURCE_ATTRIBUTES` value is discarded as a whole, so only
-    /// the attributes set here apply. Calling this again replaces the attributes of the
-    /// previous call, not the ones from the environment.
+    /// The attributes are merged on top of the `OTEL_RESOURCE_ATTRIBUTES` value in use, from the
+    /// environment or a stable configuration file: on a duplicate key the value set here wins and
+    /// the position of the existing attribute is kept, new keys are appended. A malformed
+    /// `OTEL_RESOURCE_ATTRIBUTES` value is discarded as a whole, so the value of a lower-precedence
+    /// source is used, or only the attributes set here if there is none. Calling this again
+    /// replaces the attributes of the previous call, not the ones from the environment or the
+    /// stable configuration files.
     ///
     /// **Default**: `(none)`
     ///
