@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use libdd_telemetry::data::Configuration;
+use opentelemetry_sdk::metrics::Temporality;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt::Display;
@@ -155,16 +156,6 @@ impl OtlpProtocol {
     }
 }
 
-/// Parse a temporality preference string to Temporality enum
-fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporality> {
-    match s.trim().to_lowercase().as_str() {
-        "cumulative" => Some(opentelemetry_sdk::metrics::Temporality::Cumulative),
-        "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
-        "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
-        _ => None,
-    }
-}
-
 /// Parses a comma-separated list of propagation styles. An unsupported style is skipped with a
 /// warning, and a list without any supported style fails to parse, so that a lower-precedence
 /// source or the default is used instead of disabling propagation.
@@ -182,17 +173,24 @@ impl ConfigParser for PropagationStyles {
     }
 }
 
-/// Parses a metrics temporality preference. An invalid preference fails to parse, so a
-/// lower-precedence source is used instead.
+/// Parses a metrics temporality preference, case-insensitively; an empty preference is Delta. An
+/// invalid preference fails to parse, so a lower-precedence source is used instead.
 struct TemporalityPreference;
 
 impl ConfigParser for TemporalityPreference {
-    type Parsed = opentelemetry_sdk::metrics::Temporality;
+    type Parsed = Temporality;
     type ParseError = String;
 
     fn parse(cfg: &str) -> Result<Self::Parsed, String> {
-        parse_temporality(cfg.to_owned())
-            .ok_or_else(|| format!("Invalid metrics temporality preference: {}", cfg.trim()))
+        match cfg.trim().to_lowercase().as_str() {
+            "cumulative" => Ok(Temporality::Cumulative),
+            "delta" | "" => Ok(Temporality::Delta),
+            "lowmemory" => Ok(Temporality::LowMemory),
+            _ => Err(format!(
+                "Invalid metrics temporality preference: {}",
+                cfg.trim()
+            )),
+        }
     }
 }
 
