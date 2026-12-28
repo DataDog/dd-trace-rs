@@ -134,6 +134,16 @@ impl FromStr for OtlpProtocol {
     }
 }
 
+/// An invalid protocol fails to parse, so a lower-precedence source is used instead
+impl ConfigParser for OtlpProtocol {
+    type Parsed = Self;
+    type ParseError = String;
+
+    fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        s.parse()
+    }
+}
+
 impl OtlpProtocol {
     /// Parse a protocol string, returning None for empty strings
     pub(crate) fn parse_optional(s: String) -> Option<Self> {
@@ -152,19 +162,6 @@ fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporalit
         "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
         "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
         _ => None,
-    }
-}
-
-/// Parses an OTLP protocol. An invalid protocol fails to parse, so a lower-precedence source is
-/// used instead.
-struct OtlpProtocolParser;
-
-impl ConfigParser for OtlpProtocolParser {
-    type Parsed = OtlpProtocol;
-    type ParseError = String;
-
-    fn parse(cfg: &str) -> Result<OtlpProtocol, String> {
-        cfg.parse()
     }
 }
 
@@ -845,7 +842,7 @@ impl ConfigItemSourceUpdater<'_> {
     {
         let result = self
             .sources
-            .get_parse_all_non_blank::<OtlpProtocolParser>(default.name());
+            .get_parse_all_non_blank::<OtlpProtocol>(default.name());
         self.apply_result(default, result, Some)
     }
 
