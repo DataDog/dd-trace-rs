@@ -172,6 +172,25 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
     }
 }
 
+/// Parses a global trace sample rate (`DD_TRACE_SAMPLE_RATE`). An out-of-range rate fails to
+/// parse, so a lower-precedence source is used instead, e.g. the environment under the fleet
+/// stable configuration.
+struct TraceSampleRate;
+
+impl ConfigParser for TraceSampleRate {
+    type Parsed = f64;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<f64, String> {
+        let rate = cfg.parse::<f64>().map_err(|e| e.to_string())?;
+        if rate.is_finite() && (0.0..=1.0).contains(&rate) {
+            Ok(rate)
+        } else {
+            Err(format!("must be in [0.0, 1.0], got {rate}"))
+        }
+    }
+}
+
 /// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
 fn apply_otel_sdk_disabled_to_tracing(
     mut enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -706,7 +725,7 @@ impl ConfigItemSourceUpdater<'_> {
         self.apply_result(default, result, |b| b)
     }
 
-    /// Updates a ConfigItem from non empty sources string with transformation
+    /// Updates a ConfigItem from the first non-empty string of the sources, with transformation
     pub fn update_non_empty_string<ParsedConfig, ConfigItemType>(
         &self,
         default: ConfigItemType,
@@ -716,12 +735,8 @@ impl ConfigItemSourceUpdater<'_> {
         ParsedConfig: Clone + ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
     {
-        let result = self.sources.get(default.name());
-        match result.value {
-            Some(ref config_key) if config_key.value.is_empty() => default,
-            Some(_) => self.apply_result(default, result, transform),
-            None => default,
-        }
+        let result = self.sources.get_non_empty(default.name());
+        self.apply_result(default, result, transform)
     }
 
     /// Like [`Self::update_non_empty_string`], but with a `fallback` key: the ConfigItem's own
@@ -1610,9 +1625,9 @@ impl Config {
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
-            trace_sample_rate: cisu.update_parsed_with_transform::<f64, _>(
+            trace_sample_rate: cisu.update_parsed_with_transform::<TraceSampleRate, _>(
                 default.trace_sample_rate,
-                validate_trace_sample_rate,
+                Some,
             ),
             trace_rate_limit: cisu.update_parsed(default.trace_rate_limit),
 
@@ -5453,6 +5468,27 @@ mod tests {
         let mut builder = Config::builder_with_sources(&sources);
         builder.set_env("code".to_owned());
         assert_eq!(builder.build().env(), Some("code"));
+    }
+
+    #[test]
+    fn test_stable_config_unusable_values_fall_back() {
+        // An empty or out-of-range fleet value doesn't hide the environment value
+        let sources = stable_config_sources(
+            &[],
+            &[
+                ("DD_TRACE_AGENT_URL", "http://env-agent:8126"),
+                ("DD_TRACE_SAMPLE_RATE", "0.5"),
+            ],
+            &[("DD_TRACE_AGENT_URL", ""), ("DD_TRACE_SAMPLE_RATE", "2.0")],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.trace_agent_url(), "http://env-agent:8126");
+        assert_eq!(config.trace_agent_url.source(), ConfigSourceOrigin::EnvVar);
+        assert_eq!(config.trace_sample_rate(), Some(0.5));
+        assert_eq!(
+            config.trace_sample_rate.source(),
+            ConfigSourceOrigin::EnvVar
+        );
     }
 
     #[test]

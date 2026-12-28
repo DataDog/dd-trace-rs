@@ -179,6 +179,8 @@ impl CompositeSource {
     ///
     /// This method will iterate over sources in order of precedence
     /// and return the first valid value found. If no value is found, it will return None.
+    /// A value that fails to parse doesn't hide the values of the next sources: range checks
+    /// belong in the parser, not in a transform applied after the lookup.
     ///
     /// It will return all parsing errors encountered before finding a valid value, and associate
     /// them with the source they came from.
@@ -221,9 +223,18 @@ impl CompositeSource {
         }
     }
 
-    /// The first non-empty value of `name`, or else of a `fallback` key, e.g. the OpenTelemetry
-    /// key of a Datadog one. Each source is looked up for `name` and then `fallback` before the
-    /// next source, so `name` only wins over `fallback` within one source.
+    /// Like [`Self::get`], but an empty value is treated as missing, so the next source is
+    /// looked up
+    pub fn get_non_empty(
+        &self,
+        name: SupportedConfigurations,
+    ) -> CompositeConfigSourceResult<String> {
+        self.get_first_non_empty(name, &[name])
+    }
+
+    /// Like [`Self::get_non_empty`], but with a `fallback` key, e.g. the OpenTelemetry key of a
+    /// Datadog one. Each source is looked up for `name` and then `fallback` before the next
+    /// source, so `name` only wins over `fallback` within one source.
     pub fn get_non_empty_with_fallback(
         &self,
         name: SupportedConfigurations,
