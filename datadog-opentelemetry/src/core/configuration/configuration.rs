@@ -22,7 +22,7 @@ use rustc_version_runtime::version;
 use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
-    BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
+    BooleanFlag, CompositeConfigSourceValues, CompositeSource, ConfigKey, ConfigSourceOrigin,
     OtelBooleanFlag,
 };
 use crate::core::configuration::supported_configurations::SupportedConfigurations;
@@ -653,11 +653,13 @@ struct ConfigItemSourceUpdater<'a> {
 }
 
 impl ConfigItemSourceUpdater<'_> {
+    /// Sets the value of every source that has one, so that telemetry reports all of them. The
+    /// item's value is the one with the highest precedence.
     fn apply_result<RawConfig, ConfigItemType>(
         &self,
         mut item: ConfigItemType,
-        result: CompositeConfigSourceResult<RawConfig>,
-        transform: impl FnOnce(RawConfig) -> ConfigItemType::Value,
+        result: CompositeConfigSourceValues<RawConfig>,
+        transform: impl Fn(RawConfig) -> ConfigItemType::Value,
     ) -> ConfigItemType
     where
         ConfigItemType: ValueSourceUpdater,
@@ -671,7 +673,9 @@ impl ConfigItemSourceUpdater<'_> {
             );
         }
 
-        if let Some(ConfigKey { value, origin }) = result.value {
+        // Lowest precedence first, so that of two sources with the same origin, the one with the
+        // higher precedence keeps the slot
+        for ConfigKey { value, origin } in result.values.into_iter().rev() {
             item.set_value_source(transform(value), origin);
             if origin == ConfigSourceOrigin::FleetStableConfig {
                 item.set_fleet_config_id(self.sources.config_id(origin));
@@ -697,7 +701,7 @@ impl ConfigItemSourceUpdater<'_> {
         ConfigItemType: ValueSourceUpdater<Value = Parser::Parsed>,
         ConfigItemType::Value: ConfigurationValueProvider,
     {
-        let result = self.sources.get_parse::<Parser>(default.name());
+        let result = self.sources.get_parse_all::<Parser>(default.name());
         self.apply_result(default, result, |value| value)
     }
 
@@ -710,9 +714,9 @@ impl ConfigItemSourceUpdater<'_> {
     where
         ParsedConfig: ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
-        F: FnOnce(String) -> ParsedConfig,
+        F: Fn(String) -> ParsedConfig,
     {
-        let result = self.sources.get(default.name());
+        let result = self.sources.get_all(default.name());
         self.apply_result(default, result, transform)
     }
 
@@ -721,7 +725,7 @@ impl ConfigItemSourceUpdater<'_> {
         &self,
         default: ConfigItemType,
     ) -> ConfigItemType {
-        let result = self.sources.get_parse::<BooleanFlag>(default.name());
+        let result = self.sources.get_parse_all::<BooleanFlag>(default.name());
         self.apply_result(default, result, |b| b)
     }
 
@@ -729,13 +733,13 @@ impl ConfigItemSourceUpdater<'_> {
     pub fn update_non_empty_string<ParsedConfig, ConfigItemType>(
         &self,
         default: ConfigItemType,
-        transform: impl FnOnce(String) -> ParsedConfig,
+        transform: impl Fn(String) -> ParsedConfig,
     ) -> ConfigItemType
     where
         ParsedConfig: Clone + ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
     {
-        let result = self.sources.get_non_empty(default.name());
+        let result = self.sources.get_all_non_empty(default.name());
         self.apply_result(default, result, transform)
     }
 
@@ -747,7 +751,7 @@ impl ConfigItemSourceUpdater<'_> {
         &self,
         default: ConfigItemType,
         fallback: SupportedConfigurations,
-        transform: impl FnOnce(String) -> ParsedConfig,
+        transform: impl Fn(String) -> ParsedConfig,
     ) -> ConfigItemType
     where
         ParsedConfig: Clone + ConfigurationValueProvider,
@@ -755,7 +759,7 @@ impl ConfigItemSourceUpdater<'_> {
     {
         let result = self
             .sources
-            .get_non_empty_with_fallback(default.name(), fallback);
+            .get_all_non_empty_with_fallback(default.name(), fallback);
         self.apply_result(default, result, transform)
     }
 
@@ -763,14 +767,14 @@ impl ConfigItemSourceUpdater<'_> {
     pub fn update_parsed_with_transform<Parser, ConfigItemType>(
         &self,
         default: ConfigItemType,
-        transform: impl FnOnce(Parser::Parsed) -> ConfigItemType::Value,
+        transform: impl Fn(Parser::Parsed) -> ConfigItemType::Value,
     ) -> ConfigItemType
     where
         Parser: ConfigParser,
         ConfigItemType: ValueSourceUpdater,
         ConfigItemType::Value: ConfigurationValueProvider,
     {
-        let result = self.sources.get_parse::<Parser>(default.name());
+        let result = self.sources.get_parse_all::<Parser>(default.name());
         self.apply_result(default, result, transform)
     }
 }
@@ -1563,18 +1567,11 @@ impl Config {
             }
         }
 
-        let parsed_sampling_rules_config = sources
-            .get_parse::<ParsedSamplingRules>(SupportedConfigurations::DD_TRACE_SAMPLING_RULES);
-
         let cisu = ConfigItemSourceUpdater { sources };
-        let sampling_rules_item = cisu.apply_result(
-            ConfigItemWithOverride::new_rc(
-                parsed_sampling_rules_config.name,
-                ParsedSamplingRules::default(), // default is empty rules
-            ),
-            parsed_sampling_rules_config,
-            |rules| rules,
-        );
+        let sampling_rules_item = cisu.update_parsed(ConfigItemWithOverride::new_rc(
+            SupportedConfigurations::DD_TRACE_SAMPLING_RULES,
+            ParsedSamplingRules::default(), // default is empty rules
+        ));
         let otel_sdk_disabled =
             cisu.update_parse_custom::<OtelBooleanFlag, _>(default.otel_sdk_disabled);
 
@@ -1688,7 +1685,7 @@ impl Config {
                         Ok(tags) => tags,
                         Err(e) => match e {},
                     })) {
-                        Some(styles) if styles.is_empty() => default_style,
+                        Some(styles) if styles.is_empty() => default_style.clone(),
                         other => other,
                     },
                 )
@@ -5533,9 +5530,14 @@ mod tests {
 
     #[test]
     fn test_stable_config_telemetry() {
-        let sources =
-            stable_config_sources(&[("DD_VERSION", "local")], &[], &[("DD_ENV", "fleet")]);
+        let sources = stable_config_sources(
+            &[("DD_VERSION", "local"), ("DD_ENV", "local")],
+            &[("DD_ENV", "env")],
+            &[("DD_ENV", "fleet")],
+        );
         let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(config.env(), Some("fleet"));
+        // Every source that sets a value is reported, not only the one in use
         let reported = |configurations: Vec<Configuration>| {
             configurations
                 .into_iter()
@@ -5546,6 +5548,18 @@ mod tests {
             reported(config.env.get_all_configurations()),
             [
                 (None, ConfigurationOrigin::Default, None, Some(1)),
+                (
+                    Some("local".to_owned()),
+                    ConfigurationOrigin::LocalStableConfig,
+                    None,
+                    Some(3)
+                ),
+                (
+                    Some("env".to_owned()),
+                    ConfigurationOrigin::EnvVar,
+                    None,
+                    Some(4)
+                ),
                 (
                     Some("fleet".to_owned()),
                     ConfigurationOrigin::FleetStableConfig,

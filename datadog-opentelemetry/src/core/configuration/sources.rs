@@ -161,113 +161,94 @@ pub(crate) struct CompositeParseError {
     origin: ConfigSourceOrigin,
 }
 
+/// The values of a configuration in every source that sets one, by decreasing precedence
 #[derive(Debug, PartialEq)]
-pub(crate) struct CompositeConfigSourceResult<T> {
-    pub name: SupportedConfigurations,
-    pub value: Option<ConfigKey<T>>,
-    #[allow(unused)]
-    // TODO: log errors in debug mode, and send them through telemetry
+pub(crate) struct CompositeConfigSourceValues<T> {
+    pub values: Vec<ConfigKey<T>>,
     pub errors: Vec<CompositeParseError>,
 }
 
 impl CompositeSource {
-    pub fn get(&self, key: SupportedConfigurations) -> CompositeConfigSourceResult<String> {
-        self.get_parse::<String>(key)
+    /// The string value of every source that sets `name`, see [`Self::get_parse_all`]
+    pub fn get_all(&self, name: SupportedConfigurations) -> CompositeConfigSourceValues<String> {
+        self.get_parse_all::<String>(name)
     }
 
-    /// Get a value from the configuration sources
+    /// Get the value of every source that sets `name`, by decreasing precedence, so that
+    /// configuration telemetry reports each of them; the first one is the value in use.
     ///
-    /// This method will iterate over sources in order of precedence
-    /// and return the first valid value found. If no value is found, it will return None.
     /// A value that fails to parse doesn't hide the values of the next sources: range checks
-    /// belong in the parser, not in a transform applied after the lookup.
-    ///
-    /// It will return all parsing errors encountered before finding a valid value, and associate
-    /// them with the source they came from.
-    pub fn get_parse<T: ConfigParser>(
+    /// belong in the parser, not in a transform applied after the lookup. The parsing errors are
+    /// returned with the source they came from.
+    pub fn get_parse_all<T: ConfigParser>(
         &self,
         name: SupportedConfigurations,
-    ) -> CompositeConfigSourceResult<T::Parsed> {
-        let mut errors = Vec::new();
+    ) -> CompositeConfigSourceValues<T::Parsed> {
+        let mut all = CompositeConfigSourceValues {
+            values: Vec::new(),
+            errors: Vec::new(),
+        };
         for s in &self.sources {
             match Self::get_from_source::<T>(s.as_ref(), name) {
-                Ok(v) => {
-                    return CompositeConfigSourceResult {
-                        name,
-                        value: Some(ConfigKey {
-                            value: v,
-                            origin: s.origin(),
-                        }),
-                        errors,
-                    };
-                }
-                Err(ConfigSourceError::Missing) => continue,
+                Ok(value) => all.values.push(ConfigKey {
+                    value,
+                    origin: s.origin(),
+                }),
+                Err(ConfigSourceError::Missing) => {}
                 Err(ConfigSourceError::FailedParsing {
                     error,
                     value,
                     desired_type,
-                }) => {
-                    errors.push(CompositeParseError {
-                        desired_type,
-                        error,
-                        value,
-                        origin: s.origin(),
-                    });
-                }
+                }) => all.errors.push(CompositeParseError {
+                    desired_type,
+                    error,
+                    value,
+                    origin: s.origin(),
+                }),
             }
         }
-        CompositeConfigSourceResult {
-            name,
-            value: None,
-            errors,
-        }
+        all
     }
 
-    /// Like [`Self::get`], but an empty value is treated as missing, so the next source is
-    /// looked up
-    pub fn get_non_empty(
+    /// Like [`Self::get_parse_all`] for strings, but an empty value is treated as missing
+    pub fn get_all_non_empty(
         &self,
         name: SupportedConfigurations,
-    ) -> CompositeConfigSourceResult<String> {
-        self.get_first_non_empty(name, &[name])
+    ) -> CompositeConfigSourceValues<String> {
+        self.get_all_first_non_empty(&[name])
     }
 
-    /// Like [`Self::get_non_empty`], but with a `fallback` key, e.g. the OpenTelemetry key of a
-    /// Datadog one. Each source is looked up for `name` and then `fallback` before the next
-    /// source, so `name` only wins over `fallback` within one source.
-    pub fn get_non_empty_with_fallback(
+    /// Like [`Self::get_all_non_empty`], but with a `fallback` key, e.g. the OpenTelemetry key of
+    /// a Datadog one. Each source gives the value of `name`, or else of `fallback`, so `name` only
+    /// wins over `fallback` within one source.
+    pub fn get_all_non_empty_with_fallback(
         &self,
         name: SupportedConfigurations,
         fallback: SupportedConfigurations,
-    ) -> CompositeConfigSourceResult<String> {
-        self.get_first_non_empty(name, &[name, fallback])
+    ) -> CompositeConfigSourceValues<String> {
+        self.get_all_first_non_empty(&[name, fallback])
     }
 
-    /// The first non-empty value of `keys`, source by source
-    fn get_first_non_empty(
+    /// The first non-empty value of `keys` in each source
+    fn get_all_first_non_empty(
         &self,
-        name: SupportedConfigurations,
         keys: &[SupportedConfigurations],
-    ) -> CompositeConfigSourceResult<String> {
-        for s in &self.sources {
-            for &key in keys {
-                if let Ok(value) = Self::get_from_source::<String>(s.as_ref(), key) {
-                    if !value.is_empty() {
-                        return CompositeConfigSourceResult {
-                            name: key,
-                            value: Some(ConfigKey {
-                                value,
-                                origin: s.origin(),
-                            }),
-                            errors: Vec::new(),
-                        };
-                    }
-                }
-            }
-        }
-        CompositeConfigSourceResult {
-            name,
-            value: None,
+    ) -> CompositeConfigSourceValues<String> {
+        let values = self
+            .sources
+            .iter()
+            .filter_map(|s| {
+                keys.iter()
+                    .filter_map(|&key| Self::get_from_source::<String>(s.as_ref(), key).ok())
+                    .find(|value| !value.is_empty())
+                    .map(|value| ConfigKey {
+                        value,
+                        origin: s.origin(),
+                    })
+            })
+            .collect();
+        CompositeConfigSourceValues {
+            values,
             errors: Vec::new(),
         }
     }
@@ -499,12 +480,17 @@ impl ConfigurationSource for HashMapSource {
 mod tests {
 
     use super::{
-        CompositeConfigSourceResult, CompositeParseError, CompositeSource, ConfigSourceOrigin,
+        CompositeConfigSourceValues, CompositeParseError, CompositeSource, ConfigSourceOrigin,
         HashMapSource, StableConfigSource,
     };
     use crate::configuration::sources::{BooleanFlag, ConfigParser};
     use crate::core::configuration::sources::ConfigKey;
     use crate::core::configuration::supported_configurations::SupportedConfigurations;
+
+    /// The value in use: the one of the source with the highest precedence
+    fn in_use<T>(result: CompositeConfigSourceValues<T>) -> Option<ConfigKey<T>> {
+        result.values.into_iter().next()
+    }
 
     #[test]
     fn test_composite_source_single_origin() {
@@ -517,36 +503,33 @@ mod tests {
         for (key, expected) in [
             (
                 SupportedConfigurations::DD_SERVICE,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_SERVICE,
-                    value: Some(super::ConfigKey {
+                CompositeConfigSourceValues {
+                    values: vec![super::ConfigKey {
                         value: "test-service".to_string(),
                         origin: ConfigSourceOrigin::EnvVar,
-                    }),
+                    }],
                     errors: vec![],
                 },
             ),
             (
                 SupportedConfigurations::DD_ENV,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_ENV,
-                    value: Some(super::ConfigKey {
+                CompositeConfigSourceValues {
+                    values: vec![super::ConfigKey {
                         value: "test-env".to_string(),
                         origin: ConfigSourceOrigin::EnvVar,
-                    }),
+                    }],
                     errors: vec![],
                 },
             ),
             (
                 SupportedConfigurations::DD_VERSION,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_VERSION,
-                    value: None,
+                CompositeConfigSourceValues {
+                    values: vec![],
                     errors: vec![],
                 },
             ),
         ] {
-            let result = source.get(key);
+            let result = source.get_all(key);
             assert_eq!(result, expected, "Failed for key: {:?}", key.as_str());
         }
     }
@@ -560,15 +543,14 @@ mod tests {
         ));
 
         let key = SupportedConfigurations::DD_NONEXISTANT_CONFIGURATION;
-        let expected = CompositeConfigSourceResult {
-            name: SupportedConfigurations::DD_NONEXISTANT_CONFIGURATION,
-            value: Some(super::ConfigKey {
+        let expected = CompositeConfigSourceValues {
+            values: vec![super::ConfigKey {
                 value: "test-value".to_string(),
                 origin: ConfigSourceOrigin::EnvVar,
-            }),
+            }],
             errors: vec![],
         };
-        let result = source.get(key);
+        let result = source.get_all(key);
         assert_eq!(result, expected, "Failed for key: {:?}", key.as_str());
     }
 
@@ -590,36 +572,39 @@ mod tests {
         for (key, expected) in [
             (
                 SupportedConfigurations::DD_SERVICE,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_SERVICE,
-                    value: Some(super::ConfigKey {
-                        value: "test-service-env_var".to_string(),
-                        origin: ConfigSourceOrigin::EnvVar,
-                    }),
+                CompositeConfigSourceValues {
+                    values: vec![
+                        super::ConfigKey {
+                            value: "test-service-env_var".to_string(),
+                            origin: ConfigSourceOrigin::EnvVar,
+                        },
+                        super::ConfigKey {
+                            value: "test-service-default".to_string(),
+                            origin: ConfigSourceOrigin::Default,
+                        },
+                    ],
                     errors: vec![],
                 },
             ),
             (
                 SupportedConfigurations::DD_ENV,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_ENV,
-                    value: Some(super::ConfigKey {
+                CompositeConfigSourceValues {
+                    values: vec![super::ConfigKey {
                         value: "test-env-default".to_string(),
                         origin: ConfigSourceOrigin::Default,
-                    }),
+                    }],
                     errors: vec![],
                 },
             ),
             (
                 SupportedConfigurations::DD_VERSION,
-                CompositeConfigSourceResult {
-                    name: SupportedConfigurations::DD_VERSION,
-                    value: None,
+                CompositeConfigSourceValues {
+                    values: vec![],
                     errors: vec![],
                 },
             ),
         ] {
-            let result = source.get(key);
+            let result = source.get_all(key);
             assert_eq!(result, expected, "Failed for key: {:?}", key.as_str());
         }
     }
@@ -640,22 +625,28 @@ mod tests {
             ConfigSourceOrigin::Default,
         ));
 
-        let result: CompositeConfigSourceResult<bool> =
-            source.get_parse::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
+        let result = source.get_parse_all::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
         assert_eq!(
             result,
-            CompositeConfigSourceResult {
-                name: SupportedConfigurations::DD_TRACE_ENABLED,
-                value: Some(ConfigKey {
+            CompositeConfigSourceValues {
+                values: vec![ConfigKey {
                     value: true,
                     origin: ConfigSourceOrigin::EnvVar,
-                }),
-                errors: vec![CompositeParseError {
-                    desired_type: "bool",
-                    error: "failed to parse configuration value foo as a boolean flag. Allowed values are true/false/1/0".into(),
-                    value: "foo".to_string(),
-                    origin: ConfigSourceOrigin::Code,
-                },],
+                }],
+                errors: vec![
+                    CompositeParseError {
+                        desired_type: "bool",
+                        error: "failed to parse configuration value foo as a boolean flag. Allowed values are true/false/1/0".into(),
+                        value: "foo".to_string(),
+                        origin: ConfigSourceOrigin::Code,
+                    },
+                    CompositeParseError {
+                        desired_type: "bool",
+                        error: "failed to parse configuration value bar as a boolean flag. Allowed values are true/false/1/0".into(),
+                        value: "bar".to_string(),
+                        origin: ConfigSourceOrigin::Default,
+                    },
+                ],
             }
         )
     }
@@ -672,12 +663,19 @@ mod tests {
             [("DD_TRACE_STATS_COMPUTATION_ENABLED", "1")],
             ConfigSourceOrigin::EnvVar,
         ));
-        let trace_enabled: CompositeConfigSourceResult<bool> =
-            source.get_parse::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
-        assert_eq!(trace_enabled.value.expect("value found").value, false);
-        let trace_stats_enabled: CompositeConfigSourceResult<bool> = source
-            .get_parse::<BooleanFlag>(SupportedConfigurations::DD_TRACE_STATS_COMPUTATION_ENABLED);
-        assert_eq!(trace_stats_enabled.value.expect("value found").value, true);
+        let value_in_use = |name| {
+            in_use(source.get_parse_all::<BooleanFlag>(name))
+                .expect("value found")
+                .value
+        };
+        assert_eq!(
+            value_in_use(SupportedConfigurations::DD_TRACE_ENABLED),
+            false
+        );
+        assert_eq!(
+            value_in_use(SupportedConfigurations::DD_TRACE_STATS_COMPUTATION_ENABLED),
+            true
+        );
     }
 
     #[test]
@@ -710,12 +708,12 @@ mod tests {
             }
         }
 
-        let result = source.get_parse::<ComplexConfig>(SupportedConfigurations::DD_COMPLEX_STRUCT);
+        let result =
+            source.get_parse_all::<ComplexConfig>(SupportedConfigurations::DD_COMPLEX_STRUCT);
         assert_eq!(
             result,
-            CompositeConfigSourceResult {
-                name: SupportedConfigurations::DD_COMPLEX_STRUCT,
-                value: Some(ConfigKey {
+            CompositeConfigSourceValues {
+                values: vec![ConfigKey {
                     value: ComplexConfig(vec![
                         ComplexStruct {
                             key: "value".to_string()
@@ -725,7 +723,7 @@ mod tests {
                         }
                     ]),
                     origin: ConfigSourceOrigin::Code,
-                }),
+                }],
                 errors: vec![],
             }
         );
@@ -767,7 +765,7 @@ mod tests {
             "config_id: fleet-id\napm_configuration_default:\n  DD_SERVICE: fleet\n",
         );
         let value = |name| {
-            let key = sources.get(name).value.unwrap();
+            let key = in_use(sources.get_all(name)).unwrap();
             (key.value, key.origin)
         };
         // fleet > env > local
@@ -817,14 +815,15 @@ rules:
             "",
         );
         assert_eq!(
-            sources
-                .get(SupportedConfigurations::DD_SERVICE)
-                .value
+            in_use(sources.get_all(SupportedConfigurations::DD_SERVICE))
                 .unwrap()
                 .value,
             "rust-service"
         );
-        assert_eq!(sources.get(SupportedConfigurations::DD_ENV).value, None);
+        assert_eq!(
+            in_use(sources.get_all(SupportedConfigurations::DD_ENV)),
+            None
+        );
     }
 
     #[test]
@@ -839,7 +838,10 @@ rules:
             &[],
             "",
         );
-        assert_eq!(sources.get(SupportedConfigurations::DD_SERVICE).value, None);
+        assert_eq!(
+            in_use(sources.get_all(SupportedConfigurations::DD_SERVICE)),
+            None
+        );
     }
 
     #[test]
@@ -851,8 +853,9 @@ rules:
             &[],
             "apm_configuration_default:\n  DD_TRACE_ENABLED: not-a-bool\n",
         );
-        let result = sources.get_parse::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
-        let value = result.value.unwrap();
+        let result =
+            sources.get_parse_all::<BooleanFlag>(SupportedConfigurations::DD_TRACE_ENABLED);
+        let value = &result.values[0];
         assert_eq!(
             (value.value, value.origin),
             (false, ConfigSourceOrigin::LocalStableConfig)
@@ -861,10 +864,7 @@ rules:
 
         let service = |test, local, fleet| {
             let sources = sources_with_stable_config(test, local, &[], fleet);
-            let value = sources
-                .get(SupportedConfigurations::DD_SERVICE)
-                .value
-                .unwrap();
+            let value = in_use(sources.get_all(SupportedConfigurations::DD_SERVICE)).unwrap();
             (value.value, value.origin)
         };
         let local_service = "apm_configuration_default:\n  DD_SERVICE: local\n";
