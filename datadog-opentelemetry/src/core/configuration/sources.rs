@@ -165,7 +165,11 @@ pub(crate) struct CompositeParseError {
 #[derive(Debug, PartialEq)]
 pub(crate) struct CompositeConfigSourceValues<T> {
     pub values: Vec<ConfigKey<T>>,
+    /// The parsing errors of the sources above the value in use, or of all of them if there's
+    /// none: these values were ignored
     pub errors: Vec<CompositeParseError>,
+    /// The parsing errors of the sources below the value in use: these values were overridden
+    pub overridden_errors: Vec<CompositeParseError>,
 }
 
 impl CompositeSource {
@@ -179,7 +183,7 @@ impl CompositeSource {
     ///
     /// A value that fails to parse doesn't hide the values of the next sources: range checks
     /// belong in the parser, not in a transform applied after the lookup. The parsing errors are
-    /// returned with the source they came from.
+    /// returned with the source they came from, apart from those below the value in use.
     pub fn get_parse_all<T: ConfigParser>(
         &self,
         name: SupportedConfigurations,
@@ -187,6 +191,7 @@ impl CompositeSource {
         let mut all = CompositeConfigSourceValues {
             values: Vec::new(),
             errors: Vec::new(),
+            overridden_errors: Vec::new(),
         };
         for s in &self.sources {
             match Self::get_from_source::<T>(s.as_ref(), name) {
@@ -199,12 +204,19 @@ impl CompositeSource {
                     error,
                     value,
                     desired_type,
-                }) => all.errors.push(CompositeParseError {
-                    desired_type,
-                    error,
-                    value,
-                    origin: s.origin(),
-                }),
+                }) => {
+                    let errors = if all.values.is_empty() {
+                        &mut all.errors
+                    } else {
+                        &mut all.overridden_errors
+                    };
+                    errors.push(CompositeParseError {
+                        desired_type,
+                        error,
+                        value,
+                        origin: s.origin(),
+                    })
+                }
             }
         }
         all
@@ -250,6 +262,7 @@ impl CompositeSource {
         CompositeConfigSourceValues {
             values,
             errors: Vec::new(),
+            overridden_errors: Vec::new(),
         }
     }
 
@@ -510,6 +523,7 @@ mod tests {
                         origin: ConfigSourceOrigin::EnvVar,
                     }],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
             (
@@ -520,6 +534,7 @@ mod tests {
                         origin: ConfigSourceOrigin::EnvVar,
                     }],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
             (
@@ -527,6 +542,7 @@ mod tests {
                 CompositeConfigSourceValues {
                     values: vec![],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
         ] {
@@ -550,6 +566,7 @@ mod tests {
                 origin: ConfigSourceOrigin::EnvVar,
             }],
             errors: vec![],
+            overridden_errors: vec![],
         };
         let result = source.get_all(key);
         assert_eq!(result, expected, "Failed for key: {:?}", key.as_str());
@@ -585,6 +602,7 @@ mod tests {
                         },
                     ],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
             (
@@ -595,6 +613,7 @@ mod tests {
                         origin: ConfigSourceOrigin::Default,
                     }],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
             (
@@ -602,6 +621,7 @@ mod tests {
                 CompositeConfigSourceValues {
                     values: vec![],
                     errors: vec![],
+                    overridden_errors: vec![],
                 },
             ),
         ] {
@@ -641,13 +661,13 @@ mod tests {
                         value: "foo".to_string(),
                         origin: ConfigSourceOrigin::Code,
                     },
-                    CompositeParseError {
-                        desired_type: "bool",
-                        error: "failed to parse configuration value bar as a boolean flag. Allowed values are true/false/1/0".into(),
-                        value: "bar".to_string(),
-                        origin: ConfigSourceOrigin::Default,
-                    },
                 ],
+                overridden_errors: vec![CompositeParseError {
+                    desired_type: "bool",
+                    error: "failed to parse configuration value bar as a boolean flag. Allowed values are true/false/1/0".into(),
+                    value: "bar".to_string(),
+                    origin: ConfigSourceOrigin::Default,
+                }],
             }
         )
     }
@@ -726,6 +746,7 @@ mod tests {
                     origin: ConfigSourceOrigin::Code,
                 }],
                 errors: vec![],
+                overridden_errors: vec![],
             }
         );
     }

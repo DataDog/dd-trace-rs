@@ -673,6 +673,14 @@ impl ConfigItemSourceUpdater<'_> {
                 result.errors
             );
         }
+        // A higher-precedence source sets the value in use, so these values don't matter
+        if !result.overridden_errors.is_empty() {
+            dd_warn!(
+                "Configuration: Error parsing overridden property {} - {:?}",
+                item.name().as_str(),
+                result.overridden_errors
+            );
+        }
 
         // Lowest precedence first, so that of two sources with the same origin, the one with the
         // higher precedence keeps the slot
