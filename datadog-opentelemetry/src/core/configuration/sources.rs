@@ -343,16 +343,17 @@ pub(crate) struct StableConfigSource {
 
 impl StableConfigSource {
     /// The local and fleet stable configurations, read from their files at the standard paths.
-    /// They're empty if the files are missing or invalid.
+    /// They're empty if the files are missing or invalid, and in unit tests, so that the files of
+    /// the machine running them don't change their results.
     fn from_files() -> (Self, Self) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(all(not(test), any(target_os = "linux", target_os = "macos", windows)))]
         {
             Self::from_paths(
                 Configurator::LOCAL_STABLE_CONFIGURATION_PATH,
                 Configurator::FLEET_STABLE_CONFIGURATION_PATH,
             )
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
         Self::from_configs(Vec::new())
     }
 
