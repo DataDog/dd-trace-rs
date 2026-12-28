@@ -279,6 +279,7 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> Duration {
 pub(crate) mod traces {
     use std::time::Duration;
 
+    use hyper::http::{HeaderName, HeaderValue};
     use percent_encoding::percent_decode_str;
 
     use super::{resolve_endpoint, resolve_protocol, resolve_timeout, TRACES};
@@ -304,7 +305,8 @@ pub(crate) mod traces {
     }
 
     /// The signal headers if set, else the generic ones: `k1=v1,k2=v2` with percent-encoded
-    /// values. Malformed entries are skipped.
+    /// values. Entries whose name or decoded value is not a valid HTTP header are skipped, so
+    /// the exporter never has to reject (and log) them.
     pub(crate) fn headers(config: &Config) -> Vec<(String, String)> {
         let headers = Some(config.otlp_traces_headers())
             .filter(|h| !h.trim().is_empty())
@@ -315,7 +317,9 @@ pub(crate) mod traces {
                 let (key, value) = pair.split_once('=')?;
                 let key = key.trim();
                 let value = percent_decode_str(value.trim()).decode_utf8_lossy();
-                (!key.is_empty()).then(|| (key.to_string(), value.into_owned()))
+                HeaderName::from_bytes(key.as_bytes()).ok()?;
+                HeaderValue::from_str(&value).ok()?;
+                Some((key.to_string(), value.into_owned()))
             })
             .collect()
     }
@@ -386,6 +390,23 @@ mod traces_tests {
         assert_eq!(
             headers("OTEL_EXPORTER_OTLP_TRACES_HEADERS= OTEL_EXPORTER_OTLP_HEADERS=g=1"),
             [("g".into(), "1".into())]
+        );
+    }
+
+    #[test]
+    fn traces_headers_drop_invalid_names_and_values() {
+        let headers = |env| traces::headers(&config(env));
+        // Invalid names, and values that decode to control characters, are dropped.
+        assert_eq!(
+            headers(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS=bad@name=1,bad/name=2,secret=abc%0A,nul=%00,ok=x%20y,Api-Key=v"
+            ),
+            [("ok".into(), "x y".into()), ("Api-Key".into(), "v".into())]
+        );
+        // The same applies to the generic headers.
+        assert_eq!(
+            headers("OTEL_EXPORTER_OTLP_HEADERS=secret=abc%0D%0A,good=1"),
+            [("good".into(), "1".into())]
         );
     }
 
