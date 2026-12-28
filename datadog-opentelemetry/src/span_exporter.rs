@@ -20,7 +20,7 @@ use libdd_data_pipeline::trace_exporter::{
 };
 use libdd_data_pipeline::OtlpProtocol as LibddOtlpProtocol;
 use libdd_shared_runtime::{BasicRuntime, BlockingRuntime, SharedRuntime, SharedRuntimeError};
-use libdd_trace_utils::span::span_pool::SpanPool;
+use libdd_trace_utils::span::{span_pool::SpanPool, SpanText};
 use opentelemetry::Context;
 use opentelemetry_sdk::{trace::SpanData, Resource};
 
@@ -28,7 +28,7 @@ use crate::{
     configuration::{Config, OtlpProtocol},
     core::telemetry_session,
     ddtrace_transform,
-    mappings::{CachedConfig, SpanStr},
+    mappings::{CachedConfig, DdSpan, SpanStr, W3C_TRACESTATE_KEY},
     otlp_utils::traces,
 };
 
@@ -503,7 +503,7 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
             // outlives the pooled chunks holding them.
             let span_pool: &SpanPool<SpanStr<'_>> =
                 unsafe { std::mem::transmute::<&SpanPool<SpanStr<'static>>, _>(&self.span_pool) };
-            let dd_trace_chunks = trace_chunks
+            let mut dd_trace_chunks = trace_chunks
                 .iter()
                 .map(|chunk| {
                     ddtrace_transform::otel_trace_chunk_to_dd_trace_chunk(
@@ -515,6 +515,12 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
                     )
                 })
                 .collect::<Vec<_>>();
+            if traces::enabled(&self.config) {
+                dd_trace_chunks
+                    .iter_mut()
+                    .flatten()
+                    .for_each(use_otlp_tracestate_key);
+            }
 
             let services = dd_trace_chunks
                 .iter()
@@ -567,6 +573,8 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
     }
 }
 
+const OTLP_TRACESTATE_KEY: &str = "tracestate";
+
 /// An OTLP timeout of 0 means no limit; `set_connection_timeout` would turn it into an immediate
 /// deadline, so it is replaced by the largest 32-bit millisecond value.
 fn otlp_connection_timeout_ms(timeout: Duration) -> u64 {
@@ -574,6 +582,18 @@ fn otlp_connection_timeout_ms(timeout: Duration) -> u64 {
         return u64::from(u32::MAX);
     }
     timeout.as_millis() as u64
+}
+
+/// libdatadog fills the OTLP `Span.trace_state` from the `tracestate` tag, where the native
+/// payload carries `w3c.tracestate`.
+fn use_otlp_tracestate_key(span: &mut DdSpan<'_>) {
+    if let Some(tracestate) = span
+        .meta
+        .remove(&SpanStr::from_static_str(W3C_TRACESTATE_KEY))
+    {
+        span.meta
+            .insert(SpanStr::from_static_str(OTLP_TRACESTATE_KEY), tracestate);
+    }
 }
 
 /// The deadline for a whole OTLP batch export, retries and backoff included: the exporter applies

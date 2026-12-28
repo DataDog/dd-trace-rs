@@ -80,6 +80,9 @@ type DdSpanEvent<'a> = libdd_trace_utils::span::v04::SpanEvent<CowStr<'a>>;
 /// OpenTelemetry links always carry trace flags, so it is always set.
 const SPAN_LINK_FLAGS_SET: u32 = 1 << 31;
 
+/// The tag carrying the W3C `tracestate` of a span in the native payload.
+pub(crate) const W3C_TRACESTATE_KEY: &str = "w3c.tracestate";
+
 type DdSpanLink<'a> = libdd_trace_utils::span::v04::SpanLink<CowStr<'a>>;
 type DdAnyValue<'a> = libdd_trace_utils::span::v04::AttributeAnyValue<CowStr<'a>>;
 type DdAttributeAnyValue<'a> = libdd_trace_utils::span::v04::AttributeAnyValue<CowStr<'a>>;
@@ -853,7 +856,7 @@ pub fn otel_span_to_dd_span<'a>(
     let tracestate_header = otel_span.span_context.trace_state().header();
     if !tracestate_header.is_empty() {
         dd_span.meta.insert(
-            SpanStr::from_static_str("w3c.tracestate"),
+            SpanStr::from_static_str(W3C_TRACESTATE_KEY),
             SpanStr::from_bump(alloc, &tracestate_header),
         );
     }

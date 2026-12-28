@@ -19,7 +19,10 @@ use std::time::Duration;
 
 use datadog_opentelemetry::configuration::{Config, ConfigBuilder};
 use datadog_opentelemetry::make_test_tracer;
-use opentelemetry::trace::{SpanBuilder, TracerProvider};
+use opentelemetry::trace::{
+    SpanBuilder, SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    TracerProvider,
+};
 use opentelemetry::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -207,12 +210,17 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// The default Datadog sampler keeps all root spans (rate 1.0), so a normally-started span is
 /// sampled — and therefore exported — without forcing a sampling decision on the span builder.
 fn emit_one_sampled_span(cfg: ConfigBuilder) {
+    emit_one_sampled_span_with_parent(cfg, &Context::new());
+}
+
+/// Like [`emit_one_sampled_span`], with the span started in `parent`.
+fn emit_one_sampled_span_with_parent(cfg: ConfigBuilder, parent: &Context) {
     let cfg = Arc::new(cfg.build());
     let tracer_provider = make_test_tracer(cfg).tracer_provider;
     let tracer = tracer_provider.tracer("otlp-trace-export-test");
     let span = SpanBuilder::from_name("otlp.test.span")
         .with_kind(opentelemetry::trace::SpanKind::Server)
-        .start_with_context(&tracer, &Context::new());
+        .start_with_context(&tracer, parent);
     drop(span);
     tracer_provider.force_flush().expect("force_flush failed");
     tracer_provider.shutdown().expect("shutdown failed");
@@ -530,4 +538,50 @@ async fn test_resource_attributes_are_exported_on_the_otlp_resource() {
     assert_eq!(values("service.version"), ["1.2.3"]);
     assert_eq!(values("telemetry.sdk.name"), ["datadog"]);
     assert_eq!(values("_dd.sdk.otlp_export"), ["true"]);
+}
+
+/// The W3C `tracestate` of a span is exported in the OTLP `Span.trace_state`, not as the
+/// `w3c.tracestate` attribute of the native payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tracestate_is_exported_in_the_otlp_trace_state() {
+    let mut collector = MockCollector::start().await;
+
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-tracestate-svc".to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_otlp_traces_protocol("http/json".to_string());
+
+    let remote_parent = SpanContext::new(
+        TraceId::from(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+        SpanId::from(0x0123_4567_89ab_cdef),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::from_key_value([("vendor", "value"), ("other", "state")]).unwrap(),
+    );
+    let parent = Context::new().with_remote_span_context(remote_parent);
+    tokio::task::spawn_blocking(move || emit_one_sampled_span_with_parent(cfg, &parent))
+        .await
+        .unwrap();
+
+    let request = collector
+        .next_request_with_path("/v1/traces")
+        .await
+        .expect("did not receive an OTLP /v1/traces request");
+    let json: serde_json::Value =
+        serde_json::from_str(&request.body).expect("OTLP body was not valid JSON");
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+
+    assert_eq!(span["traceState"], "vendor=value,other=state");
+    let attribute_keys: Vec<&str> = span["attributes"]
+        .as_array()
+        .expect("missing span attributes")
+        .iter()
+        .filter_map(|attribute| attribute["key"].as_str())
+        .collect();
+    assert!(
+        !attribute_keys.contains(&"w3c.tracestate"),
+        "w3c.tracestate should not be an OTLP attribute: {attribute_keys:?}"
+    );
 }
