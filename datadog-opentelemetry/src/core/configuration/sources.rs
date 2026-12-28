@@ -186,20 +186,10 @@ impl CompositeSource {
         &self,
         name: SupportedConfigurations,
     ) -> CompositeConfigSourceResult<T::Parsed> {
-        let desired_type = std::any::type_name::<T::Parsed>();
         let mut errors = Vec::new();
         for s in &self.sources {
-            match s.get(name.as_str()).and_then(|value| {
-                T::parse(&value).map_err(|e| ConfigSourceError::FailedParsing {
-                    desired_type,
-                    error: Cow::Owned(e.to_string()),
-                    value,
-                })
-            }) {
+            match Self::get_from_source::<T>(s.as_ref(), name) {
                 Ok(v) => {
-                    if name.is_deprecated() {
-                        dd_warn!("Configuration {} is deprecated and will be removed in the next major release.", name.as_str());
-                    }
                     return CompositeConfigSourceResult {
                         name,
                         value: Some(ConfigKey {
@@ -209,37 +199,7 @@ impl CompositeSource {
                         errors,
                     };
                 }
-                Err(ConfigSourceError::Missing) => match s.get_alias_value(name).and_then(|value| {
-                    T::parse(&value).map_err(|e| ConfigSourceError::FailedParsing {
-                        desired_type,
-                        error: Cow::Owned(e.to_string()),
-                        value,
-                    })
-                }) {
-                    Ok(v) => {
-                        return CompositeConfigSourceResult {
-                            name,
-                            value: Some(ConfigKey {
-                                value: v,
-                                origin: s.origin(),
-                            }),
-                            errors,
-                        };
-                    }
-                    Err(ConfigSourceError::Missing) => continue,
-                    Err(ConfigSourceError::FailedParsing {
-                        error,
-                        value,
-                        desired_type,
-                    }) => {
-                        errors.push(CompositeParseError {
-                            desired_type,
-                            error,
-                            value,
-                            origin: s.origin(),
-                        });
-                    }
-                },
+                Err(ConfigSourceError::Missing) => continue,
                 Err(ConfigSourceError::FailedParsing {
                     error,
                     value,
@@ -258,6 +218,70 @@ impl CompositeSource {
             name,
             value: None,
             errors,
+        }
+    }
+
+    /// The first non-empty value of `name`, or else of a `fallback` key, e.g. the OpenTelemetry
+    /// key of a Datadog one. Each source is looked up for `name` and then `fallback` before the
+    /// next source, so `name` only wins over `fallback` within one source.
+    pub fn get_non_empty_with_fallback(
+        &self,
+        name: SupportedConfigurations,
+        fallback: SupportedConfigurations,
+    ) -> CompositeConfigSourceResult<String> {
+        self.get_first_non_empty(name, &[name, fallback])
+    }
+
+    /// The first non-empty value of `keys`, source by source
+    fn get_first_non_empty(
+        &self,
+        name: SupportedConfigurations,
+        keys: &[SupportedConfigurations],
+    ) -> CompositeConfigSourceResult<String> {
+        for s in &self.sources {
+            for &key in keys {
+                if let Ok(value) = Self::get_from_source::<String>(s.as_ref(), key) {
+                    if !value.is_empty() {
+                        return CompositeConfigSourceResult {
+                            name: key,
+                            value: Some(ConfigKey {
+                                value,
+                                origin: s.origin(),
+                            }),
+                            errors: Vec::new(),
+                        };
+                    }
+                }
+            }
+        }
+        CompositeConfigSourceResult {
+            name,
+            value: None,
+            errors: Vec::new(),
+        }
+    }
+
+    /// The value of `name` in one source, from its own key or else from one of its aliases
+    fn get_from_source<T: ConfigParser>(
+        source: &dyn ConfigurationSource,
+        name: SupportedConfigurations,
+    ) -> ConfigSourceResult<T::Parsed> {
+        let parse = |value: String| {
+            T::parse(&value).map_err(|e| ConfigSourceError::FailedParsing {
+                desired_type: std::any::type_name::<T::Parsed>(),
+                error: Cow::Owned(e.to_string()),
+                value,
+            })
+        };
+        match source.get(name.as_str()).and_then(parse) {
+            Ok(v) => {
+                if name.is_deprecated() {
+                    dd_warn!("Configuration {} is deprecated and will be removed in the next major release.", name.as_str());
+                }
+                Ok(v)
+            }
+            Err(ConfigSourceError::Missing) => source.get_alias_value(name).and_then(parse),
+            Err(e) => Err(e),
         }
     }
 }

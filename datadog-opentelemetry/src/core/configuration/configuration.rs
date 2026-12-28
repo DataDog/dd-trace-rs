@@ -724,10 +724,10 @@ impl ConfigItemSourceUpdater<'_> {
         }
     }
 
-    /// Like [`Self::update_non_empty_string`], but uses the first non-empty value among the
-    /// ConfigItem's own key and a `fallback` key (the primary takes precedence). An empty
-    /// value on either key is treated the same as the key being absent. If neither key has a
-    /// non-empty value, the default is returned.
+    /// Like [`Self::update_non_empty_string`], but with a `fallback` key: the ConfigItem's own
+    /// key only takes precedence over `fallback` within one source, as in the other tracers. An
+    /// empty value on either key is treated the same as the key being absent. If neither key has
+    /// a non-empty value, the default is returned.
     pub fn update_non_empty_string_with_fallback<ParsedConfig, ConfigItemType>(
         &self,
         default: ConfigItemType,
@@ -738,18 +738,10 @@ impl ConfigItemSourceUpdater<'_> {
         ParsedConfig: Clone + ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
     {
-        // Use the primary key if it has a non-empty value; otherwise fall back to `fallback`.
-        let result = self.sources.get(default.name());
-        let result = match result.value {
-            Some(ref config_key) if !config_key.value.is_empty() => result,
-            _ => self.sources.get(fallback),
-        };
-        match result.value {
-            Some(ref config_key) if !config_key.value.is_empty() => {
-                self.apply_result(default, result, transform)
-            }
-            _ => default,
-        }
+        let result = self
+            .sources
+            .get_non_empty_with_fallback(default.name(), fallback);
+        self.apply_result(default, result, transform)
     }
 
     /// Updates a ConfigItem from sources with parsed value and transformation
@@ -5464,6 +5456,46 @@ mod tests {
     }
 
     #[test]
+    fn test_stable_config_otel_fallback() {
+        // The DD key only wins over the OTEL key within one source: an env OTEL key wins over a
+        // local stable configuration DD key
+        let sources = stable_config_sources(
+            &[
+                ("DD_SERVICE", "local-service"),
+                ("DD_TRACE_PROPAGATION_STYLE", "datadog"),
+            ],
+            &[
+                ("OTEL_SERVICE_NAME", "otel-service"),
+                ("OTEL_PROPAGATORS", "b3"),
+            ],
+            &[],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.service(), "otel-service");
+        assert_eq!(config.service.source(), ConfigSourceOrigin::EnvVar);
+        assert_eq!(
+            config.trace_propagation_style(),
+            Some([TracePropagationStyle::B3SingleHeader].as_slice())
+        );
+
+        // Within one source, the DD key wins
+        let sources = stable_config_sources(
+            &[],
+            &[],
+            &[
+                ("DD_SERVICE", "fleet-service"),
+                ("OTEL_SERVICE_NAME", "otel-service"),
+            ],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.service(), "fleet-service");
+        assert_eq!(
+            config.service.source(),
+            ConfigSourceOrigin::FleetStableConfig
+        );
+    }
+
+    #[test]
     fn test_stable_config_telemetry() {
         let sources =
             stable_config_sources(&[("DD_VERSION", "local")], &[], &[("DD_ENV", "fleet")]);
@@ -6196,12 +6228,11 @@ mod tests {
     }
 
     #[test]
-    fn test_dd_style_in_lower_priority_source_beats_otel_propagators_in_higher() {
-        // DD_TRACE_PROPAGATION_STYLE present in ANY source beats OTEL_PROPAGATORS: the fallback
-        // helper checks the primary key across all sources before consulting the fallback. Here
+    fn test_otel_propagators_in_higher_priority_source_beats_dd_style_in_lower() {
+        // DD_TRACE_PROPAGATION_STYLE only beats OTEL_PROPAGATORS within one source: here
         // OTEL_PROPAGATORS sits in the higher-precedence (first-added) source and DD style in the
-        // lower-precedence (second-added) source, yet DD style still wins. This tests the
-        // cross-source behavior that the fallback helper uses.
+        // lower-precedence (second-added) source, so OTEL_PROPAGATORS wins, as in the other
+        // tracers.
         let mut sources = CompositeSource::new();
         sources.add_source(HashMapSource::from_iter(
             [("OTEL_PROPAGATORS", "b3")],
@@ -6214,7 +6245,7 @@ mod tests {
         let config = Config::builder_with_sources(&sources).build();
         assert_eq!(
             config.trace_propagation_style(),
-            Some(vec![TracePropagationStyle::Datadog]).as_deref()
+            Some(vec![TracePropagationStyle::B3SingleHeader]).as_deref()
         );
     }
 
