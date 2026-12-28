@@ -185,7 +185,7 @@ impl CompositeSource {
         &self,
         name: SupportedConfigurations,
     ) -> CompositeConfigSourceValues<T::Parsed> {
-        self.get_parse_all_skipping::<T>(name, false)
+        self.get_parse_all_keys::<T>(&[name], false)
     }
 
     /// Like [`Self::get_parse_all`], but a blank value is treated as missing
@@ -193,12 +193,24 @@ impl CompositeSource {
         &self,
         name: SupportedConfigurations,
     ) -> CompositeConfigSourceValues<T::Parsed> {
-        self.get_parse_all_skipping::<T>(name, true)
+        self.get_parse_all_keys::<T>(&[name], true)
     }
 
-    fn get_parse_all_skipping<T: ConfigParser>(
+    /// Like [`Self::get_parse_all_non_blank`], but with a `fallback` key, e.g. the OpenTelemetry
+    /// key of a Datadog one. Each source gives the value of `name`, or else of `fallback`, so
+    /// `name` only wins over `fallback` within one source.
+    pub fn get_parse_all_non_blank_with_fallback<T: ConfigParser>(
         &self,
         name: SupportedConfigurations,
+        fallback: SupportedConfigurations,
+    ) -> CompositeConfigSourceValues<T::Parsed> {
+        self.get_parse_all_keys::<T>(&[name, fallback], true)
+    }
+
+    /// The value of each source: the one of the first key it sets
+    fn get_parse_all_keys<T: ConfigParser>(
+        &self,
+        keys: &[SupportedConfigurations],
         skip_blank: bool,
     ) -> CompositeConfigSourceValues<T::Parsed> {
         let mut all = CompositeConfigSourceValues {
@@ -207,17 +219,21 @@ impl CompositeSource {
             overridden_errors: Vec::new(),
         };
         for s in &self.sources {
-            match Self::get_from_source::<T>(s.as_ref(), name, skip_blank) {
-                Ok(value) => all.values.push(ConfigKey {
+            let result = keys
+                .iter()
+                .map(|&key| Self::get_from_source::<T>(s.as_ref(), key, skip_blank))
+                .find(|result| !matches!(result, Err(ConfigSourceError::Missing)));
+            match result {
+                Some(Ok(value)) => all.values.push(ConfigKey {
                     value,
                     origin: s.origin(),
                 }),
-                Err(ConfigSourceError::Missing) => {}
-                Err(ConfigSourceError::FailedParsing {
+                None | Some(Err(ConfigSourceError::Missing)) => {}
+                Some(Err(ConfigSourceError::FailedParsing {
                     error,
                     value,
                     desired_type,
-                }) => {
+                })) => {
                     let errors = if all.values.is_empty() {
                         &mut all.errors
                     } else {

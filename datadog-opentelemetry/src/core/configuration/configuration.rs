@@ -168,6 +168,23 @@ impl ConfigParser for OtlpProtocolParser {
     }
 }
 
+/// Parses a comma-separated list of propagation styles. An unsupported style is skipped with a
+/// warning, and a list without any supported style fails to parse, so that a lower-precedence
+/// source or the default is used instead of disabling propagation.
+struct PropagationStyles;
+
+impl ConfigParser for PropagationStyles {
+    type Parsed = Vec<TracePropagationStyle>;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<Self::Parsed, String> {
+        match TracePropagationStyle::from_tags(Some(cfg.split(',').map(str::to_owned).collect())) {
+            Some(styles) if !styles.is_empty() => Ok(styles),
+            _ => Err(format!("No supported propagation style in {cfg:?}")),
+        }
+    }
+}
+
 /// Parses a metrics temporality preference. An invalid preference fails to parse, so a
 /// lower-precedence source is used instead.
 struct TemporalityPreference;
@@ -798,6 +815,25 @@ impl ConfigItemSourceUpdater<'_> {
         let result = self
             .sources
             .get_all_non_empty_with_fallback(default.name(), fallback);
+        self.apply_result(default, result, transform)
+    }
+
+    /// Like [`Self::update_parsed_with_transform`], but a blank value is treated as missing, and
+    /// with a `fallback` key that `default`'s own key only takes precedence over within one source
+    fn update_parsed_non_blank_with_fallback<Parser, ConfigItemType>(
+        &self,
+        default: ConfigItemType,
+        fallback: SupportedConfigurations,
+        transform: impl Fn(Parser::Parsed) -> ConfigItemType::Value,
+    ) -> ConfigItemType
+    where
+        Parser: ConfigParser,
+        ConfigItemType: ValueSourceUpdater,
+        ConfigItemType::Value: ConfigurationValueProvider,
+    {
+        let result = self
+            .sources
+            .get_parse_all_non_blank_with_fallback::<Parser>(default.name(), fallback);
         self.apply_result(default, result, transform)
     }
 
@@ -1720,27 +1756,17 @@ impl Config {
             ),
             trace_propagation_behavior_extract: cisu
                 .update_parsed(default.trace_propagation_behavior_extract),
-            // OTEL_PROPAGATORS is an alias/fallback for DD_TRACE_PROPAGATION_STYLE. An empty
+            // OTEL_PROPAGATORS is an alias/fallback for DD_TRACE_PROPAGATION_STYLE. A blank
             // value on either key is treated as unset (consistent with the OTEL_SERVICE_NAME
-            // fallback). A value that parses to no recognized styles (e.g. only unsupported
-            // OpenTelemetry propagators like "jaeger") also falls back to the default rather
-            // than silently disabling propagation.
-            trace_propagation_style: {
-                let default_style = default.trace_propagation_style.value().clone();
-                cisu.update_non_empty_string_with_fallback(
+            // fallback). A value without any supported style (e.g. only unsupported
+            // OpenTelemetry propagators like "jaeger") fails to parse, so a lower-precedence
+            // source or the default is used rather than silently disabling propagation.
+            trace_propagation_style: cisu
+                .update_parsed_non_blank_with_fallback::<PropagationStyles, _>(
                     default.trace_propagation_style,
                     SupportedConfigurations::OTEL_PROPAGATORS,
-                    move |styles| match TracePropagationStyle::from_tags(Some(match DdTags::parse(
-                        &styles,
-                    ) {
-                        Ok(tags) => tags,
-                        Err(e) => match e {},
-                    })) {
-                        Some(styles) if styles.is_empty() => default_style.clone(),
-                        other => other,
-                    },
-                )
-            },
+                    Some,
+                ),
             trace_propagation_style_extract: cisu.update_parsed_with_transform::<DdTags, _>(
                 default.trace_propagation_style_extract,
                 |tags| TracePropagationStyle::from_tags(Some(tags)),
@@ -5515,6 +5541,30 @@ mod tests {
         let mut builder = Config::builder_with_sources(&sources);
         builder.set_env("code".to_owned());
         assert_eq!(builder.build().env(), Some("code"));
+    }
+
+    #[test]
+    fn test_stable_config_invalid_propagation_style_falls_back() {
+        // A fleet value without any supported style, on either key, doesn't hide the environment
+        // styles
+        for fleet in [
+            ("DD_TRACE_PROPAGATION_STYLE", "invalid"),
+            ("OTEL_PROPAGATORS", "jaeger"),
+            ("DD_TRACE_PROPAGATION_STYLE", " "),
+        ] {
+            let sources =
+                stable_config_sources(&[], &[("DD_TRACE_PROPAGATION_STYLE", "b3")], &[fleet]);
+            let config = Config::builder_with_sources(&sources).build();
+            assert_eq!(
+                config.trace_propagation_style(),
+                Some([TracePropagationStyle::B3SingleHeader].as_slice()),
+                "fleet {fleet:?}"
+            );
+            assert_eq!(
+                config.trace_propagation_style.source(),
+                ConfigSourceOrigin::EnvVar
+            );
+        }
     }
 
     #[test]
