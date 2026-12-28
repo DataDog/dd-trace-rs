@@ -23,6 +23,7 @@
 mod configuration;
 pub(crate) mod remote_config;
 mod sources;
+mod stable_config;
 mod supported_configurations;
 
 pub use configuration::{

@@ -3700,9 +3700,8 @@ mod tests {
     use super::Config;
     use super::*;
     use crate::core::configuration::query_string_obfuscation::DEFAULT_QUERY_STRING_PATTERN;
-    use crate::core::configuration::sources::{
-        CompositeSource, ConfigSourceOrigin, HashMapSource, StableConfigSource,
-    };
+    use crate::core::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
+    use crate::core::configuration::stable_config::StableConfigSource;
     use crate::propagation::config::{get_extractors, get_injectors};
     use libdd_library_config::{LibraryConfig, LibraryConfigSource};
 
