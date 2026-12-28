@@ -481,3 +481,53 @@ async fn test_otlp_timeout_bounds_the_whole_batch_export() {
         "the export took {elapsed:?}, longer than one timeout budget per attempt would allow"
     );
 }
+
+/// The resource attributes and the global tags are exported on the OTLP `Resource`, next to the
+/// service, environment and version that libdatadog sets itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_resource_attributes_are_exported_on_the_otlp_resource() {
+    let mut collector = MockCollector::start().await;
+
+    let mut cfg = Config::builder();
+    cfg.set_service("otlp-resource-svc".to_string())
+        .set_env("test".to_string())
+        .set_version("1.2.3".to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_otlp_traces_protocol("http/json".to_string())
+        .set_otel_resource_attributes(vec![
+            ("team".to_string(), "payments".to_string()),
+            ("region".to_string(), "from-otel".to_string()),
+        ])
+        .set_global_tags(vec![("region".to_string(), "from-dd-tags".to_string())]);
+
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
+
+    let request = collector
+        .next_request_with_path("/v1/traces")
+        .await
+        .expect("did not receive an OTLP /v1/traces request");
+    let json: serde_json::Value =
+        serde_json::from_str(&request.body).expect("OTLP body was not valid JSON");
+    let attributes = json["resourceSpans"][0]["resource"]["attributes"]
+        .as_array()
+        .expect("missing resource attributes");
+    let values = |key: &str| -> Vec<&str> {
+        attributes
+            .iter()
+            .filter(|attribute| attribute["key"] == key)
+            .filter_map(|attribute| attribute["value"]["stringValue"].as_str())
+            .collect()
+    };
+
+    assert_eq!(values("team"), ["payments"]);
+    assert_eq!(values("region"), ["from-dd-tags"]);
+    assert_eq!(values("service.name"), ["otlp-resource-svc"]);
+    assert_eq!(values("deployment.environment.name"), ["test"]);
+    assert_eq!(values("service.version"), ["1.2.3"]);
+    assert_eq!(values("telemetry.sdk.name"), ["datadog"]);
+    assert_eq!(values("_dd.sdk.otlp_export"), ["true"]);
+}

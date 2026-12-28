@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     pin::Pin,
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -335,6 +336,7 @@ fn build_on_dedicated_thread(
         // We assume a single span is ~500 bytes.
         // The buffer buffers at most 5MB, which is 10 000 spans
         span_pool: SpanPool::with_capacity(10_000),
+        otlp_resource: None,
     };
 
     let (trace_buffer, worker) =
@@ -440,6 +442,38 @@ struct SpanDataExport {
     cached_config: CachedConfig,
     config: Arc<Config>,
     span_pool: SpanPool<SpanStr<'static>>,
+    /// The resource last given to the OTLP exporter, to update it only when it changes.
+    otlp_resource: Option<Arc<Resource>>,
+}
+
+impl SpanDataExport {
+    /// Forwards the resource attributes and the global tags to the OTLP exporter, which puts them
+    /// on the OTLP `Resource`. libdatadog keeps its own service, env, version and SDK attributes.
+    fn update_otlp_resource_attributes(&mut self, resource: &Arc<Resource>) {
+        let unchanged = self
+            .otlp_resource
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, resource));
+        if unchanged || !traces::enabled(&self.config) {
+            return;
+        }
+        self.trace_exporter
+            .set_otlp_resource_attributes(otlp_resource_attributes(&self.config, resource));
+        self.otlp_resource = Some(Arc::clone(resource));
+    }
+}
+
+/// The resource attributes as strings, with the global tags (`DD_TAGS`) taking precedence.
+fn otlp_resource_attributes(config: &Config, resource: &Resource) -> BTreeMap<String, String> {
+    resource
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.as_str().into_owned()))
+        .chain(
+            config
+                .global_tags()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        )
+        .collect()
 }
 
 impl Export<Vec<BufferedSpan>> for SpanDataExport {
@@ -456,6 +490,7 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
         // `flush_and_wait`); in that case we also drain buffered client-computed stats.
         Box::pin(async move {
             let resource = self.otel_resource.load_full();
+            self.update_otlp_resource_attributes(&resource);
             let alloc = bumpalo::Bump::new();
 
             // SAFETY: we cast the lifetime of the pool from 'static to 'a
