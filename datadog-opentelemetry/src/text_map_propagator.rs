@@ -123,14 +123,21 @@ impl DatadogPropagator {
         let trace_propagation_data = self.registry.get_trace_propagation_data(trace_id);
         let is_trace_registered = trace_propagation_data.is_some();
         let mut propagation_data = trace_propagation_data.unwrap_or_default();
+        let extracted_data = (!is_trace_registered)
+            .then(|| cx.get::<DatadogExtractData>())
+            .flatten();
 
-        // get Trace's sampling decision and if it is not present obtain it from otel's SpanContext
-        // flags
+        // get Trace's sampling decision and if it is not present fall back to extracted data
+        // (for remote contexts injected before any local span starts) or otel's SpanContext flags
         let sampling = if let Some(priority) = propagation_data.sampling_decision.priority {
             Sampling {
                 priority: Some(priority),
                 mechanism: propagation_data.sampling_decision.mechanism,
             }
+        } else if let Some(extracted_sampling) = extracted_data
+            .filter(|d| otel_span_context.is_remote() && d.sampling.priority.is_some())
+        {
+            extracted_sampling.sampling
         } else {
             Sampling {
                 priority: Some(if otel_span_context.trace_flags().is_sampled() {
@@ -151,16 +158,18 @@ impl DatadogPropagator {
             Some(InjectTraceState::from_header(otel_tracestate.header()))
         };
 
-        // If the trace is not registered yet, fall back to the `ot` value that was
-        // extracted from the incoming context (if any).
+        // If the trace is not registered yet, fall back to the `ot` and `origin` values
+        // attached to the incoming context (if any).
         let ot = match propagation_data.ot.take() {
             Some(ot) => Some(ot),
-            None if !is_trace_registered => cx
-                .get::<DatadogExtractData>()
-                .and_then(|data| data.ot.clone()),
-            None => None,
+            None => extracted_data.and_then(|data| data.ot.clone()),
         };
         let ot = ot.as_deref().and_then(ot_sanitize);
+
+        let origin = propagation_data
+            .origin
+            .as_deref()
+            .or_else(|| extracted_data.and_then(|data| data.origin.as_deref()));
 
         let tags = if let Some(propagation_tags) = &mut propagation_data.tags {
             propagation_tags
@@ -173,7 +182,7 @@ impl DatadogPropagator {
             span_id: u64::from_be_bytes(otel_span_context.span_id().to_bytes()),
             is_remote: otel_span_context.is_remote(),
             sampling,
-            origin: propagation_data.origin.as_deref(),
+            origin,
             tags,
             tracestate,
             ot_member: ot.as_deref(),
@@ -316,7 +325,7 @@ pub mod tests {
     };
 
     use crate::propagation::{
-        context::Tracestate,
+        context::{Sampling, Tracestate},
         tracecontext::{TRACEPARENT_KEY, TRACESTATE_KEY},
     };
 
@@ -1418,6 +1427,117 @@ pub mod tests {
         assert!(
             cx.get::<DatadogExtractData>().is_none(),
             "Restart with no headers must not attach DatadogExtractData"
+        );
+    }
+
+    #[test]
+    fn inject_context_propagates_decorated_test_context_without_local_span() {
+        use datadog_telemetry_api::DatadogTelemetryApi as _;
+
+        let components = crate::tracing().init_local();
+        let test_trace_id = 0x1122_3344_5566_7788u64;
+        let test_span_id = 0xAABB_CCDD_EEFF_0011u64;
+
+        let base_cx =
+            datadog_telemetry_api::test_context::context_from_ids(test_trace_id, test_span_id);
+        let decorated_cx = components.datadog_telemetry.decorate_test_context(base_cx);
+
+        let mut headers = HashMap::new();
+        components
+            .propagator
+            .inject_context(&decorated_cx, &mut headers);
+
+        assert_eq!(
+            headers.get("x-datadog-trace-id").map(String::as_str),
+            Some(test_trace_id.to_string().as_str())
+        );
+        assert_eq!(
+            headers.get("x-datadog-parent-id").map(String::as_str),
+            Some(test_span_id.to_string().as_str())
+        );
+        assert_eq!(
+            headers
+                .get("x-datadog-sampling-priority")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get("x-datadog-origin").map(String::as_str),
+            Some("ciapp-test")
+        );
+        assert_eq!(
+            headers.get("traceparent").map(String::as_str),
+            Some("00-00000000000000001122334455667788-aabbccddeeff0011-01")
+        );
+        let _ = components
+            .tracer_provider
+            .shutdown_with_timeout(std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn inject_context_extracted_sampling_fallback_applies_only_to_remote_spans() {
+        let propagator = get_propagator(Some(vec![
+            TracePropagationStyle::Datadog,
+            TracePropagationStyle::TraceContext,
+        ]));
+        let trace_id = TraceId::from(0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736_u128);
+        let span_id = SpanId::from(0x00f0_67aa_0ba9_02b7_u64);
+
+        let extracted = DatadogExtractData {
+            sampling: Sampling {
+                priority: Some(priority::USER_KEEP),
+                mechanism: Some(mechanism::MANUAL),
+            },
+            ..Default::default()
+        };
+
+        // Case 1: Local (non-remote) span on an unregistered trace with unsampled TraceFlags
+        // (e.g. a stock OTel provider with an AlwaysOff sampler) must preserve its local
+        // unsampled decision instead of inheriting the extracted keep priority.
+        let local_span_ctx = OtelSpanContext::new(
+            trace_id,
+            span_id,
+            TraceFlags::default(),
+            false,
+            TraceState::NONE,
+        );
+        let local_cx = Context::new()
+            .with_value(extracted.clone())
+            .with_span(TestSpan(local_span_ctx));
+        let mut local_headers = HashMap::new();
+        propagator.inject_context(&local_cx, &mut local_headers);
+
+        assert_eq!(
+            Extractor::get(&local_headers, TRACEPARENT_KEY),
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+        );
+        assert_eq!(
+            Extractor::get(&local_headers, "x-datadog-sampling-priority"),
+            Some("0")
+        );
+
+        // Case 2: Remote span context on an unregistered trace still falls back to
+        // DatadogExtractData's sampling priority.
+        let remote_span_ctx = OtelSpanContext::new(
+            trace_id,
+            span_id,
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::NONE,
+        );
+        let remote_cx = Context::new()
+            .with_value(extracted)
+            .with_remote_span_context(remote_span_ctx);
+        let mut remote_headers = HashMap::new();
+        propagator.inject_context(&remote_cx, &mut remote_headers);
+
+        assert_eq!(
+            Extractor::get(&remote_headers, TRACEPARENT_KEY),
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        );
+        assert_eq!(
+            Extractor::get(&remote_headers, "x-datadog-sampling-priority"),
+            Some("2")
         );
     }
 }

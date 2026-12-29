@@ -485,7 +485,7 @@ pub struct TraceRegistryMetrics {
 
 pub(crate) struct DatadogSpanProcessor {
     registry: TraceRegistry,
-    span_exporter: DatadogExporter,
+    span_exporter: Arc<DatadogExporter>,
     resource: Arc<RwLock<Resource>>,
     config: Arc<Config>,
     telemetry_user: Mutex<Option<TelemetryUser<'static>>>,
@@ -509,7 +509,11 @@ impl DatadogSpanProcessor {
         // thread (never on this caller's thread), so a failed init can't drop a
         // tokio runtime inline here — which would panic when `new` runs inside an
         // existing runtime
-        let span_exporter = DatadogExporter::new(config.clone(), agent_response_handler)?;
+        let span_exporter = Arc::new(DatadogExporter::new(
+            config.clone(),
+            agent_response_handler,
+        )?);
+        crate::test_context::register_exporter(Arc::downgrade(&span_exporter));
 
         if config.remote_config_enabled() && config.enabled() {
             if let Err(e) =

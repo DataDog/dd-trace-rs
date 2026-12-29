@@ -292,8 +292,20 @@ struct Telemetry {
     log_collection_enabled: bool,
 }
 
+/// Initializes the global telemetry worker unless telemetry is disabled in `config`.
 pub fn init_telemetry(config: &Config) {
-    init_telemetry_inner(config, None, &TELEMETRY);
+    init_telemetry_if_enabled(config, None, &TELEMETRY);
+}
+
+fn init_telemetry_if_enabled(
+    config: &Config,
+    custom_handle: Option<Box<dyn TelemetryHandle>>,
+    telemetry_cell: &TelemetryCell,
+) {
+    if !config.telemetry_enabled() {
+        return;
+    }
+    init_telemetry_inner(config, custom_handle, telemetry_cell);
 }
 
 fn init_telemetry_inner(
@@ -1082,6 +1094,21 @@ mod tests {
         let handle = test_report_dependencies(&config);
         assert_eq!(handle.dependencies.len(), 1);
         assert!(handle.logs.is_empty());
+    }
+
+    #[test]
+    fn test_init_telemetry_if_enabled_skips_worker_when_disabled() {
+        let config = Config::builder().set_telemetry_enabled(false).build();
+        let telemetry_cell = OnceLock::new();
+        super::init_telemetry_if_enabled(
+            &config,
+            Some(Box::new(TestTelemetryHandle::new())),
+            &telemetry_cell,
+        );
+        assert!(
+            telemetry_cell.get().is_none(),
+            "disabled telemetry must not initialize a worker"
+        );
     }
 
     /// Tests whose checks depend on whether the build script collected: CI also runs them
