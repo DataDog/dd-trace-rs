@@ -616,12 +616,15 @@ fn otlp_config(collector: &MockCollector, service: &str) -> ConfigBuilder {
     cfg
 }
 
-/// Returns the exported spans of every OTLP request the collector receives until it is idle.
-async fn exported_spans(collector: &mut MockCollector) -> Vec<serde_json::Value> {
+/// Returns the exported spans of the OTLP requests the collector receives until `expected` spans
+/// have arrived.
+async fn exported_spans(collector: &mut MockCollector, expected: usize) -> Vec<serde_json::Value> {
     let mut spans = Vec::new();
-    while let Ok(Some(request)) =
-        tokio::time::timeout(Duration::from_secs(2), collector.next_trace_request()).await
-    {
+    while spans.len() < expected {
+        let request = collector
+            .next_trace_request()
+            .await
+            .unwrap_or_else(|| panic!("expected {expected} spans, received {}", spans.len()));
         let json: serde_json::Value =
             serde_json::from_str(&request.body).expect("OTLP body was not valid JSON");
         spans.extend(
@@ -676,7 +679,7 @@ async fn test_local_root_exports_ot_and_sampled_flag() {
         .await
         .unwrap();
 
-    let spans = exported_spans(&mut collector).await;
+    let spans = exported_spans(&mut collector, 2).await;
     assert_eq!(spans.len(), 2);
     for span in &spans {
         let ot = ot_member(span).unwrap_or_else(|| panic!("no ot member: {span}"));
@@ -723,7 +726,7 @@ async fn test_extracted_ot_and_vendors_are_forwarded() {
     .await
     .unwrap();
 
-    let spans = exported_spans(&mut collector).await;
+    let spans = exported_spans(&mut collector, 1).await;
     assert_eq!(spans.len(), 1);
     let span_id = spans[0]["spanId"].as_str().unwrap();
     let members = trace_state_members(&spans[0]);
@@ -760,7 +763,7 @@ async fn test_every_span_exports_the_tracestate_over_a_user_attribute() {
     .await
     .unwrap();
 
-    let spans = exported_spans(&mut collector).await;
+    let spans = exported_spans(&mut collector, 2).await;
     assert_eq!(spans.len(), 2);
     for span in &spans {
         let state = span["traceState"].as_str().expect("missing traceState");
@@ -772,24 +775,47 @@ async fn test_every_span_exports_the_tracestate_over_a_user_attribute() {
     }
 }
 
-/// Every chunk of a partially flushed trace carries the tracestate.
+/// A partial flush exports the finished children, while the root is still open, with the
+/// tracestate, and the root span follows with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_flush_chunks_export_the_tracestate() {
     let mut collector = MockCollector::start().await;
     let mut cfg = otlp_config(&collector, "otlp-partial-flush-svc");
     cfg.set_trace_partial_flush_enabled(true)
         .set_trace_partial_flush_min_spans(2);
+    let (root_ended_tx, root_ended_rx) = std::sync::mpsc::channel::<()>();
 
-    tokio::task::spawn_blocking(move || emit_span_tree(cfg, &Context::new(), 4))
-        .await
-        .unwrap();
+    let exporter = tokio::task::spawn_blocking(move || {
+        let tracer_provider = make_test_tracer(Arc::new(cfg.build())).tracer_provider;
+        let tracer = tracer_provider.tracer("otlp-trace-export-test");
+        let root = tracer.start("otlp.test.root");
+        let root_cx = Context::new().with_span(root);
+        let children: Vec<_> = (0..4)
+            .map(|_| tracer.start_with_context("otlp.test.child", &root_cx))
+            .collect();
+        drop(children);
+        tracer_provider.force_flush().expect("force_flush failed");
+        root_ended_rx.recv().expect("test did not signal the root");
+        drop(root_cx);
+        tracer_provider.force_flush().expect("force_flush failed");
+        tracer_provider.shutdown().expect("shutdown failed");
+    });
 
-    let spans = exported_spans(&mut collector).await;
-    assert_eq!(spans.len(), 5);
-    for span in &spans {
-        assert!(
-            ot_member(span).is_some() && span["traceState"].as_str().unwrap().starts_with("dd="),
-            "{span}"
-        );
+    let children = exported_spans(&mut collector, 4).await;
+    let root_span_id = children[0]["parentSpanId"].as_str().unwrap().to_string();
+    for span in &children {
+        assert_eq!(span["parentSpanId"], root_span_id.as_str(), "{span}");
+        assert_ne!(span["spanId"], root_span_id.as_str(), "{span}");
+    }
+    root_ended_tx.send(()).unwrap();
+    let root = exported_spans(&mut collector, 1).await;
+    exporter.await.unwrap();
+
+    assert_eq!(root[0]["spanId"], root_span_id.as_str());
+    for span in children.iter().chain(&root) {
+        let flags = span["flags"].as_u64().expect("missing flags");
+        assert_eq!(flags & TRACE_FLAG_SAMPLED, TRACE_FLAG_SAMPLED, "{span}");
+        assert!(ot_member(span).is_some(), "{span}");
+        assert!(span["traceState"].as_str().unwrap().starts_with("dd="));
     }
 }

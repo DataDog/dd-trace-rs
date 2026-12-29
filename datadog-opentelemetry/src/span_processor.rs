@@ -1736,9 +1736,11 @@ mod tests {
                 constants::SAMPLING_DECISION_MAKER_TAG_KEY,
                 sampling::{mechanism, priority, SamplingDecision},
             },
+            propagation::TracePropagationStyle,
             span_processor::{
                 replace_otlp_tracestate, with_trace_state, DatadogSpanProcessor,
-                TracePropagationData, TraceRegistry, EMPTY_PROPAGATION_DATA,
+                RegisterTracePropagationResult, TracePropagationData, TraceRegistry,
+                EMPTY_PROPAGATION_DATA,
             },
             text_map_propagator::DatadogPropagator,
         };
@@ -1875,71 +1877,70 @@ mod tests {
         }
 
         #[test]
-        fn non_probability_decision_keeps_rv_without_th() {
+        fn non_probability_decision_keeps_rv_and_drops_th() {
             let data = propagation_data(priority::AUTO_KEEP, mechanism::DEFAULT, Some(OT_RV), true);
+            let inherited = format!("vendor=a,ot={OT_RV_TH},vendor2=b");
 
-            let states = replaced_trace_states(
-                &data,
-                vec![span(TRACE_ID_64, ROOT_SPAN_ID, &format!("ot={OT_RV}"))],
-            );
+            let states =
+                replaced_trace_states(&data, vec![span(TRACE_ID_64, ROOT_SPAN_ID, &inherited)]);
 
             assert_eq!(
                 states,
-                [format!("dd=s:1;p:0000000000001111;t.dm:-0,ot={OT_RV}")]
+                [format!(
+                    "dd=s:1;p:0000000000001111;t.dm:-0,ot={OT_RV},vendor=a,vendor2=b"
+                )]
             );
         }
 
         #[test]
         fn manual_decision_drops_th_and_local_ot() {
-            let registry = TraceRegistry::new(Arc::new(Config::builder().build()));
-            let inherited_trace_id = [1u8; 16];
-            let local_trace_id = [2u8; 16];
-            registry.register_local_root_trace_propagation_data(
-                inherited_trace_id,
-                propagation_data(
-                    priority::AUTO_KEEP,
-                    mechanism::DEFAULT,
-                    Some(OT_RV_TH),
-                    true,
-                ),
-            );
-            registry.register_local_root_trace_propagation_data(
-                local_trace_id,
-                propagation_data(
-                    priority::AUTO_KEEP,
-                    mechanism::DEFAULT,
-                    Some(OT_RV_TH),
-                    false,
-                ),
-            );
-            let manual_drop = SamplingDecision {
-                priority: Some(priority::USER_REJECT),
-                mechanism: Some(mechanism::MANUAL),
-            };
-            registry.set_sampling_decision(inherited_trace_id, manual_drop);
-            registry.set_sampling_decision(local_trace_id, manual_drop);
+            for manual_priority in [priority::USER_KEEP, priority::USER_REJECT] {
+                let registry = TraceRegistry::new(Arc::new(Config::builder().build()));
+                let inherited_trace_id = [1u8; 16];
+                let local_trace_id = [2u8; 16];
+                for (trace_id, inherited_ot) in
+                    [(inherited_trace_id, true), (local_trace_id, false)]
+                {
+                    registry.register_local_root_trace_propagation_data(
+                        trace_id,
+                        propagation_data(
+                            priority::AUTO_KEEP,
+                            mechanism::DEFAULT,
+                            Some(OT_RV_TH),
+                            inherited_ot,
+                        ),
+                    );
+                    registry.set_sampling_decision(
+                        trace_id,
+                        SamplingDecision {
+                            priority: Some(manual_priority),
+                            mechanism: Some(mechanism::MANUAL),
+                        },
+                    );
+                }
 
-            let inherited_states = replaced_trace_states(
-                &registry
-                    .get_trace_propagation_data(inherited_trace_id)
-                    .unwrap(),
-                vec![span(
-                    u128::from_be_bytes(inherited_trace_id),
-                    ROOT_SPAN_ID,
-                    &format!("ot={OT_RV_TH}"),
-                )],
-            );
-            let local_states = replaced_trace_states(
-                &registry.get_trace_propagation_data(local_trace_id).unwrap(),
-                vec![span(u128::from_be_bytes(local_trace_id), ROOT_SPAN_ID, "")],
-            );
+                let inherited_states = replaced_trace_states(
+                    &registry
+                        .get_trace_propagation_data(inherited_trace_id)
+                        .unwrap(),
+                    vec![span(
+                        u128::from_be_bytes(inherited_trace_id),
+                        ROOT_SPAN_ID,
+                        &format!("ot={OT_RV_TH}"),
+                    )],
+                );
+                let local_states = replaced_trace_states(
+                    &registry.get_trace_propagation_data(local_trace_id).unwrap(),
+                    vec![span(u128::from_be_bytes(local_trace_id), ROOT_SPAN_ID, "")],
+                );
 
-            assert!(
-                inherited_states[0].ends_with(&format!(",ot={OT_RV}")),
-                "{}",
-                inherited_states[0]
-            );
-            assert!(!local_states[0].contains("ot="), "{}", local_states[0]);
+                assert!(
+                    inherited_states[0].ends_with(&format!(",ot={OT_RV}")),
+                    "{}",
+                    inherited_states[0]
+                );
+                assert!(!local_states[0].contains("ot="), "{}", local_states[0]);
+            }
         }
 
         #[test]
@@ -1983,7 +1984,6 @@ mod tests {
         #[test]
         fn replaced_tracestate_equals_the_default_style_header() {
             let config = Arc::new(Config::builder().build());
-            let registry = TraceRegistry::new(config.clone());
             let manual_keep = SamplingDecision {
                 priority: Some(priority::USER_KEEP),
                 mechanism: Some(mechanism::MANUAL),
@@ -2009,7 +2009,11 @@ mod tests {
                     Some(OT_RV_TH),
                     *inherited_ot,
                 );
-                registry.register_local_root_trace_propagation_data(bytes, data);
+                let registry = TraceRegistry::new(config.clone());
+                assert!(matches!(
+                    registry.register_local_root_trace_propagation_data(bytes, data),
+                    RegisterTracePropagationResult::New
+                ));
                 if let Some(manual) = manual {
                     registry.set_sampling_decision(bytes, *manual);
                 }
@@ -2055,6 +2059,62 @@ mod tests {
             assert_eq!(span_context.span_id(), SpanId::from(ROOT_SPAN_ID));
             assert_eq!(span_context.trace_flags(), TraceFlags::SAMPLED);
             assert!(!span_context.is_remote());
+        }
+
+        #[test]
+        fn otlp_mode_tracestate_is_independent_of_inject_styles() {
+            const SPAN_ID: u64 = 0x1000;
+            let trace_state = "vendor=value";
+            let default_config = Arc::new(Config::builder().build());
+            let registry = TraceRegistry::new(default_config.clone());
+            let data = propagation_data(
+                priority::AUTO_KEEP,
+                mechanism::DEFAULT,
+                Some(OT_RV_TH),
+                false,
+            );
+            registry.register_local_root_trace_propagation_data(
+                TRACE_ID_128.to_be_bytes(),
+                data.clone(),
+            );
+            let header = header_tracestate(
+                &default_config,
+                &registry,
+                &span(TRACE_ID_128, SPAN_ID, trace_state).span_context,
+            );
+
+            for styles in [
+                vec![TracePropagationStyle::Datadog],
+                vec![TracePropagationStyle::TraceContext],
+            ] {
+                let config = Config::builder()
+                    .set_otel_traces_exporter("otlp".to_string())
+                    .set_trace_propagation_style_inject(styles.clone())
+                    .build();
+                let processor = DatadogSpanProcessor::new(
+                    Arc::new(config.clone()),
+                    TraceRegistry::new(Arc::new(config)),
+                    Arc::new(std::sync::RwLock::new(
+                        opentelemetry_sdk::Resource::builder_empty().build(),
+                    )),
+                    None,
+                )
+                .unwrap();
+                let trace = super::super::Trace {
+                    local_root_span_id: SPAN_ID.to_be_bytes(),
+                    finished_spans: vec![span(TRACE_ID_128, SPAN_ID, trace_state)],
+                    open_span_count: 0,
+                    propagation_data: data.clone(),
+                };
+
+                let spans = processor.add_trace_propagation_data(trace);
+
+                assert_eq!(
+                    normalized(&spans[0].span_context.trace_state().header()),
+                    normalized(&header),
+                    "{styles:?}"
+                );
+            }
         }
 
         #[test]
