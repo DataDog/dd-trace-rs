@@ -13,6 +13,7 @@ use crate::{
         tracecontext::ot_sanitize,
         DatadogCompositePropagator, ExtractResult, TracePropagationStyle,
     },
+    span_processor::TracePropagationData,
 };
 use opentelemetry::{
     baggage::BaggageExt as _,
@@ -77,6 +78,41 @@ pub struct DatadogPropagator {
     baggage_inject: bool,
 }
 
+/// Returns the trace's sampling decision, or the one derived from the otel `SpanContext` flags
+/// when the trace has none.
+pub(crate) fn inject_sampling_for(
+    propagation_data: &TracePropagationData,
+    span_context: &opentelemetry::trace::SpanContext,
+) -> Sampling {
+    if let Some(priority) = propagation_data.sampling_decision.priority {
+        return Sampling {
+            priority: Some(priority),
+            mechanism: propagation_data.sampling_decision.mechanism,
+        };
+    }
+    Sampling {
+        priority: Some(if span_context.trace_flags().is_sampled() {
+            priority::AUTO_KEEP
+        } else {
+            priority::AUTO_REJECT
+        }),
+        mechanism: None,
+    }
+}
+
+/// Converts the otel tracestate, which only contains 'additional_values', to an
+/// [`InjectTraceState`].
+// TODO: optimize Tracestate conversion
+pub(crate) fn inject_trace_state_for(
+    span_context: &opentelemetry::trace::SpanContext,
+) -> Option<InjectTraceState> {
+    let trace_state = span_context.trace_state();
+    if *trace_state == opentelemetry::trace::TraceState::NONE {
+        return None;
+    }
+    Some(InjectTraceState::from_header(trace_state.header()))
+}
+
 impl DatadogPropagator {
     /// Returns a reference to the [`TraceRegistry`] this propagator was built with.
     #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
@@ -124,32 +160,8 @@ impl DatadogPropagator {
         let is_trace_registered = trace_propagation_data.is_some();
         let mut propagation_data = trace_propagation_data.unwrap_or_default();
 
-        // get Trace's sampling decision and if it is not present obtain it from otel's SpanContext
-        // flags
-        let sampling = if let Some(priority) = propagation_data.sampling_decision.priority {
-            Sampling {
-                priority: Some(priority),
-                mechanism: propagation_data.sampling_decision.mechanism,
-            }
-        } else {
-            Sampling {
-                priority: Some(if otel_span_context.trace_flags().is_sampled() {
-                    priority::AUTO_KEEP
-                } else {
-                    priority::AUTO_REJECT
-                }),
-                mechanism: None,
-            }
-        };
-
-        // otel tracestate only contains 'additional_values'
-        // TODO: optimize Tracestate conversion
-        let otel_tracestate = otel_span_context.trace_state();
-        let tracestate = if *otel_tracestate == opentelemetry::trace::TraceState::NONE {
-            None
-        } else {
-            Some(InjectTraceState::from_header(otel_tracestate.header()))
-        };
+        let sampling = inject_sampling_for(&propagation_data, otel_span_context);
+        let tracestate = inject_trace_state_for(otel_span_context);
 
         // If the trace is not registered yet, fall back to the `ot` value that was
         // extracted from the incoming context (if any).

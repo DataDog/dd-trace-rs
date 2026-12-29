@@ -482,6 +482,18 @@ fn append_dd_propagation_tags(context: &InjectSpanContext, tags_buffer: &mut Buf
 }
 
 fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
+    let tracestate = build_tracestate(context);
+
+    dd_debug!(
+        "Propagator (tracecontext): injecting tracestate: {}",
+        tracestate
+    );
+
+    carrier.set(TRACESTATE_KEY, tracestate);
+}
+
+/// Builds the W3C `tracestate` value that the injector sets.
+pub(crate) fn build_tracestate(context: &InjectSpanContext) -> String {
     let mut tracestate = String::with_capacity(256);
     let mut member_count = 1;
 
@@ -579,12 +591,7 @@ fn inject_tracestate(context: &InjectSpanContext, carrier: &mut dyn Injector) {
         }
     }
 
-    dd_debug!(
-        "Propagator (tracecontext): injecting tracestate: {}",
-        tracestate
-    );
-
-    carrier.set(TRACESTATE_KEY, tracestate);
+    tracestate
 }
 
 /// Extract trace context from a carrier using W3C Trace Context format.

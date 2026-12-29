@@ -55,7 +55,8 @@ pub fn inject(
 ) {
     let tags = &mut context.tags;
 
-    inject_trace_id(context.trace_id, carrier, tags);
+    apply_inject_tag_rules(context.trace_id, context.sampling, tags);
+    inject_trace_id(context.trace_id, carrier);
 
     dd_debug!(
         "Propagator (datadog): injecting {DATADOG_PARENT_ID_KEY}: {}",
@@ -67,18 +68,18 @@ pub fn inject(
         carrier.set(DATADOG_ORIGIN_KEY, origin.to_string());
     }
 
-    inject_sampling(context.sampling, carrier, tags);
+    inject_sampling(context.sampling, carrier);
     inject_tags(tags, carrier, config.datadog_tags_max_length());
 }
 
-fn inject_trace_id(trace_id: u128, carrier: &mut dyn Injector, tags: &mut HashMap<String, String>) {
-    let (higher, lower) = split_trace_id(trace_id);
-
-    dd_debug!("Propagator (datadog): injecting {DATADOG_TRACE_ID_KEY}: {lower}");
-
-    carrier.set(DATADOG_TRACE_ID_KEY, lower.to_string());
-
-    if let Some(higher) = higher {
+/// Applies the changes the Datadog injector makes to the shared propagation tags: the higher-order
+/// trace ID bits and the sampling decision maker.
+pub(crate) fn apply_inject_tag_rules(
+    trace_id: u128,
+    sampling: Sampling,
+    tags: &mut HashMap<String, String>,
+) {
+    if let (Some(higher), _) = split_trace_id(trace_id) {
         tags.insert(
             DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY.to_string(),
             format!("{higher:016x}"),
@@ -86,24 +87,28 @@ fn inject_trace_id(trace_id: u128, carrier: &mut dyn Injector, tags: &mut HashMa
     } else {
         tags.remove(DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY);
     }
-}
-
-fn inject_sampling(
-    sampling: Sampling,
-    carrier: &mut dyn Injector,
-    tags: &mut HashMap<String, String>,
-) {
-    if let Some(priority) = sampling.priority {
-        dd_debug!("Propagator (datadog): injecting {DATADOG_SAMPLING_PRIORITY_KEY}: {priority}");
-
-        carrier.set(DATADOG_SAMPLING_PRIORITY_KEY, priority.to_string())
-    }
 
     if let Some(mechanism) = sampling.mechanism {
         tags.insert(
             SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
             mechanism.to_cow().into_owned(),
         );
+    }
+}
+
+fn inject_trace_id(trace_id: u128, carrier: &mut dyn Injector) {
+    let (_, lower) = split_trace_id(trace_id);
+
+    dd_debug!("Propagator (datadog): injecting {DATADOG_TRACE_ID_KEY}: {lower}");
+
+    carrier.set(DATADOG_TRACE_ID_KEY, lower.to_string());
+}
+
+fn inject_sampling(sampling: Sampling, carrier: &mut dyn Injector) {
+    if let Some(priority) = sampling.priority {
+        dd_debug!("Propagator (datadog): injecting {DATADOG_SAMPLING_PRIORITY_KEY}: {priority}");
+
+        carrier.set(DATADOG_SAMPLING_PRIORITY_KEY, priority.to_string())
     }
 }
 
@@ -774,5 +779,32 @@ mod test {
         );
 
         assert_eq!(carrier[DATADOG_TAGS_KEY], "_dd.p.other=test");
+    }
+
+    #[test]
+    fn test_apply_inject_tag_rules() {
+        const HIGH_BITS: u64 = 0xc0ffee;
+        let trace_id = (u128::from(HIGH_BITS) << 64) | 42;
+        let sampling = Sampling {
+            priority: Some(priority::AUTO_KEEP),
+            mechanism: Some(mechanism::MANUAL),
+        };
+        let mut tags = HashMap::from([(
+            DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY.to_string(),
+            "stale".to_string(),
+        )]);
+
+        apply_inject_tag_rules(trace_id, sampling, &mut tags);
+
+        assert_eq!(
+            tags[DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY],
+            format!("{HIGH_BITS:016x}")
+        );
+        assert_eq!(tags[SAMPLING_DECISION_MAKER_TAG_KEY], "-4");
+
+        apply_inject_tag_rules(42, Sampling::default(), &mut tags);
+
+        assert!(!tags.contains_key(DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY));
+        assert_eq!(tags[SAMPLING_DECISION_MAKER_TAG_KEY], "-4");
     }
 }
