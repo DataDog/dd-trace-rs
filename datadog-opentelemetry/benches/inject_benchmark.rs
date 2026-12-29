@@ -12,7 +12,9 @@ use datadog_opentelemetry::propagation::{
     context::{InjectSpanContext, Sampling, SpanContext},
     DatadogCompositePropagator,
 };
-use std::{collections::HashMap, sync::Arc};
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[global_allocator]
 static GLOBAL: ReportingAllocator<std::alloc::System> = ReportingAllocator::new(std::alloc::System);
@@ -44,6 +46,12 @@ impl BenchInjector {
 }
 
 impl Injector for BenchInjector {
+    fn set(&mut self, key: &str, value: String) {
+        self.headers.insert(key.to_string(), value);
+    }
+}
+
+impl opentelemetry::propagation::Injector for BenchInjector {
     fn set(&mut self, key: &str, value: String) {
         self.headers.insert(key.to_string(), value);
     }
@@ -163,18 +171,76 @@ fn bench_tracecontext_only_inject<
     );
 }
 
+fn bench_datadog_propagator_passthrough<
+    M: criterion::measurement::Measurement + MeasurementName + 'static,
+>(
+    c: &mut Criterion<M>,
+) {
+    let config = Config::builder()
+        .set_trace_propagation_style(vec![TracePropagationStyle::Datadog])
+        .set_remote_config_enabled(false)
+        .set_telemetry_enabled(false)
+        .build();
+    let components = datadog_opentelemetry::tracing()
+        .with_config(config)
+        .init_local();
+
+    let mut incoming = HashMap::new();
+    incoming.insert(
+        "x-datadog-trace-id".to_string(),
+        "1234567890123456789".to_string(),
+    );
+    incoming.insert(
+        "x-datadog-parent-id".to_string(),
+        "9876543210987654321".to_string(),
+    );
+    incoming.insert("x-datadog-sampling-priority".to_string(), "1".to_string());
+    incoming.insert("x-datadog-origin".to_string(), "synthetics".to_string());
+    incoming.insert(
+        "x-datadog-tags".to_string(),
+        "_dd.p.tid=1234567890abcdef,_dd.p.dm=-1,_dd.p.upstream_services=svc1,_dd.p.tag0=val0,_dd.p.tag1=val1,_dd.p.tag2=val2,_dd.p.tag3=val3".to_string(),
+    );
+
+    let extracted_cx = components.propagator.extract(&incoming);
+    let tracer = components.tracer_provider.tracer("bench");
+    let span = tracer.start_with_context("bench_op", &extracted_cx);
+    let active_cx = extracted_cx.with_span(span);
+
+    c.bench_function(
+        &format!("inject_datadog_propagator_passthrough/{}", M::name()),
+        |b| {
+            b.iter_batched(
+                BenchInjector::new,
+                |mut carrier| {
+                    components
+                        .propagator
+                        .inject_context(&active_cx, &mut carrier)
+                },
+                BatchSize::LargeInput,
+            )
+        },
+    );
+
+    drop(active_cx);
+    let _ = components
+        .tracer_provider
+        .shutdown_with_timeout(Duration::from_millis(10));
+}
+
 criterion_group! {
     name = memory_benches;
     config = memory_allocated_measurement(&GLOBAL);
     targets = bench_datadog_only_inject,
-             bench_tracecontext_only_inject
+             bench_tracecontext_only_inject,
+             bench_datadog_propagator_passthrough
 }
 
 criterion_group! {
     name = wall_time_benches;
     config = Criterion::default();
     targets = bench_datadog_only_inject,
-            bench_tracecontext_only_inject
+            bench_tracecontext_only_inject,
+            bench_datadog_propagator_passthrough
 }
 
 criterion_main!(memory_benches, wall_time_benches);
