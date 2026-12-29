@@ -40,6 +40,7 @@
 pub(crate) mod decode;
 #[allow(dead_code)]
 pub(crate) mod grouping;
+
 mod pprof;
 
 use std::num::NonZeroI64;
