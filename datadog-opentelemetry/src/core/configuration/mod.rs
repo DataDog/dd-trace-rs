@@ -33,6 +33,8 @@ pub(crate) use configuration::{
     ConfigParser, ConfigurationProvider, HttpErrorStatuses, RemoteConfigUpdate,
 };
 
+mod header_tags;
+
 mod query_string_obfuscation;
 pub(crate) use query_string_obfuscation::QueryStringObfuscation;
 
