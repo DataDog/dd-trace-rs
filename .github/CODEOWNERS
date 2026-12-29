@@ -1,3 +1,6 @@
 *   @DataDog/apm-rust
 
 instrumentation/datadog-aws-lambda/   @DataDog/apm-serverless @DataDog/serverless-aws
+
+# Instrumentation manifests
+*.manifest.yaml @DataDog/apm-idm-rust

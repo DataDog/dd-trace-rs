@@ -1,0 +1,12 @@
+_v: 1
+name: datadog-aws-eventbridge
+display_name: Amazon EventBridge
+description: Instruments Amazon EventBridge SDK operations and injects active trace context into event payloads for PutEvents
+  requests.
+packages:
+- name: aws-sdk-eventbridge
+category:
+- messaging.producer
+systems:
+- aws.eventbridge
+creation_date: 2026-09-18

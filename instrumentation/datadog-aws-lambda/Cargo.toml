@@ -11,6 +11,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
+exclude = ["*.manifest.yaml"]
 
 [dependencies]
 datadog-opentelemetry = { workspace = true }

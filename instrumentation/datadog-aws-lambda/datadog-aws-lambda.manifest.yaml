@@ -1,0 +1,12 @@
+_v: 1
+name: datadog-aws-lambda
+display_name: AWS Lambda
+description: Instruments AWS Lambda handler invocations with root spans, metadata, failure reporting, and active context for
+  handler-created child spans.
+packages:
+- name: lambda_runtime
+category:
+- faas
+systems:
+- aws.lambda
+creation_date: 2026-05-20
