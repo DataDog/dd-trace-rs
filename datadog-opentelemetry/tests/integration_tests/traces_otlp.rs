@@ -19,11 +19,13 @@ use std::time::Duration;
 
 use datadog_opentelemetry::configuration::{Config, ConfigBuilder};
 use datadog_opentelemetry::make_test_tracer;
+use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{
-    SpanBuilder, SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    SpanBuilder, SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, Tracer,
     TracerProvider,
 };
 use opentelemetry::Context;
+use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -584,7 +586,10 @@ async fn test_tracestate_is_exported_in_the_otlp_trace_state() {
     let span_id = span["spanId"].as_str().expect("missing spanId");
     assert!(!span_id.is_empty());
     assert_ne!(span_id, "1122334455667788");
-    assert_eq!(span["traceState"], "vendor=value,other=state");
+    assert_eq!(
+        span["traceState"],
+        format!("dd=s:1;p:{span_id};t.tid:0123456789abcdef,vendor=value,other=state")
+    );
     let attribute_keys: Vec<&str> = span["attributes"]
         .as_array()
         .expect("missing span attributes")
@@ -595,4 +600,196 @@ async fn test_tracestate_is_exported_in_the_otlp_trace_state() {
         !attribute_keys.contains(&"w3c.tracestate"),
         "w3c.tracestate should not be an OTLP attribute: {attribute_keys:?}"
     );
+}
+
+const TRACE_FLAG_SAMPLED: u64 = 0x1;
+const TRACE_FLAGS_REMOTE_BITS: u64 = 0x300;
+const TRACE_FLAG_RANDOM_TRACE_ID: u64 = 0x2;
+
+fn otlp_config(collector: &MockCollector, service: &str) -> ConfigBuilder {
+    let mut cfg = Config::builder();
+    cfg.set_service(service.to_string())
+        .set_trace_agent_url(collector.base_url.clone())
+        .set_otel_traces_exporter("otlp".to_string())
+        .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
+        .set_otlp_traces_protocol("http/json".to_string());
+    cfg
+}
+
+/// Returns the exported spans of every OTLP request the collector receives until it is idle.
+async fn exported_spans(collector: &mut MockCollector) -> Vec<serde_json::Value> {
+    let mut spans = Vec::new();
+    while let Ok(Some(request)) =
+        tokio::time::timeout(Duration::from_secs(2), collector.next_trace_request()).await
+    {
+        let json: serde_json::Value =
+            serde_json::from_str(&request.body).expect("OTLP body was not valid JSON");
+        spans.extend(
+            json["resourceSpans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|resource| resource["scopeSpans"].as_array().into_iter().flatten())
+                .flat_map(|scope| scope["spans"].as_array().into_iter().flatten().cloned()),
+        );
+    }
+    spans
+}
+
+/// Starts a span in `parent`, then `children` nested spans, and ends them children first.
+fn emit_span_tree(cfg: ConfigBuilder, parent: &Context, children: usize) {
+    let tracer_provider = make_test_tracer(Arc::new(cfg.build())).tracer_provider;
+    let tracer = tracer_provider.tracer("otlp-trace-export-test");
+    let root = tracer.start_with_context("otlp.test.root", parent);
+    let root_cx = Context::new().with_span(root);
+    let child_spans: Vec<_> = (0..children)
+        .map(|_| tracer.start_with_context("otlp.test.child", &root_cx))
+        .collect();
+    drop(child_spans);
+    drop(root_cx);
+    tracer_provider.force_flush().expect("force_flush failed");
+    tracer_provider.shutdown().expect("shutdown failed");
+}
+
+fn trace_state_members(span: &serde_json::Value) -> Vec<String> {
+    span["traceState"]
+        .as_str()
+        .expect("missing traceState")
+        .split(',')
+        .map(str::to_string)
+        .collect()
+}
+
+fn ot_member(span: &serde_json::Value) -> Option<String> {
+    trace_state_members(span)
+        .into_iter()
+        .find_map(|member| member.strip_prefix("ot=").map(str::to_string))
+}
+
+/// A sampled local root exports `ot` with `rv` and `th` on every span, with the sampled flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_local_root_exports_ot_and_sampled_flag() {
+    let mut collector = MockCollector::start().await;
+    let cfg = otlp_config(&collector, "otlp-ot-svc");
+
+    tokio::task::spawn_blocking(move || emit_span_tree(cfg, &Context::new(), 1))
+        .await
+        .unwrap();
+
+    let spans = exported_spans(&mut collector).await;
+    assert_eq!(spans.len(), 2);
+    for span in &spans {
+        let ot = ot_member(span).unwrap_or_else(|| panic!("no ot member: {span}"));
+        assert!(ot.contains("rv:") && ot.contains("th:"), "{ot}");
+        let flags = span["flags"].as_u64().expect("missing flags");
+        assert_eq!(flags & TRACE_FLAG_SAMPLED, TRACE_FLAG_SAMPLED, "{span}");
+        assert_eq!(flags & TRACE_FLAGS_REMOTE_BITS, 0, "{span}");
+        assert!(span["traceState"].as_str().unwrap().starts_with("dd="));
+    }
+}
+
+/// A context extracted from W3C headers keeps its `ot` member and its other vendors on export,
+/// and `dd=` carries the span's own ID as last parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_extracted_ot_and_vendors_are_forwarded() {
+    const INHERITED_OT: &str = "rv:65cd67504a538e;th:e6666666666666";
+    let mut collector = MockCollector::start().await;
+    let cfg = otlp_config(&collector, "otlp-forward-svc");
+    let carrier = HashMap::from([
+        (
+            "traceparent".to_string(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        ),
+        (
+            "tracestate".to_string(),
+            format!("dd=s:2;t.dm:-3,ot={INHERITED_OT},vendor=x"),
+        ),
+    ]);
+
+    tokio::task::spawn_blocking(move || {
+        let components = make_test_tracer(Arc::new(cfg.build()));
+        let parent = components.propagator.extract(&carrier);
+        let tracer = components.tracer_provider.tracer("otlp-trace-export-test");
+        drop(tracer.start_with_context("otlp.test.span", &parent));
+        components
+            .tracer_provider
+            .force_flush()
+            .expect("force_flush failed");
+        components
+            .tracer_provider
+            .shutdown()
+            .expect("shutdown failed");
+    })
+    .await
+    .unwrap();
+
+    let spans = exported_spans(&mut collector).await;
+    assert_eq!(spans.len(), 1);
+    let span_id = spans[0]["spanId"].as_str().unwrap();
+    let members = trace_state_members(&spans[0]);
+    assert!(
+        members[0].starts_with(&format!("dd=s:2;p:{span_id}")),
+        "{members:?}"
+    );
+    assert_eq!(members[1], format!("ot={INHERITED_OT}"));
+    assert_eq!(members[2], "vendor=x");
+}
+
+/// Every span of a trace carries the tracestate, including the root, and a user `tracestate`
+/// attribute does not win over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_every_span_exports_the_tracestate_over_a_user_attribute() {
+    let mut collector = MockCollector::start().await;
+    let cfg = otlp_config(&collector, "otlp-every-span-svc");
+
+    tokio::task::spawn_blocking(move || {
+        let tracer_provider = make_test_tracer(Arc::new(cfg.build())).tracer_provider;
+        let tracer = tracer_provider.tracer("otlp-trace-export-test");
+        let root = tracer.start("otlp.test.root");
+        let root_cx = Context::new().with_span(root);
+        let mut child = tracer.start_with_context("otlp.test.child", &root_cx);
+        opentelemetry::trace::Span::set_attribute(
+            &mut child,
+            opentelemetry::KeyValue::new("tracestate", "user"),
+        );
+        drop(child);
+        drop(root_cx);
+        tracer_provider.force_flush().expect("force_flush failed");
+        tracer_provider.shutdown().expect("shutdown failed");
+    })
+    .await
+    .unwrap();
+
+    let spans = exported_spans(&mut collector).await;
+    assert_eq!(spans.len(), 2);
+    for span in &spans {
+        let state = span["traceState"].as_str().expect("missing traceState");
+        assert!(state.starts_with("dd=s:1;p:"), "{state}");
+        let flags = span["flags"].as_u64().expect("missing flags");
+        assert_eq!(flags & TRACE_FLAG_SAMPLED, TRACE_FLAG_SAMPLED, "{span}");
+        assert_eq!(flags & TRACE_FLAGS_REMOTE_BITS, 0, "{span}");
+        assert_eq!(flags & TRACE_FLAG_RANDOM_TRACE_ID, 0, "{span}");
+    }
+}
+
+/// Every chunk of a partially flushed trace carries the tracestate.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_flush_chunks_export_the_tracestate() {
+    let mut collector = MockCollector::start().await;
+    let mut cfg = otlp_config(&collector, "otlp-partial-flush-svc");
+    cfg.set_trace_partial_flush_enabled(true)
+        .set_trace_partial_flush_min_spans(2);
+
+    tokio::task::spawn_blocking(move || emit_span_tree(cfg, &Context::new(), 4))
+        .await
+        .unwrap();
+
+    let spans = exported_spans(&mut collector).await;
+    assert_eq!(spans.len(), 5);
+    for span in &spans {
+        assert!(
+            ot_member(span).is_some() && span["traceState"].as_str().unwrap().starts_with("dd="),
+            "{span}"
+        );
+    }
 }

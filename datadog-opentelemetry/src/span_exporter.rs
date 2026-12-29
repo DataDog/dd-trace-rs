@@ -671,10 +671,13 @@ fn log_trace_exporter_error(e: &TraceExporterError) {
 #[cfg(test)]
 mod tests {
     use crate::{
-        core::log::test_capture::capture_at, log::LevelFilter,
-        span_exporter::log_trace_exporter_error,
+        core::log::test_capture::capture_at,
+        log::LevelFilter,
+        mappings::{DdSpan, SpanStr, W3C_TRACESTATE_KEY},
+        span_exporter::{log_trace_exporter_error, use_otlp_tracestate_key, OTLP_TRACESTATE_KEY},
     };
     use libdd_data_pipeline::trace_exporter::error::{InternalErrorKind, TraceExporterError};
+    use libdd_trace_utils::span::SpanText;
 
     #[test]
     fn export_errors_reach_non_otel_tracing_layers_while_suppressed() {
@@ -689,6 +692,30 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(events[0].suppressed);
         assert!(events[0].message.contains("Invalid worker state: stopped"));
+    }
+
+    #[test]
+    fn otlp_tracestate_key_replaces_user_tracestate() {
+        let mut span = DdSpan::default();
+        span.meta.insert(
+            SpanStr::from_static_str(OTLP_TRACESTATE_KEY),
+            SpanStr::from_static_str("user"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str(W3C_TRACESTATE_KEY),
+            SpanStr::from_static_str("dd=s:1,vendor=value"),
+        );
+
+        use_otlp_tracestate_key(&mut span);
+
+        let tracestate = span
+            .meta
+            .get(&SpanStr::from_static_str(OTLP_TRACESTATE_KEY))
+            .map(|value| value.as_str());
+        assert_eq!(tracestate, Some("dd=s:1,vendor=value"));
+        assert!(!span
+            .meta
+            .contains_key(&SpanStr::from_static_str(W3C_TRACESTATE_KEY)));
     }
 }
 

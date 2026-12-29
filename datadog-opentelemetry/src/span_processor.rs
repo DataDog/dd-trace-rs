@@ -22,11 +22,16 @@ use crate::{
         telemetry::{init_telemetry, wait_telemetry_stopped, TelemetryUser},
     },
     create_dd_resource, dd_debug, dd_error,
-    propagation::tracecontext::{ot_extract_rv, ot_set_rv_th},
+    otlp_utils::traces,
+    propagation::{
+        context::InjectSpanContext,
+        datadog::apply_inject_tag_rules,
+        tracecontext::{build_tracestate, ot_extract_rv, ot_sanitize, ot_set_rv_th},
+    },
     resolve_service_name,
     span_exporter::{DatadogExporter, DatadogExporterError, DatadogExporterInitError},
     spans_metrics::TelemetryMetricsCollector,
-    text_map_propagator::DatadogExtractData,
+    text_map_propagator::{inject_sampling_for, inject_trace_state_for, DatadogExtractData},
 };
 use opentelemetry::{
     baggage::BaggageExt as _,
@@ -488,6 +493,7 @@ pub(crate) struct DatadogSpanProcessor {
     span_exporter: DatadogExporter,
     resource: Arc<RwLock<Resource>>,
     config: Arc<Config>,
+    otlp_traces: bool,
     telemetry_user: Mutex<Option<TelemetryUser<'static>>>,
 }
 
@@ -535,11 +541,14 @@ impl DatadogSpanProcessor {
         }
         let telemetry_user = Mutex::new(TelemetryUser::register(&config));
 
+        let otlp_traces = traces::enabled(&config);
+
         Ok(Self {
             registry,
             span_exporter,
             resource,
             config,
+            otlp_traces,
             telemetry_user,
         })
     }
@@ -593,6 +602,9 @@ impl DatadogSpanProcessor {
     /// span
     fn add_trace_propagation_data(&self, mut trace: Trace) -> Vec<SpanData> {
         let propagation_data = trace.propagation_data;
+        if self.otlp_traces {
+            replace_otlp_tracestate(&propagation_data, &mut trace.finished_spans);
+        }
         let origin = propagation_data.origin.unwrap_or_default();
 
         for span in trace.finished_spans.iter_mut() {
@@ -644,6 +656,50 @@ impl DatadogSpanProcessor {
 
         trace.finished_spans
     }
+}
+
+/// Replaces the tracestate of each span context with the full W3C tracestate that the propagator
+/// injects for that span, so that OTLP export carries `dd=`, `ot=` and the other vendors.
+fn replace_otlp_tracestate(propagation_data: &TracePropagationData, spans: &mut [SpanData]) {
+    let Some(first_span) = spans.first() else {
+        return;
+    };
+    let trace_id = u128::from_be_bytes(first_span.span_context.trace_id().to_bytes());
+    let mut tags = propagation_data.tags.clone().unwrap_or_default();
+    apply_inject_tag_rules(
+        trace_id,
+        inject_sampling_for(propagation_data, &first_span.span_context),
+        &mut tags,
+    );
+    let ot = propagation_data.ot.as_deref().and_then(ot_sanitize);
+
+    for span in spans {
+        let tracestate = build_tracestate(&InjectSpanContext {
+            trace_id,
+            span_id: u64::from_be_bytes(span.span_context.span_id().to_bytes()),
+            sampling: inject_sampling_for(propagation_data, &span.span_context),
+            origin: propagation_data.origin.as_deref(),
+            tags: &mut tags,
+            is_remote: false,
+            tracestate: inject_trace_state_for(&span.span_context),
+            ot_member: ot.as_deref(),
+        });
+        match with_trace_state(&span.span_context, &tracestate) {
+            Some(span_context) => span.span_context = span_context,
+            None => dd_debug!("DatadogSpanProcessor: invalid tracestate '{tracestate}'"),
+        }
+    }
+}
+
+fn with_trace_state(span_context: &SpanContext, tracestate: &str) -> Option<SpanContext> {
+    let trace_state = TraceState::from_str(tracestate).ok()?;
+    Some(SpanContext::new(
+        span_context.trace_id(),
+        span_context.span_id(),
+        span_context.trace_flags(),
+        span_context.is_remote(),
+        trace_state,
+    ))
 }
 
 fn baggage_span_tags(
@@ -1662,6 +1718,375 @@ mod tests {
             "Last flush is a complete one"
         );
         assert_eq!(metrics.trace_segments_closed, 1);
+    }
+
+    mod otlp_tracestate_tests {
+        use std::{collections::HashMap, str::FromStr, sync::Arc};
+
+        use opentelemetry::{
+            propagation::TextMapPropagator,
+            trace::{SpanContext, TraceContextExt, TraceFlags, TraceState},
+            Context, SpanId, TraceId,
+        };
+        use opentelemetry_sdk::trace::SpanData;
+
+        use crate::{
+            core::{
+                configuration::Config,
+                constants::SAMPLING_DECISION_MAKER_TAG_KEY,
+                sampling::{mechanism, priority, SamplingDecision},
+            },
+            span_processor::{
+                replace_otlp_tracestate, with_trace_state, DatadogSpanProcessor,
+                TracePropagationData, TraceRegistry, EMPTY_PROPAGATION_DATA,
+            },
+            text_map_propagator::DatadogPropagator,
+        };
+
+        const TRACE_ID_128: u128 = 0x0123456789abcdef_fedcba9876543210;
+        const TRACE_ID_64: u128 = 0xfedcba9876543210;
+        const ROOT_SPAN_ID: u64 = 0x1111;
+        const CHILD_SPAN_ID: u64 = 0x2222;
+        const OT_RV_TH: &str = "rv:65cd67504a538e;th:e6666666666666";
+        const OT_RV: &str = "rv:65cd67504a538e";
+        const TRACESTATE_KEY: &str = "tracestate";
+
+        fn span(trace_id: u128, span_id: u64, trace_state: &str) -> SpanData {
+            let mut span =
+                super::create_test_span_data(trace_id.to_be_bytes(), span_id.to_be_bytes());
+            span.span_context = SpanContext::new(
+                TraceId::from(trace_id),
+                SpanId::from(span_id),
+                TraceFlags::SAMPLED,
+                false,
+                TraceState::from_str(trace_state).unwrap(),
+            );
+            span
+        }
+
+        fn propagation_data(
+            priority: crate::core::sampling::SamplingPriority,
+            mechanism: crate::core::sampling::SamplingMechanism,
+            ot: Option<&str>,
+            inherited_ot: bool,
+        ) -> TracePropagationData {
+            TracePropagationData {
+                sampling_decision: SamplingDecision {
+                    priority: Some(priority),
+                    mechanism: Some(mechanism),
+                },
+                origin: None,
+                tags: Some(HashMap::from([(
+                    SAMPLING_DECISION_MAKER_TAG_KEY.to_string(),
+                    mechanism.to_cow().into_owned(),
+                )])),
+                ot: ot.map(str::to_string),
+                inherited_ot,
+            }
+        }
+
+        fn replaced_trace_states(
+            propagation_data: &TracePropagationData,
+            mut spans: Vec<SpanData>,
+        ) -> Vec<String> {
+            replace_otlp_tracestate(propagation_data, &mut spans);
+            spans
+                .iter()
+                .map(|span| span.span_context.trace_state().header())
+                .collect()
+        }
+
+        /// The order of the `t.*` tags inside `dd=` follows a `HashMap` iteration order, so each
+        /// member is compared as a sorted list of its `;` separated parts.
+        fn normalized(tracestate: &str) -> Vec<Vec<&str>> {
+            tracestate
+                .split(',')
+                .map(|member| {
+                    let mut parts: Vec<_> = member.split(';').collect();
+                    parts.sort_unstable();
+                    parts
+                })
+                .collect()
+        }
+
+        fn header_tracestate(
+            config: &Arc<Config>,
+            registry: &TraceRegistry,
+            span_context: &SpanContext,
+        ) -> String {
+            let propagator = DatadogPropagator::new(config.clone(), registry.clone());
+            let cx = Context::new().with_remote_span_context(span_context.clone());
+            let mut carrier = HashMap::new();
+            propagator.inject_context(&cx, &mut carrier);
+            carrier.remove(TRACESTATE_KEY).unwrap_or_default()
+        }
+
+        #[test]
+        fn local_probability_decision_carries_rv_and_th() {
+            let data = propagation_data(
+                priority::AUTO_KEEP,
+                mechanism::DEFAULT,
+                Some(OT_RV_TH),
+                false,
+            );
+
+            let states = replaced_trace_states(
+                &data,
+                vec![
+                    span(TRACE_ID_64, ROOT_SPAN_ID, ""),
+                    span(TRACE_ID_64, CHILD_SPAN_ID, ""),
+                ],
+            );
+
+            assert_eq!(
+                states,
+                [
+                    "dd=s:1;p:0000000000001111;t.dm:-0,ot=rv:65cd67504a538e;th:e6666666666666",
+                    "dd=s:1;p:0000000000002222;t.dm:-0,ot=rv:65cd67504a538e;th:e6666666666666",
+                ]
+            );
+        }
+
+        #[test]
+        fn inherited_ot_is_forwarded_with_other_vendors() {
+            let data = propagation_data(
+                priority::AUTO_KEEP,
+                mechanism::DEFAULT,
+                Some(OT_RV_TH),
+                true,
+            );
+            let inherited = format!("dd=s:2,ot={OT_RV_TH},vendor=value,other=state");
+
+            let state_128 =
+                replaced_trace_states(&data, vec![span(TRACE_ID_128, ROOT_SPAN_ID, &inherited)]);
+            let state_64 =
+                replaced_trace_states(&data, vec![span(TRACE_ID_64, ROOT_SPAN_ID, &inherited)]);
+
+            assert_eq!(
+                normalized(&state_128[0]),
+                normalized(&format!(
+                    "dd=s:1;p:0000000000001111;t.dm:-0;t.tid:0123456789abcdef,ot={OT_RV_TH},vendor=value,other=state"
+                ))
+            );
+            assert_eq!(
+                state_64[0],
+                format!("dd=s:1;p:0000000000001111;t.dm:-0,ot={OT_RV_TH},vendor=value,other=state")
+            );
+        }
+
+        #[test]
+        fn non_probability_decision_keeps_rv_without_th() {
+            let data = propagation_data(priority::AUTO_KEEP, mechanism::DEFAULT, Some(OT_RV), true);
+
+            let states = replaced_trace_states(
+                &data,
+                vec![span(TRACE_ID_64, ROOT_SPAN_ID, &format!("ot={OT_RV}"))],
+            );
+
+            assert_eq!(
+                states,
+                [format!("dd=s:1;p:0000000000001111;t.dm:-0,ot={OT_RV}")]
+            );
+        }
+
+        #[test]
+        fn manual_decision_drops_th_and_local_ot() {
+            let registry = TraceRegistry::new(Arc::new(Config::builder().build()));
+            let inherited_trace_id = [1u8; 16];
+            let local_trace_id = [2u8; 16];
+            registry.register_local_root_trace_propagation_data(
+                inherited_trace_id,
+                propagation_data(
+                    priority::AUTO_KEEP,
+                    mechanism::DEFAULT,
+                    Some(OT_RV_TH),
+                    true,
+                ),
+            );
+            registry.register_local_root_trace_propagation_data(
+                local_trace_id,
+                propagation_data(
+                    priority::AUTO_KEEP,
+                    mechanism::DEFAULT,
+                    Some(OT_RV_TH),
+                    false,
+                ),
+            );
+            let manual_drop = SamplingDecision {
+                priority: Some(priority::USER_REJECT),
+                mechanism: Some(mechanism::MANUAL),
+            };
+            registry.set_sampling_decision(inherited_trace_id, manual_drop);
+            registry.set_sampling_decision(local_trace_id, manual_drop);
+
+            let inherited_states = replaced_trace_states(
+                &registry
+                    .get_trace_propagation_data(inherited_trace_id)
+                    .unwrap(),
+                vec![span(
+                    u128::from_be_bytes(inherited_trace_id),
+                    ROOT_SPAN_ID,
+                    &format!("ot={OT_RV_TH}"),
+                )],
+            );
+            let local_states = replaced_trace_states(
+                &registry.get_trace_propagation_data(local_trace_id).unwrap(),
+                vec![span(u128::from_be_bytes(local_trace_id), ROOT_SPAN_ID, "")],
+            );
+
+            assert!(
+                inherited_states[0].ends_with(&format!(",ot={OT_RV}")),
+                "{}",
+                inherited_states[0]
+            );
+            assert!(!local_states[0].contains("ot="), "{}", local_states[0]);
+        }
+
+        #[test]
+        fn every_partial_flush_chunk_is_replaced() {
+            let config = Config::builder()
+                .set_trace_partial_flush_enabled(true)
+                .set_trace_partial_flush_min_spans(2)
+                .build();
+            let registry = TraceRegistry::new(Arc::new(config));
+            let trace_id = TRACE_ID_64.to_be_bytes();
+            let data = propagation_data(
+                priority::AUTO_KEEP,
+                mechanism::DEFAULT,
+                Some(OT_RV_TH),
+                false,
+            );
+            registry.register_local_root_trace_propagation_data(trace_id, data);
+            registry.register_local_root_span(trace_id, ROOT_SPAN_ID.to_be_bytes());
+            for span_id in 2..=5u64 {
+                registry.register_span(trace_id, span_id.to_be_bytes(), EMPTY_PROPAGATION_DATA);
+            }
+
+            let mut chunks = (2..=5u64)
+                .filter_map(|span_id| {
+                    registry.finish_span(trace_id, span(TRACE_ID_64, span_id, ""))
+                })
+                .collect::<Vec<_>>();
+            chunks.extend(registry.finish_span(trace_id, span(TRACE_ID_64, ROOT_SPAN_ID, "")));
+
+            assert!(chunks.len() >= 2, "expected several chunks");
+            for mut chunk in chunks {
+                replace_otlp_tracestate(&chunk.propagation_data, &mut chunk.finished_spans);
+                for span in &chunk.finished_spans {
+                    let state = span.span_context.trace_state().header();
+                    assert!(state.starts_with("dd=s:1;p:"), "{state}");
+                    assert!(state.ends_with(&format!(",ot={OT_RV_TH}")), "{state}");
+                }
+            }
+        }
+
+        #[test]
+        fn replaced_tracestate_equals_the_default_style_header() {
+            let config = Arc::new(Config::builder().build());
+            let registry = TraceRegistry::new(config.clone());
+            let manual_keep = SamplingDecision {
+                priority: Some(priority::USER_KEEP),
+                mechanism: Some(mechanism::MANUAL),
+            };
+            let cases = [
+                (TRACE_ID_128, "", false, None),
+                (TRACE_ID_64, "", false, None),
+                (TRACE_ID_128, "vendor=value,other=state", false, None),
+                (
+                    TRACE_ID_64,
+                    &format!("ot={OT_RV_TH},vendor=value"),
+                    true,
+                    None,
+                ),
+                (TRACE_ID_128, "vendor=value", false, Some(manual_keep)),
+            ];
+
+            for (index, (trace_id, trace_state, inherited_ot, manual)) in cases.iter().enumerate() {
+                let bytes = trace_id.to_be_bytes();
+                let data = propagation_data(
+                    priority::AUTO_KEEP,
+                    mechanism::DEFAULT,
+                    Some(OT_RV_TH),
+                    *inherited_ot,
+                );
+                registry.register_local_root_trace_propagation_data(bytes, data);
+                if let Some(manual) = manual {
+                    registry.set_sampling_decision(bytes, *manual);
+                }
+                let span_id = 0x1000 + index as u64;
+                let mut spans = vec![span(*trace_id, span_id, trace_state)];
+                let header = header_tracestate(&config, &registry, &spans[0].span_context);
+
+                replace_otlp_tracestate(
+                    &registry.get_trace_propagation_data(bytes).unwrap(),
+                    &mut spans,
+                );
+
+                assert_eq!(
+                    normalized(&spans[0].span_context.trace_state().header()),
+                    normalized(&header),
+                    "case {index}"
+                );
+                assert_eq!(
+                    spans[0].span_context.span_id(),
+                    SpanId::from(span_id),
+                    "case {index}"
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_tracestate_is_rejected() {
+            let span_context = span(TRACE_ID_64, ROOT_SPAN_ID, "").span_context;
+
+            assert!(with_trace_state(&span_context, "invalid").is_none());
+            assert!(with_trace_state(&span_context, "dd=s:1").is_some());
+        }
+
+        #[test]
+        fn replacement_keeps_ids_and_flags() {
+            let data = propagation_data(priority::AUTO_KEEP, mechanism::DEFAULT, None, false);
+            let mut spans = vec![span(TRACE_ID_128, ROOT_SPAN_ID, "")];
+
+            replace_otlp_tracestate(&data, &mut spans);
+
+            let span_context = &spans[0].span_context;
+            assert_eq!(span_context.trace_id(), TraceId::from(TRACE_ID_128));
+            assert_eq!(span_context.span_id(), SpanId::from(ROOT_SPAN_ID));
+            assert_eq!(span_context.trace_flags(), TraceFlags::SAMPLED);
+            assert!(!span_context.is_remote());
+        }
+
+        #[test]
+        fn native_mode_leaves_span_contexts_unchanged() {
+            let config = Config::builder().build();
+            let registry = TraceRegistry::new(Arc::new(config.clone()));
+            let resource = Arc::new(std::sync::RwLock::new(
+                opentelemetry_sdk::Resource::builder_empty().build(),
+            ));
+            let processor =
+                DatadogSpanProcessor::new(Arc::new(config), registry, resource, None).unwrap();
+            let original = span(TRACE_ID_64, ROOT_SPAN_ID, "vendor=value");
+            let trace = super::super::Trace {
+                local_root_span_id: ROOT_SPAN_ID.to_be_bytes(),
+                finished_spans: vec![original.clone()],
+                open_span_count: 0,
+                propagation_data: propagation_data(
+                    priority::AUTO_KEEP,
+                    mechanism::DEFAULT,
+                    Some(OT_RV_TH),
+                    false,
+                ),
+            };
+
+            let spans = processor.add_trace_propagation_data(trace);
+
+            assert_eq!(spans[0].span_context, original.span_context);
+            assert!(!spans[0]
+                .attributes
+                .iter()
+                .any(|attribute| attribute.key.as_str() == TRACESTATE_KEY));
+        }
     }
 
     mod baggage_span_tags_tests {
