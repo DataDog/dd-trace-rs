@@ -62,10 +62,6 @@ update_central_configurations_version_range_v2:
     LANGUAGE_NAME: "rust"
     SEND_ALIASES: "true"
 
-deploy_to_reliability_env:
-  rules:
-    - when: never
-
 notify-pipeline-failure:
   rules:
     - when: never
