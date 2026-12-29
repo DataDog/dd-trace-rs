@@ -41,7 +41,7 @@ const LOCATION_COST: u32 = 48;
 /// Estimated size contribution of one label.
 const LABEL_COST: u32 = 32;
 
-const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
+pub(crate) const DEFAULT_BUDGET_BYTES: NonZeroU32 = NonZeroU32::new(128 * 1024 * 1024).unwrap();
 const DEFAULT_BUDGET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(5_000_000_000).unwrap();
 const DEFAULT_BUCKET_PERIOD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
 const DEFAULT_GROUPING_THRESHOLD_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
@@ -68,8 +68,8 @@ fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
 
 /// The grouping configuration. See [the module doc][self] for the budget and bucket semantics.
 ///
-/// The budget itself is deliberately not a free parameter, because the size cap is an external
-/// constraint (libdatadog and the backend). It is calibrated from the defaults or disabled.
+/// The default budget is calibrated against libdatadog's compressed-profile cap, and can be
+/// overridden or disabled when needed.
 ///
 /// A `GroupingConfig` is guaranteed to be valid by construction: every period and threshold is
 /// a [`NonZeroU64`], so the bucketing cannot degenerate (a zero period would align every
@@ -77,11 +77,13 @@ fn duration_to_nonzero_nanos(duration: Duration) -> Option<NonZeroU64> {
 /// nonzero-duration events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupingConfig {
-    /// The budget (as an estimated size in bytes), or `None` when grouping is disabled.
+    /// The per-budget-period event-size budget (estimated bytes), or `None` when grouping is
+    /// disabled.
     ///
-    /// Represents the unscaled per-upload-window budget. Callers scale it down to a smaller budget
-    /// period with [`scale_to_upload_window`](Self::scale_to_upload_window). Once that scaled
-    /// amount has been emitted into the current budget period, grouping kicks in.
+    /// [`Default`] holds the unscaled per-upload-window budget (128 MiB); builders scale it down
+    /// to one budget period via [`scale_to_upload_window`](Self::scale_to_upload_window) before
+    /// passing the config to the profiler. Once that amount has been emitted in the current
+    /// budget period, grouping kicks in.
     pub(crate) budget_bytes: Option<NonZeroU32>,
     /// The period over which the budget is computed, at whose end the budget reloads. Ideally a
     /// divisor of the upload window, but a custom value is fine too: everything resets at the

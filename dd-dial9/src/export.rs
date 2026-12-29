@@ -17,7 +17,7 @@ pub const DEFAULT_AGENT_URL: &str = "http://127.0.0.1:8126";
 #[derive(Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// A Datadog Agent running at this base URL (without the `/profiling/v1/input`), e.g.
-    /// `http://127.0.0.1:8126`.
+    /// `http://127.0.0.1:8126` or `unix:///var/run/datadog/apm.socket`.
     Agent {
         /// The agent's base URL.
         url: String,
