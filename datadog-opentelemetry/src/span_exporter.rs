@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     pin::Pin,
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -17,16 +18,18 @@ use libdd_data_pipeline::trace_exporter::{
     agent_response::AgentResponse, error::TraceExporterError, stats::CardinalityLimitConfig,
     TelemetryConfig, TraceExporter, TraceExporterBuilder, TraceExporterOutputFormat,
 };
+use libdd_data_pipeline::OtlpProtocol as LibddOtlpProtocol;
 use libdd_shared_runtime::{BasicRuntime, BlockingRuntime, SharedRuntime, SharedRuntimeError};
-use libdd_trace_utils::span::span_pool::SpanPool;
+use libdd_trace_utils::span::{span_pool::SpanPool, SpanText};
 use opentelemetry::Context;
 use opentelemetry_sdk::{trace::SpanData, Resource};
 
 use crate::{
-    configuration::Config,
+    configuration::{Config, OtlpProtocol},
     core::telemetry_session,
     ddtrace_transform,
-    mappings::{CachedConfig, SpanStr},
+    mappings::{CachedConfig, DdSpan, SpanStr, W3C_TRACESTATE_KEY},
+    otlp_utils::traces,
 };
 
 pub use libdd_data_pipeline::trace_buffer::TraceBufferError as DatadogExporterError;
@@ -333,6 +336,7 @@ fn build_on_dedicated_thread(
         // We assume a single span is ~500 bytes.
         // The buffer buffers at most 5MB, which is 10 000 spans
         span_pool: SpanPool::with_capacity(10_000),
+        otlp_resource: None,
     };
 
     let (trace_buffer, worker) =
@@ -374,7 +378,20 @@ fn build_trace_exporter(
     if config.trace_partial_flush_enabled() {
         builder.set_client_computed_top_level();
     }
-    if config.trace_stats_computation_enabled() {
+    // OTLP is exclusive with the native export: no /v0.4/traces nor /v0.6/stats.
+    if traces::enabled(config) {
+        let protocol = traces::protocol(config);
+        builder
+            .set_otlp_endpoint(&traces::endpoint(config, &protocol))
+            .set_otlp_protocol(match protocol {
+                OtlpProtocol::Grpc => LibddOtlpProtocol::Grpc,
+                OtlpProtocol::HttpProtobuf => LibddOtlpProtocol::HttpProtobuf,
+                OtlpProtocol::HttpJson => LibddOtlpProtocol::HttpJson,
+            })
+            .set_otlp_headers(traces::headers(config))
+            .set_connection_timeout(Some(otlp_connection_timeout_ms(traces::timeout(config))))
+            .set_otlp_instrumentation_scope("dd-trace-rs", config.tracer_version());
+    } else if config.trace_stats_computation_enabled() {
         builder.enable_stats(Duration::from_secs(10));
     }
     builder.set_stats_cardinality_limit(CardinalityLimitConfig {
@@ -425,6 +442,38 @@ struct SpanDataExport {
     cached_config: CachedConfig,
     config: Arc<Config>,
     span_pool: SpanPool<SpanStr<'static>>,
+    /// The resource last given to the OTLP exporter, to update it only when it changes.
+    otlp_resource: Option<Arc<Resource>>,
+}
+
+impl SpanDataExport {
+    /// Forwards the resource attributes and the global tags to the OTLP exporter, which puts them
+    /// on the OTLP `Resource`. libdatadog keeps its own service, env, version and SDK attributes.
+    fn update_otlp_resource_attributes(&mut self, resource: &Arc<Resource>) {
+        let unchanged = self
+            .otlp_resource
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, resource));
+        if unchanged || !traces::enabled(&self.config) {
+            return;
+        }
+        self.trace_exporter
+            .set_otlp_resource_attributes(otlp_resource_attributes(&self.config, resource));
+        self.otlp_resource = Some(Arc::clone(resource));
+    }
+}
+
+/// The resource attributes as strings, with the global tags (`DD_TAGS`) taking precedence.
+fn otlp_resource_attributes(config: &Config, resource: &Resource) -> BTreeMap<String, String> {
+    resource
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.as_str().into_owned()))
+        .chain(
+            config
+                .global_tags()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        )
+        .collect()
 }
 
 impl Export<Vec<BufferedSpan>> for SpanDataExport {
@@ -441,6 +490,7 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
         // `flush_and_wait`); in that case we also drain buffered client-computed stats.
         Box::pin(async move {
             let resource = self.otel_resource.load_full();
+            self.update_otlp_resource_attributes(&resource);
             let alloc = bumpalo::Bump::new();
 
             // SAFETY: we cast the lifetime of the pool from 'static to 'a
@@ -453,7 +503,7 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
             // outlives the pooled chunks holding them.
             let span_pool: &SpanPool<SpanStr<'_>> =
                 unsafe { std::mem::transmute::<&SpanPool<SpanStr<'static>>, _>(&self.span_pool) };
-            let dd_trace_chunks = trace_chunks
+            let mut dd_trace_chunks = trace_chunks
                 .iter()
                 .map(|chunk| {
                     ddtrace_transform::otel_trace_chunk_to_dd_trace_chunk(
@@ -465,6 +515,12 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
                     )
                 })
                 .collect::<Vec<_>>();
+            if traces::enabled(&self.config) {
+                dd_trace_chunks
+                    .iter_mut()
+                    .flatten()
+                    .for_each(use_otlp_tracestate_key);
+            }
 
             let services = dd_trace_chunks
                 .iter()
@@ -474,9 +530,21 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
             self.config.add_extra_services(services);
 
             let result = if !dd_trace_chunks.is_empty() {
-                self.trace_exporter
-                    .send_trace_chunks_async(span_pool.wrap_chunks(dd_trace_chunks))
-                    .await
+                let send = self
+                    .trace_exporter
+                    .send_trace_chunks_async(span_pool.wrap_chunks(dd_trace_chunks));
+                match otlp_batch_timeout(&self.config) {
+                    Some(timeout) => {
+                        tokio::time::timeout(timeout, send)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(TraceExporterError::Io(std::io::Error::from(
+                                    std::io::ErrorKind::TimedOut,
+                                )))
+                            })
+                    }
+                    None => send.await,
+                }
             } else {
                 Ok(AgentResponse::Unchanged)
             };
@@ -503,6 +571,37 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
                 .await
         })
     }
+}
+
+const OTLP_TRACESTATE_KEY: &str = "tracestate";
+
+/// An OTLP timeout of 0 means no limit; `set_connection_timeout` would turn it into an immediate
+/// deadline, so it is replaced by the largest 32-bit millisecond value.
+fn otlp_connection_timeout_ms(timeout: Duration) -> u64 {
+    if timeout.is_zero() {
+        return u64::from(u32::MAX);
+    }
+    timeout.as_millis() as u64
+}
+
+/// libdatadog fills the OTLP `Span.trace_state` from the `tracestate` tag, where the native
+/// payload carries `w3c.tracestate`.
+fn use_otlp_tracestate_key(span: &mut DdSpan<'_>) {
+    if let Some(tracestate) = span
+        .meta
+        .remove(&SpanStr::from_static_str(W3C_TRACESTATE_KEY))
+    {
+        span.meta
+            .insert(SpanStr::from_static_str(OTLP_TRACESTATE_KEY), tracestate);
+    }
+}
+
+/// The deadline for a whole OTLP batch export, retries and backoff included: the exporter applies
+/// the connection timeout to each attempt. `None` when OTLP is off or the timeout is unlimited.
+fn otlp_batch_timeout(config: &Config) -> Option<Duration> {
+    traces::enabled(config)
+        .then(|| traces::timeout(config))
+        .filter(|timeout| !timeout.is_zero())
 }
 
 #[track_caller]

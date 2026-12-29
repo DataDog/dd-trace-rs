@@ -80,6 +80,9 @@ type DdSpanEvent<'a> = libdd_trace_utils::span::v04::SpanEvent<CowStr<'a>>;
 /// OpenTelemetry links always carry trace flags, so it is always set.
 const SPAN_LINK_FLAGS_SET: u32 = 1 << 31;
 
+/// The tag carrying the W3C `tracestate` of a span in the native payload.
+pub(crate) const W3C_TRACESTATE_KEY: &str = "w3c.tracestate";
+
 type DdSpanLink<'a> = libdd_trace_utils::span::v04::SpanLink<CowStr<'a>>;
 type DdAnyValue<'a> = libdd_trace_utils::span::v04::AttributeAnyValue<CowStr<'a>>;
 type DdAttributeAnyValue<'a> = libdd_trace_utils::span::v04::AttributeAnyValue<CowStr<'a>>;
@@ -218,7 +221,8 @@ fn otel_span_to_dd_span_minimal<'a>(
     span: &SpanExtractArgs<'a, '_>,
     is_top_level: bool,
 ) {
-    let (trace_id_lower_half, _) = otel_trace_id_to_dd_id(span.span.span_context.trace_id());
+    let (trace_id_lower_half, trace_id_upper_half) =
+        otel_trace_id_to_dd_id(span.span.span_context.trace_id());
     let span_id = otel_span_id_to_dd_id(span.span.span_context.span_id());
     let parent_id = otel_span_id_to_dd_id(span.span.parent_span_id);
     let start = time_as_unix_nanos(span.span.start_time);
@@ -238,7 +242,9 @@ fn otel_span_to_dd_span_minimal<'a>(
     dd_span.name = SpanStr::from_str(get_otel_operation_name_v2(span));
     dd_span.resource = SpanStr::from_str(get_otel_resource_v2(span));
     dd_span.r#type = SpanStr::from_str(span.get_attr_str(DATADOG_TYPE));
-    dd_span.trace_id = trace_id_lower_half.into();
+    // Keep the full 128-bit ID: the OTLP mapper reads the high bits from here, while the
+    // v0.4 encoder only writes the low 64 bits.
+    dd_span.trace_id = (u128::from(trace_id_upper_half) << 64) | u128::from(trace_id_lower_half);
     dd_span.span_id = span_id;
     dd_span.parent_id = parent_id;
     dd_span.start = start;
@@ -850,7 +856,7 @@ pub fn otel_span_to_dd_span<'a>(
     let tracestate_header = otel_span.span_context.trace_state().header();
     if !tracestate_header.is_empty() {
         dd_span.meta.insert(
-            SpanStr::from_static_str("w3c.tracestate"),
+            SpanStr::from_static_str(W3C_TRACESTATE_KEY),
             SpanStr::from_bump(alloc, &tracestate_header),
         );
     }

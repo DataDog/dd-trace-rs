@@ -228,12 +228,18 @@ fn resolve_timeout(config: &Config, signal: &OtlpSignal) -> Duration {
     Duration::from_millis(ms.into())
 }
 
-/// Whether the comma-separated exporter list contains `name`, trimmed and case-insensitive, so
-/// values like `NONE` or `otlp,none` behave the same on every signal.
-pub(crate) fn exporter_list_contains(value: &str, name: &str) -> bool {
+/// The comma-separated exporter list: entries are trimmed, empty entries are skipped.
+pub(crate) fn exporter_list(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(',')
-        .any(|exporter| exporter.trim().eq_ignore_ascii_case(name))
+        .map(str::trim)
+        .filter(|exporter| !exporter.is_empty())
+}
+
+/// Whether the exporter list contains `name`, case-insensitive, so values like `NONE` or
+/// `otlp,none` behave the same on every signal.
+pub(crate) fn exporter_list_contains(value: &str, name: &str) -> bool {
+    exporter_list(value).any(|exporter| exporter.eq_ignore_ascii_case(name))
 }
 
 #[cfg(any(feature = "metrics-grpc", feature = "metrics-http"))]
@@ -267,23 +273,23 @@ pub(crate) fn get_otlp_logs_timeout(config: &Config) -> Duration {
 }
 
 /// OTLP trace export settings, resolved by the shared `OtlpSignal` resolver with the same
-/// signal > generic > default precedence as metrics and logs.
-#[allow(dead_code)] // used by the trace export, not wired yet
+/// signal > generic > default precedence and endpoint rules as metrics and logs: the signal
+/// endpoint is used as-is (spec), and only a generic or default endpoint is a base to which
+/// `/v1/traces` is appended over HTTP.
 pub(crate) mod traces {
     use std::time::Duration;
 
+    use hyper::http::{HeaderName, HeaderValue};
     use percent_encoding::percent_decode_str;
 
-    use super::{
-        exporter_list_contains, resolve_endpoint, resolve_protocol, resolve_timeout, TRACES,
-    };
+    use super::{resolve_endpoint, resolve_protocol, resolve_timeout, TRACES};
     use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
     /// Whether `OTEL_TRACES_EXPORTER` selects OTLP: `none` disables it, and a list without `otlp`
     /// (empty or only unsupported entries) leaves the native export in place.
     pub(crate) fn enabled(config: &Config) -> bool {
-        let exporters = config.otel_traces_exporter();
-        exporter_list_contains(exporters, "otlp") && !exporter_list_contains(exporters, "none")
+        config.otel_traces_exporter_contains("otlp")
+            && !config.otel_traces_exporter_contains("none")
     }
 
     pub(crate) fn protocol(config: &Config) -> OtlpProtocol {
@@ -299,7 +305,8 @@ pub(crate) mod traces {
     }
 
     /// The signal headers if set, else the generic ones: `k1=v1,k2=v2` with percent-encoded
-    /// values. Malformed entries are skipped.
+    /// values. Entries whose name or decoded value is not a valid HTTP header are skipped, so
+    /// the exporter never has to reject (and log) them.
     pub(crate) fn headers(config: &Config) -> Vec<(String, String)> {
         let headers = Some(config.otlp_traces_headers())
             .filter(|h| !h.trim().is_empty())
@@ -310,7 +317,9 @@ pub(crate) mod traces {
                 let (key, value) = pair.split_once('=')?;
                 let key = key.trim();
                 let value = percent_decode_str(value.trim()).decode_utf8_lossy();
-                (!key.is_empty()).then(|| (key.to_string(), value.into_owned()))
+                HeaderName::from_bytes(key.as_bytes()).ok()?;
+                HeaderValue::from_str(&value).ok()?;
+                Some((key.to_string(), value.into_owned()))
             })
             .collect()
     }
@@ -385,20 +394,36 @@ mod traces_tests {
     }
 
     #[test]
+    fn traces_headers_drop_invalid_names_and_values() {
+        let headers = |env| traces::headers(&config(env));
+        // Invalid names, and values that decode to control characters, are dropped.
+        assert_eq!(
+            headers(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS=bad@name=1,bad/name=2,secret=abc%0A,nul=%00,ok=x%20y,Api-Key=v"
+            ),
+            [("ok".into(), "x y".into()), ("Api-Key".into(), "v".into())]
+        );
+        // The same applies to the generic headers.
+        assert_eq!(
+            headers("OTEL_EXPORTER_OTLP_HEADERS=secret=abc%0D%0A,good=1"),
+            [("good".into(), "1".into())]
+        );
+    }
+
+    #[test]
     fn traces_exporter_list() {
-        for (value, enabled) in [
-            ("otlp", true),
-            ("OTLP", true),
-            ("console,otlp", true),
-            ("none", false),
-            ("NONE", false),
-            ("otlp,none", false),
-            ("otlp,NONE", false),
-            ("", false),
-            ("invalid", false),
+        for (env, enabled) in [
+            ("OTEL_TRACES_EXPORTER=otlp", true),
+            ("OTEL_TRACES_EXPORTER=OTLP", true),
+            ("OTEL_TRACES_EXPORTER=console,otlp", true),
+            ("OTEL_TRACES_EXPORTER=none", false),
+            ("OTEL_TRACES_EXPORTER=NONE", false),
+            ("OTEL_TRACES_EXPORTER=otlp,none", false),
+            ("OTEL_TRACES_EXPORTER=otlp,NONE", false),
+            ("OTEL_TRACES_EXPORTER=", false),
+            ("OTEL_TRACES_EXPORTER=invalid", false),
         ] {
-            let env = format!("OTEL_TRACES_EXPORTER={value}");
-            assert_eq!(traces::enabled(&config(&env)), enabled, "{value}");
+            assert_eq!(traces::enabled(&config(env)), enabled, "{env}");
         }
     }
 }
