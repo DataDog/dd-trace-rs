@@ -15,6 +15,7 @@ use crate::{configuration::OtlpProtocol, core::configuration::Config};
 
 const DEFAULT_OTLP_GRPC_PORT: u16 = 4317;
 const DEFAULT_OTLP_HTTP_PORT: u16 = 4318;
+const UNIX_SOCKET_SCHEME: &str = "unix://";
 
 /// Builds the OpenTelemetry Resource by merging Datadog config with provided resource.
 ///
@@ -112,13 +113,14 @@ pub(crate) fn is_unsupported_protocol(protocol: OtlpProtocol) -> bool {
 
 /// Per the OTLP spec, only a base endpoint (generic `OTEL_EXPORTER_OTLP_ENDPOINT` or the default)
 /// gets the signal path appended, and only over HTTP. Signal-specific endpoints are used as-is.
+/// A `unix://` endpoint is a socket path, not a URL path, so it is kept as given, and a query
+/// string or fragment stays after the appended path.
 fn append_http_signal_path(base: &str, protocol: &OtlpProtocol, path: &str) -> String {
-    match protocol {
-        OtlpProtocol::HttpProtobuf | OtlpProtocol::HttpJson => {
-            format!("{}{path}", base.trim_end_matches('/'))
-        }
-        OtlpProtocol::Grpc => base.to_string(),
+    if matches!(protocol, OtlpProtocol::Grpc) || base.starts_with(UNIX_SOCKET_SCHEME) {
+        return base.to_string();
     }
+    let (url, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+    format!("{}{path}{suffix}", url.trim_end_matches('/'))
 }
 
 /// The agent host with the default OTLP port of `protocol`.
@@ -339,6 +341,14 @@ mod traces_tests {
             // The generic endpoint is a base: the suffix is appended and the base path is kept.
             ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318/otel", "http://c:4318/otel/v1/traces", "http/protobuf"),
             ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318/otel/", "http://c:4318/otel/v1/traces", "http/protobuf"),
+            // A query string or fragment stays after the appended path.
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318/otel?token=abc", "http://collector:4318/otel/v1/traces?token=abc", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318/otel/?a=1#frag OTEL_EXPORTER_OTLP_PROTOCOL=http/json", "http://c:4318/otel/v1/traces?a=1#frag", "http/json"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4318#frag", "http://c:4318/v1/traces#frag", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4317/otel?a=1 OTEL_EXPORTER_OTLP_PROTOCOL=grpc", "http://c:4317/otel?a=1", "grpc"),
+            // A unix socket path is not a URL path: it is kept as given, over HTTP and gRPC.
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=unix:///var/run/otel.sock", "unix:///var/run/otel.sock", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT=unix:///var/run/otel.sock OTEL_EXPORTER_OTLP_PROTOCOL=grpc", "unix:///var/run/otel.sock", "grpc"),
             // gRPC: no suffix, other default port; the signal protocol wins over the generic one.
             ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc OTEL_EXPORTER_OTLP_PROTOCOL=http/json", "http://localhost:4317", "grpc"),
             ("OTEL_EXPORTER_OTLP_ENDPOINT=http://c:4317 OTEL_EXPORTER_OTLP_PROTOCOL=grpc", "http://c:4317", "grpc"),
@@ -470,6 +480,50 @@ mod tests {
                 "http://g:2/",
                 "http://g:2/v1/metrics",
                 "http://g:2/v1/logs",
+            ),
+            // A query string or fragment stays after the appended path.
+            (
+                "http/protobuf",
+                "",
+                "http://g:2/otel?token=abc",
+                "http://g:2/otel/v1/metrics?token=abc",
+                "http://g:2/otel/v1/logs?token=abc",
+            ),
+            (
+                "http/json",
+                "",
+                "http://g:2/otel/?a=1#frag",
+                "http://g:2/otel/v1/metrics?a=1#frag",
+                "http://g:2/otel/v1/logs?a=1#frag",
+            ),
+            (
+                "http/protobuf",
+                "",
+                "http://g:2#frag",
+                "http://g:2/v1/metrics#frag",
+                "http://g:2/v1/logs#frag",
+            ),
+            (
+                "grpc",
+                "",
+                "http://g:2/otel?token=abc",
+                "http://g:2/otel?token=abc",
+                "http://g:2/otel?token=abc",
+            ),
+            // A unix socket path is not a URL path: it is kept as given.
+            (
+                "http/protobuf",
+                "",
+                "unix:///var/run/otel.sock",
+                "unix:///var/run/otel.sock",
+                "unix:///var/run/otel.sock",
+            ),
+            (
+                "grpc",
+                "",
+                "unix:///var/run/otel.sock",
+                "unix:///var/run/otel.sock",
+                "unix:///var/run/otel.sock",
             ),
             // A generic endpoint already ending in a signal path is still a base:
             // the path is appended again.
