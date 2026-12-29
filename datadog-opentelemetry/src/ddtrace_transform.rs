@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use bumpalo::Bump;
+use libdd_sampling::SpanSampler;
 use libdd_trace_utils::span::span_pool::SpanPool;
 use libdd_trace_utils::span::SpanText;
 use opentelemetry::{trace::SpanId, Key, Value};
@@ -23,6 +24,8 @@ static SERVICE_NAME_KEY: Key = Key::from_static_str(SERVICE_NAME);
 
 const BASE_SERVICE_KEY: &str = "_dd.base_service";
 
+const SAMPLING_PRIORITY_KEY: &str = "_sampling_priority_v1";
+
 /// The OTLP receiver in the agent only receives sampled spans
 /// because others are dropped in the process. In this spirit, we check for the sampling
 /// decision taken by the datadog sampler, and if it is missing assign AUTO_KEEP/AUTO_DROP
@@ -31,7 +34,7 @@ fn otel_sampling_to_dd_sampling(
     otel_trace_flags: opentelemetry::trace::TraceFlags,
     dd_span: &mut DdSpan,
 ) {
-    let priority_key = SpanStr::from_static_str("_sampling_priority_v1");
+    let priority_key = SpanStr::from_static_str(SAMPLING_PRIORITY_KEY);
     if !dd_span.metrics.contains_key(&priority_key) {
         let priority = if otel_trace_flags.is_sampled() {
             sampling::priority::AUTO_KEEP.into_i8() as f64
@@ -73,6 +76,37 @@ where
 
         dd_span
     }));
+    chunk
+}
+
+/// Applies the span sampling rules to the spans of a chunk whose sampling decision is to drop
+/// it. A kept span gets the `_dd.span_sampling.*` metrics, so the agent, or the exporter when it
+/// drops unsampled chunks itself, keeps it.
+///
+/// Runs on the Datadog spans, so the rules match the final service and operation name.
+pub fn apply_span_sampling<'a>(
+    span_sampler: &SpanSampler,
+    mut chunk: Vec<DdSpan<'a>>,
+) -> Vec<DdSpan<'a>> {
+    if !span_sampler.is_enabled() {
+        return chunk;
+    }
+    let priority = chunk
+        .iter()
+        .find_map(|span| span.metrics.get(SAMPLING_PRIORITY_KEY).copied());
+    if priority.is_none_or(|priority| priority > 0.0) {
+        return chunk;
+    }
+    for span in chunk.iter_mut() {
+        // Match the tag values that get exported: the exporter dedups the tags and keeps the last
+        // value of a key, as when `DD_TAGS` overrides a span tag, but a rule reads the first one.
+        span.dedup();
+        if let Some(decision) = span_sampler.sample(span) {
+            for (key, value) in decision.metrics() {
+                span.metrics.insert(SpanStr::from_static_str(key), value);
+            }
+        };
+    }
     chunk
 }
 
@@ -707,5 +741,125 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn sampled_span(
+        service: &'static str,
+        name: &'static str,
+        priority: Option<f64>,
+    ) -> DdSpan<'static> {
+        let mut span = DdSpan {
+            service: SpanStr::from_static_str(service),
+            name: SpanStr::from_static_str(name),
+            span_id: 42,
+            ..Default::default()
+        };
+        if let Some(priority) = priority {
+            span.metrics
+                .insert(SpanStr::from_static_str(SAMPLING_PRIORITY_KEY), priority);
+        }
+        span
+    }
+
+    fn span_sampler(rules: &str) -> SpanSampler {
+        let rules: libdd_sampling::ParsedSpanSamplingRules = rules.parse().unwrap();
+        SpanSampler::new(&rules)
+    }
+
+    fn span_metric(span: &DdSpan, key: &str) -> Option<f64> {
+        span.metrics.get(key).copied()
+    }
+
+    #[test]
+    fn test_span_sampling_keeps_matching_span_of_dropped_chunk() {
+        let sampler =
+            span_sampler(r#"[{"service": "web", "name": "http.*", "max_per_second": 50}]"#);
+        let chunk = apply_span_sampling(
+            &sampler,
+            vec![
+                sampled_span("web", "http.request", Some(0.0)),
+                sampled_span("web", "db.query", Some(0.0)),
+            ],
+        );
+
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.mechanism"),
+            Some(8.0)
+        );
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.rule_rate"),
+            Some(1.0)
+        );
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.max_per_second"),
+            Some(50.0)
+        );
+        assert_eq!(span_metric(&chunk[1], "_dd.span_sampling.mechanism"), None);
+    }
+
+    #[test]
+    fn test_span_sampling_applies_to_user_reject() {
+        let sampler = span_sampler(r#"[{"service": "web"}]"#);
+        let chunk = apply_span_sampling(
+            &sampler,
+            vec![sampled_span("web", "http.request", Some(-1.0))],
+        );
+
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.mechanism"),
+            Some(8.0)
+        );
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.max_per_second"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_span_sampling_ignores_kept_chunk() {
+        let sampler = span_sampler(r#"[{"service": "web"}]"#);
+        for priority in [Some(1.0), Some(2.0), None] {
+            let chunk = apply_span_sampling(
+                &sampler,
+                vec![sampled_span("web", "http.request", priority)],
+            );
+
+            assert_eq!(
+                span_metric(&chunk[0], "_dd.span_sampling.mechanism"),
+                None,
+                "priority {priority:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_span_sampling_matches_exported_tag_value() {
+        let sampler = span_sampler(r#"[{"tags": {"team": "platform"}}]"#);
+        let mut span = sampled_span("web", "http.request", Some(0.0));
+        span.meta.insert(
+            SpanStr::from_static_str("team"),
+            SpanStr::from_static_str("payments"),
+        );
+        span.meta.insert(
+            SpanStr::from_static_str("team"),
+            SpanStr::from_static_str("platform"),
+        );
+        let chunk = apply_span_sampling(&sampler, vec![span]);
+
+        assert_eq!(
+            span_metric(&chunk[0], "_dd.span_sampling.mechanism"),
+            Some(8.0)
+        );
+    }
+
+    #[test]
+    fn test_span_sampling_without_rules() {
+        let sampler = span_sampler("[]");
+        let chunk = apply_span_sampling(
+            &sampler,
+            vec![sampled_span("web", "http.request", Some(0.0))],
+        );
+
+        assert_eq!(span_metric(&chunk[0], "_dd.span_sampling.mechanism"), None);
     }
 }

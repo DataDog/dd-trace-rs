@@ -140,6 +140,14 @@
         "propertyKeys": ["service"]
       }
     ],
+    "DD_SPAN_SAMPLING_RULES": [
+      {
+        "version": "A",
+        "type": "array",
+        "default": "[]",
+        "propertyKeys": ["span_sampling_rules"]
+      }
+    ],
     "DD_TAGS": [
       {
         "version": "A",

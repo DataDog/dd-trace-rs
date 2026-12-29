@@ -1765,6 +1765,7 @@ version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa377b705618d652895d71fb2452c91b8a0a71356e974fc25243bd24e27ffb0a"
 dependencies = [
+ "libdd-trace-utils",
  "libdd-types",
  "lru",
  "serde",

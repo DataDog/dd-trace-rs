@@ -5,7 +5,8 @@ use std::time::Duration;
 use std::{collections::HashMap, ops::Deref, sync::Arc};
 
 use datadog_opentelemetry::configuration::{
-    Config, SamplingRuleConfig, TracePropagationBehaviorExtract, TracePropagationStyle,
+    Config, SamplingRuleConfig, SpanSamplingRuleConfig, TracePropagationBehaviorExtract,
+    TracePropagationStyle,
 };
 use datadog_opentelemetry::log::LevelFilter;
 use datadog_opentelemetry::make_test_tracer;
@@ -724,6 +725,45 @@ async fn test_baggage_not_applied_to_non_local_root_child() {
                 .start(&tracer);
             let _child_ctx = Context::current_with_span(child).attach();
         }
+    })
+    .await;
+}
+
+// Verify span sampling rules keep a span of a trace dropped by the trace sampler: of a dropped
+// trace, only the span matching a span sampling rule is exported, with the
+// `_dd.span_sampling.*` metrics. The rule matches the Datadog operation name of the client span
+// (`client.request`), not its OpenTelemetry name.
+#[tokio::test]
+async fn test_span_sampling() {
+    const SESSION_NAME: &str = "opentelemetry_api/test_span_sampling";
+    let mut cfg = Config::builder();
+    cfg.set_trace_sampling_rules(vec![SamplingRuleConfig {
+        sample_rate: 0.0,
+        ..SamplingRuleConfig::default()
+    }]);
+    cfg.set_span_sampling_rules(vec![SpanSamplingRuleConfig {
+        name: Some("client.request".to_string()),
+        max_per_second: Some(10.0),
+        ..SpanSamplingRuleConfig::default()
+    }]);
+    with_test_agent_session(SESSION_NAME, cfg, |_, tracer_provider, _, _, _| {
+        let tracer = tracer_provider.tracer("test");
+
+        let root = SpanBuilder::from_name("dropped-root")
+            .with_kind(opentelemetry::trace::SpanKind::Server)
+            .start_with_context(&tracer, &Context::new());
+        let root_ctx = Context::new().with_span(root);
+        drop(
+            SpanBuilder::from_name("kept-child")
+                .with_kind(opentelemetry::trace::SpanKind::Client)
+                .start_with_context(&tracer, &root_ctx),
+        );
+        drop(
+            SpanBuilder::from_name("dropped-child")
+                .with_kind(opentelemetry::trace::SpanKind::Internal)
+                .start_with_context(&tracer, &root_ctx),
+        );
+        drop(root_ctx);
     })
     .await;
 }

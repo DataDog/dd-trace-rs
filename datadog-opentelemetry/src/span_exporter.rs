@@ -17,6 +17,7 @@ use libdd_data_pipeline::trace_exporter::{
     agent_response::AgentResponse, error::TraceExporterError, stats::CardinalityLimitConfig,
     TelemetryConfig, TraceExporter, TraceExporterBuilder, TraceExporterOutputFormat,
 };
+use libdd_sampling::SpanSampler;
 use libdd_shared_runtime::{BasicRuntime, BlockingRuntime, SharedRuntime, SharedRuntimeError};
 use libdd_trace_utils::span::span_pool::SpanPool;
 use opentelemetry::Context;
@@ -333,6 +334,14 @@ fn build_on_dedicated_thread(
         // We assume a single span is ~500 bytes.
         // The buffer buffers at most 5MB, which is 10 000 spans
         span_pool: SpanPool::with_capacity(10_000),
+        span_sampler: SpanSampler::new(
+            &config
+                .span_sampling_rules()
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        ),
     };
 
     let (trace_buffer, worker) =
@@ -425,6 +434,7 @@ struct SpanDataExport {
     cached_config: CachedConfig,
     config: Arc<Config>,
     span_pool: SpanPool<SpanStr<'static>>,
+    span_sampler: SpanSampler,
 }
 
 impl Export<Vec<BufferedSpan>> for SpanDataExport {
@@ -456,12 +466,15 @@ impl Export<Vec<BufferedSpan>> for SpanDataExport {
             let dd_trace_chunks = trace_chunks
                 .iter()
                 .map(|chunk| {
-                    ddtrace_transform::otel_trace_chunk_to_dd_trace_chunk(
-                        &self.cached_config,
-                        chunk.iter().map(|b| &b.0),
-                        &resource,
-                        span_pool,
-                        &alloc,
+                    ddtrace_transform::apply_span_sampling(
+                        &self.span_sampler,
+                        ddtrace_transform::otel_trace_chunk_to_dd_trace_chunk(
+                            &self.cached_config,
+                            chunk.iter().map(|b| &b.0),
+                            &resource,
+                            span_pool,
+                            &alloc,
+                        ),
                     )
                 })
                 .collect::<Vec<_>>();
