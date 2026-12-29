@@ -242,7 +242,9 @@ async fn test_otlp_traces_exported_to_local_endpoint() {
         .set_otlp_traces_protocol("http/json".to_string())
         .set_otlp_traces_headers("dd-protocol=otlp,team=intake".to_string());
 
-    std::thread::spawn(move || emit_one_sampled_span(cfg));
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
 
     let request = collector
         .next_trace_request()
@@ -303,7 +305,9 @@ async fn test_otlp_traces_exported_as_protobuf() {
         .set_otlp_traces_endpoint(format!("{}/v1/traces", collector.base_url))
         .set_otlp_traces_protocol("http/protobuf".to_string());
 
-    std::thread::spawn(move || emit_one_sampled_span(cfg));
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
 
     let request = collector
         .next_trace_request()
@@ -346,7 +350,9 @@ async fn test_default_protocol_is_http_protobuf_and_list_is_parsed() {
         .set_otel_traces_exporter("console, otlp".to_string())
         .set_otlp_endpoint(collector.base_url.clone());
 
-    std::thread::spawn(move || emit_one_sampled_span(cfg));
+    tokio::task::spawn_blocking(move || emit_one_sampled_span(cfg))
+        .await
+        .unwrap();
 
     let request = collector
         .next_trace_request()
@@ -554,8 +560,8 @@ async fn test_tracestate_is_exported_in_the_otlp_trace_state() {
         .set_otlp_traces_protocol("http/json".to_string());
 
     let remote_parent = SpanContext::new(
-        TraceId::from(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
-        SpanId::from(0x0123_4567_89ab_cdef),
+        TraceId::from(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+        SpanId::from(0x1122_3344_5566_7788),
         TraceFlags::SAMPLED,
         true,
         TraceState::from_key_value([("vendor", "value"), ("other", "state")]).unwrap(),
@@ -573,6 +579,11 @@ async fn test_tracestate_is_exported_in_the_otlp_trace_state() {
         serde_json::from_str(&request.body).expect("OTLP body was not valid JSON");
     let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
 
+    assert_eq!(span["traceId"], "0123456789abcdeffedcba9876543210");
+    assert_eq!(span["parentSpanId"], "1122334455667788");
+    let span_id = span["spanId"].as_str().expect("missing spanId");
+    assert!(!span_id.is_empty());
+    assert_ne!(span_id, "1122334455667788");
     assert_eq!(span["traceState"], "vendor=value,other=state");
     let attribute_keys: Vec<&str> = span["attributes"]
         .as_array()
