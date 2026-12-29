@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use libdd_telemetry::data::Configuration;
+use opentelemetry_sdk::metrics::Temporality;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt::Display;
@@ -22,7 +23,7 @@ use rustc_version_runtime::version;
 use super::query_string_obfuscation::QueryStringObfuscation;
 use super::{ParsedSamplingRules, SamplingRuleConfig};
 use crate::core::configuration::sources::{
-    BooleanFlag, CompositeConfigSourceResult, CompositeSource, ConfigKey, ConfigSourceOrigin,
+    BooleanFlag, CompositeConfigSourceValues, CompositeSource, ConfigKey, ConfigSourceOrigin,
     OtelBooleanFlag,
 };
 use crate::core::configuration::supported_configurations::SupportedConfigurations;
@@ -134,6 +135,16 @@ impl FromStr for OtlpProtocol {
     }
 }
 
+/// An invalid protocol fails to parse, so a lower-precedence source is used instead
+impl ConfigParser for OtlpProtocol {
+    type Parsed = Self;
+    type ParseError = String;
+
+    fn parse(s: &str) -> Result<Self, Self::ParseError> {
+        s.parse()
+    }
+}
+
 impl OtlpProtocol {
     /// Parse a protocol string, returning None for empty strings
     pub(crate) fn parse_optional(s: String) -> Option<Self> {
@@ -145,13 +156,41 @@ impl OtlpProtocol {
     }
 }
 
-/// Parse a temporality preference string to Temporality enum
-fn parse_temporality(s: String) -> Option<opentelemetry_sdk::metrics::Temporality> {
-    match s.trim().to_lowercase().as_str() {
-        "cumulative" => Some(opentelemetry_sdk::metrics::Temporality::Cumulative),
-        "delta" | "" => Some(opentelemetry_sdk::metrics::Temporality::Delta),
-        "lowmemory" => Some(opentelemetry_sdk::metrics::Temporality::LowMemory),
-        _ => None,
+/// Parses a comma-separated list of propagation styles. An unsupported style is skipped with a
+/// warning, and a list without any supported style fails to parse, so that a lower-precedence
+/// source or the default is used instead of disabling propagation.
+struct PropagationStyles;
+
+impl ConfigParser for PropagationStyles {
+    type Parsed = Vec<TracePropagationStyle>;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<Self::Parsed, String> {
+        match TracePropagationStyle::from_tags(Some(cfg.split(',').map(str::to_owned).collect())) {
+            Some(styles) if !styles.is_empty() => Ok(styles),
+            _ => Err(format!("No supported propagation style in {cfg:?}")),
+        }
+    }
+}
+
+/// Parses a metrics temporality preference, case-insensitively; an empty preference is Delta. An
+/// invalid preference fails to parse, so a lower-precedence source is used instead.
+struct TemporalityPreference;
+
+impl ConfigParser for TemporalityPreference {
+    type Parsed = Temporality;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<Self::Parsed, String> {
+        match cfg.trim().to_lowercase().as_str() {
+            "cumulative" => Ok(Temporality::Cumulative),
+            "delta" | "" => Ok(Temporality::Delta),
+            "lowmemory" => Ok(Temporality::LowMemory),
+            _ => Err(format!(
+                "Invalid metrics temporality preference: {}",
+                cfg.trim()
+            )),
+        }
     }
 }
 
@@ -172,6 +211,25 @@ fn validate_trace_sample_rate(rate: f64) -> Option<f64> {
     }
 }
 
+/// Parses a global trace sample rate (`DD_TRACE_SAMPLE_RATE`). An out-of-range rate fails to
+/// parse, so a lower-precedence source is used instead, e.g. the environment under the fleet
+/// stable configuration.
+struct TraceSampleRate;
+
+impl ConfigParser for TraceSampleRate {
+    type Parsed = f64;
+    type ParseError = String;
+
+    fn parse(cfg: &str) -> Result<f64, String> {
+        let rate = cfg.parse::<f64>().map_err(|e| e.to_string())?;
+        if rate.is_finite() && (0.0..=1.0).contains(&rate) {
+            Ok(rate)
+        } else {
+            Err(format!("must be in [0.0, 1.0], got {rate}"))
+        }
+    }
+}
+
 /// OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED=false unless DD_TRACE_ENABLED is set explicitly.
 fn apply_otel_sdk_disabled_to_tracing(
     mut enabled: ConfigItemWithOverride<TracingEnabled>,
@@ -179,6 +237,7 @@ fn apply_otel_sdk_disabled_to_tracing(
 ) -> ConfigItemWithOverride<TracingEnabled> {
     if *otel_sdk_disabled.value() && enabled.source() == ConfigSourceOrigin::Default {
         enabled.set_value_source(TracingEnabled(false), otel_sdk_disabled.source());
+        enabled.set_fleet_config_id(otel_sdk_disabled.config_id.clone());
     }
     enabled
 }
@@ -288,6 +347,8 @@ trait ValueSourceUpdater {
     fn name(&self) -> SupportedConfigurations;
     /// Updates the configuration value while recording its source origin.
     fn set_value_source(&mut self, value: Self::Value, source: ConfigSourceOrigin);
+    /// Records the id of the fleet stable configuration that set the value.
+    fn set_fleet_config_id(&mut self, config_id: Option<String>);
 }
 
 /// Configuration item that tracks the value of a setting and where it came from
@@ -296,8 +357,11 @@ trait ValueSourceUpdater {
 struct ConfigItem<T: ConfigurationValueProvider> {
     name: SupportedConfigurations,
     default_value: T,
+    local_stable_value: Option<T>,
     env_value: Option<T>,
+    fleet_stable_value: Option<T>,
     code_value: Option<T>,
+    /// The id of the fleet stable configuration that set `fleet_stable_value`
     config_id: Option<String>,
 }
 
@@ -306,7 +370,9 @@ impl<T: Clone + ConfigurationValueProvider> Clone for ConfigItem<T> {
         Self {
             name: self.name,
             default_value: self.default_value.clone(),
+            local_stable_value: self.local_stable_value.clone(),
             env_value: self.env_value.clone(),
+            fleet_stable_value: self.fleet_stable_value.clone(),
             code_value: self.code_value.clone(),
             config_id: self.config_id.clone(),
         }
@@ -319,7 +385,9 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
         Self {
             name,
             default_value: default,
+            local_stable_value: None,
             env_value: None,
+            fleet_stable_value: None,
             code_value: None,
             config_id: None,
         }
@@ -330,24 +398,46 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
         self.code_value = Some(value);
     }
 
+    /// The values set by the configuration sources and in code, by decreasing priority:
+    /// code > fleet_stable_config > env_var > local_stable_config
+    fn values_by_priority(&self) -> [(ConfigSourceOrigin, Option<&T>); 4] {
+        [
+            (ConfigSourceOrigin::Code, self.code_value.as_ref()),
+            (
+                ConfigSourceOrigin::FleetStableConfig,
+                self.fleet_stable_value.as_ref(),
+            ),
+            (ConfigSourceOrigin::EnvVar, self.env_value.as_ref()),
+            (
+                ConfigSourceOrigin::LocalStableConfig,
+                self.local_stable_value.as_ref(),
+            ),
+        ]
+    }
+
     /// Gets the current value based on priority:
-    /// code > env_var > default
+    /// code > fleet_stable_config > env_var > local_stable_config > default
     fn value(&self) -> &T {
-        self.code_value
-            .as_ref()
-            .or(self.env_value.as_ref())
+        self.values_by_priority()
+            .into_iter()
+            .find_map(|(_, value)| value)
             .unwrap_or(&self.default_value)
     }
 
     /// Gets the source of the current value
     fn source(&self) -> ConfigSourceOrigin {
-        if self.code_value.is_some() {
-            ConfigSourceOrigin::Code
-        } else if self.env_value.is_some() {
-            ConfigSourceOrigin::EnvVar
-        } else {
-            ConfigSourceOrigin::Default
-        }
+        self.values_by_priority()
+            .into_iter()
+            .find_map(|(origin, value)| value.map(|_| origin))
+            .unwrap_or(ConfigSourceOrigin::Default)
+    }
+
+    /// The value set by the configuration sources, ignoring the code value
+    fn value_from_sources(&self) -> Option<&T> {
+        self.values_by_priority()
+            .into_iter()
+            .filter(|(origin, _)| *origin != ConfigSourceOrigin::Code)
+            .find_map(|(_, value)| value)
     }
 
     fn is_default_value(&self) -> bool {
@@ -361,40 +451,33 @@ impl<T: Clone + ConfigurationValueProvider> ConfigItem<T> {
 
     fn build_configurations_list(&self, calculated_value: Option<&T>) -> Vec<Configuration> {
         let mut configurations = Vec::new();
-        // Always include the default value
-        configurations.push(Configuration {
+        let configuration = |value: &T, origin: ConfigSourceOrigin| Configuration {
             name: self.name.as_str().to_string(),
-            value: self.default_value.get_configuration_value(),
-            origin: ConfigSourceOrigin::Default.into(),
-            config_id: self.config_id.clone(),
-            seq_id: Some(ConfigSourceOrigin::Default as u64),
-        });
+            value: value.get_configuration_value(),
+            origin: origin.into(),
+            config_id: if origin == ConfigSourceOrigin::FleetStableConfig {
+                self.config_id.clone()
+            } else {
+                None
+            },
+            seq_id: Some(origin as u64),
+        };
+        // Always include the default value
+        configurations.push(configuration(
+            &self.default_value,
+            ConfigSourceOrigin::Default,
+        ));
         if let Some(calculated_value) = calculated_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: calculated_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::Calculated.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::Calculated as u64),
-            });
+            configurations.push(configuration(
+                calculated_value,
+                ConfigSourceOrigin::Calculated,
+            ));
         }
-        if let Some(ref env_value) = self.env_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: env_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::EnvVar.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::EnvVar as u64),
-            });
-        }
-        if let Some(ref code_value) = self.code_value {
-            configurations.push(Configuration {
-                name: self.name.as_str().to_string(),
-                value: code_value.get_configuration_value(),
-                origin: ConfigSourceOrigin::Code.into(),
-                config_id: self.config_id.clone(),
-                seq_id: Some(ConfigSourceOrigin::Code as u64),
-            });
+        // Lowest priority first, so the entries are in increasing seq_id order
+        for (origin, value) in self.values_by_priority().into_iter().rev() {
+            if let Some(value) = value {
+                configurations.push(configuration(value, origin));
+            }
         }
         configurations
     }
@@ -424,7 +507,9 @@ impl<T: ConfigurationValueProvider> ValueSourceUpdater for ConfigItem<T> {
     fn set_value_source(&mut self, value: T, source: ConfigSourceOrigin) {
         match source {
             ConfigSourceOrigin::Code => self.code_value = Some(value),
+            ConfigSourceOrigin::FleetStableConfig => self.fleet_stable_value = Some(value),
             ConfigSourceOrigin::EnvVar => self.env_value = Some(value),
+            ConfigSourceOrigin::LocalStableConfig => self.local_stable_value = Some(value),
             ConfigSourceOrigin::Calculated => {
                 dd_warn!("Cannot set a calculated value");
             }
@@ -435,6 +520,10 @@ impl<T: ConfigurationValueProvider> ValueSourceUpdater for ConfigItem<T> {
                 dd_warn!("Cannot set default value after initialization");
             }
         }
+    }
+
+    fn set_fleet_config_id(&mut self, config_id: Option<String>) {
+        self.config_id = config_id;
     }
 }
 /// Configuration item that tracks the value of a setting and where it came from
@@ -478,7 +567,8 @@ impl<T: ConfigurationValueProvider + Clone + Deref> ConfigItemWithOverride<T> {
     }
 
     /// Gets the source of the current value based on priority:
-    /// remote_config > code > env_var > calculated > default
+    /// remote_config > code > fleet_stable_config > env_var > local_stable_config > calculated >
+    /// default
     fn source(&self) -> ConfigSourceOrigin {
         let config_item_source = self.config_item.source();
         if self.override_value.load().is_none() {
@@ -524,7 +614,8 @@ impl<T: ConfigurationValueProvider + Clone + Deref> ConfigItemWithOverride<T> {
     }
 
     /// Gets the current value based on priority:
-    /// remote_config > code > env_var > calculated > default
+    /// remote_config > code > fleet_stable_config > env_var > local_stable_config > calculated >
+    /// default
     fn value(&self) -> ConfigItemRef<'_, T> {
         let override_value = self.override_value.load();
         if override_value.is_some() && self.source() == self.override_origin {
@@ -593,6 +684,10 @@ impl<T: Clone + ConfigurationValueProvider + Deref> ValueSourceUpdater
             self.config_item.set_value_source(value, source);
         }
     }
+
+    fn set_fleet_config_id(&mut self, config_id: Option<String>) {
+        self.config_item.set_fleet_config_id(config_id);
+    }
 }
 
 struct ConfigItemSourceUpdater<'a> {
@@ -600,11 +695,13 @@ struct ConfigItemSourceUpdater<'a> {
 }
 
 impl ConfigItemSourceUpdater<'_> {
+    /// Sets the value of every source that has one, so that telemetry reports all of them. The
+    /// item's value is the one with the highest precedence.
     fn apply_result<RawConfig, ConfigItemType>(
         &self,
         mut item: ConfigItemType,
-        result: CompositeConfigSourceResult<RawConfig>,
-        transform: impl FnOnce(RawConfig) -> ConfigItemType::Value,
+        result: CompositeConfigSourceValues<RawConfig>,
+        transform: impl Fn(RawConfig) -> ConfigItemType::Value,
     ) -> ConfigItemType
     where
         ConfigItemType: ValueSourceUpdater,
@@ -617,9 +714,22 @@ impl ConfigItemSourceUpdater<'_> {
                 result.errors
             );
         }
+        // A higher-precedence source sets the value in use, so these values don't matter
+        if !result.overridden_errors.is_empty() {
+            dd_warn!(
+                "Configuration: Error parsing overridden property {} - {:?}",
+                item.name().as_str(),
+                result.overridden_errors
+            );
+        }
 
-        if let Some(ConfigKey { value, origin }) = result.value {
+        // Lowest precedence first, so that of two sources with the same origin, the one with the
+        // higher precedence keeps the slot
+        for ConfigKey { value, origin } in result.values.into_iter().rev() {
             item.set_value_source(transform(value), origin);
+            if origin == ConfigSourceOrigin::FleetStableConfig {
+                item.set_fleet_config_id(self.sources.config_id(origin));
+            }
         }
         item
     }
@@ -641,7 +751,7 @@ impl ConfigItemSourceUpdater<'_> {
         ConfigItemType: ValueSourceUpdater<Value = Parser::Parsed>,
         ConfigItemType::Value: ConfigurationValueProvider,
     {
-        let result = self.sources.get_parse::<Parser>(default.name());
+        let result = self.sources.get_parse_all::<Parser>(default.name());
         self.apply_result(default, result, |value| value)
     }
 
@@ -654,9 +764,9 @@ impl ConfigItemSourceUpdater<'_> {
     where
         ParsedConfig: ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
-        F: FnOnce(String) -> ParsedConfig,
+        F: Fn(String) -> ParsedConfig,
     {
-        let result = self.sources.get(default.name());
+        let result = self.sources.get_all(default.name());
         self.apply_result(default, result, transform)
     }
 
@@ -665,68 +775,87 @@ impl ConfigItemSourceUpdater<'_> {
         &self,
         default: ConfigItemType,
     ) -> ConfigItemType {
-        let result = self.sources.get_parse::<BooleanFlag>(default.name());
+        let result = self.sources.get_parse_all::<BooleanFlag>(default.name());
         self.apply_result(default, result, |b| b)
     }
 
-    /// Updates a ConfigItem from non empty sources string with transformation
+    /// Updates a ConfigItem from the first non-empty string of the sources, with transformation
     pub fn update_non_empty_string<ParsedConfig, ConfigItemType>(
         &self,
         default: ConfigItemType,
-        transform: impl FnOnce(String) -> ParsedConfig,
+        transform: impl Fn(String) -> ParsedConfig,
     ) -> ConfigItemType
     where
         ParsedConfig: Clone + ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
     {
-        let result = self.sources.get(default.name());
-        match result.value {
-            Some(ref config_key) if config_key.value.is_empty() => default,
-            Some(_) => self.apply_result(default, result, transform),
-            None => default,
-        }
+        let result = self.sources.get_all_non_empty(default.name());
+        self.apply_result(default, result, transform)
     }
 
-    /// Like [`Self::update_non_empty_string`], but uses the first non-empty value among the
-    /// ConfigItem's own key and a `fallback` key (the primary takes precedence). An empty
-    /// value on either key is treated the same as the key being absent. If neither key has a
-    /// non-empty value, the default is returned.
+    /// Like [`Self::update_non_empty_string`], but with a `fallback` key: the ConfigItem's own
+    /// key only takes precedence over `fallback` within one source, as in the other tracers. An
+    /// empty value on either key is treated the same as the key being absent. If neither key has
+    /// a non-empty value, the default is returned.
     pub fn update_non_empty_string_with_fallback<ParsedConfig, ConfigItemType>(
         &self,
         default: ConfigItemType,
         fallback: SupportedConfigurations,
-        transform: impl FnOnce(String) -> ParsedConfig,
+        transform: impl Fn(String) -> ParsedConfig,
     ) -> ConfigItemType
     where
         ParsedConfig: Clone + ConfigurationValueProvider,
         ConfigItemType: ValueSourceUpdater<Value = ParsedConfig>,
     {
-        // Use the primary key if it has a non-empty value; otherwise fall back to `fallback`.
-        let result = self.sources.get(default.name());
-        let result = match result.value {
-            Some(ref config_key) if !config_key.value.is_empty() => result,
-            _ => self.sources.get(fallback),
-        };
-        match result.value {
-            Some(ref config_key) if !config_key.value.is_empty() => {
-                self.apply_result(default, result, transform)
-            }
-            _ => default,
-        }
+        let result = self
+            .sources
+            .get_all_non_empty_with_fallback(default.name(), fallback);
+        self.apply_result(default, result, transform)
     }
 
-    /// Updates a ConfigItem from sources with parsed value and transformation
-    pub fn update_parsed_with_transform<Parser, ConfigItemType>(
+    /// Like [`Self::update_parsed_with_transform`], but a blank value is treated as missing, and
+    /// with a `fallback` key that `default`'s own key only takes precedence over within one source
+    fn update_parsed_non_blank_with_fallback<Parser, ConfigItemType>(
         &self,
         default: ConfigItemType,
-        transform: impl FnOnce(Parser::Parsed) -> ConfigItemType::Value,
+        fallback: SupportedConfigurations,
+        transform: impl Fn(Parser::Parsed) -> ConfigItemType::Value,
     ) -> ConfigItemType
     where
         Parser: ConfigParser,
         ConfigItemType: ValueSourceUpdater,
         ConfigItemType::Value: ConfigurationValueProvider,
     {
-        let result = self.sources.get_parse::<Parser>(default.name());
+        let result = self
+            .sources
+            .get_parse_all_non_blank_with_fallback::<Parser>(default.name(), fallback);
+        self.apply_result(default, result, transform)
+    }
+
+    /// Updates an OTLP protocol ConfigItem. A blank or invalid protocol doesn't hide the protocol
+    /// of a lower-precedence source.
+    fn update_otlp_protocol<ConfigItemType>(&self, default: ConfigItemType) -> ConfigItemType
+    where
+        ConfigItemType: ValueSourceUpdater<Value = Option<OtlpProtocol>>,
+    {
+        let result = self
+            .sources
+            .get_parse_all_non_blank::<OtlpProtocol>(default.name());
+        self.apply_result(default, result, Some)
+    }
+
+    /// Updates a ConfigItem from sources with parsed value and transformation
+    pub fn update_parsed_with_transform<Parser, ConfigItemType>(
+        &self,
+        default: ConfigItemType,
+        transform: impl Fn(Parser::Parsed) -> ConfigItemType::Value,
+    ) -> ConfigItemType
+    where
+        Parser: ConfigParser,
+        ConfigItemType: ValueSourceUpdater,
+        ConfigItemType::Value: ConfigurationValueProvider,
+    {
+        let result = self.sources.get_parse_all::<Parser>(default.name());
         self.apply_result(default, result, transform)
     }
 }
@@ -1529,20 +1658,11 @@ impl Config {
             }
         }
 
-        let parsed_sampling_rules_config = sources
-            .get_parse::<ParsedSamplingRules>(SupportedConfigurations::DD_TRACE_SAMPLING_RULES);
-
-        let mut sampling_rules_item = ConfigItemWithOverride::new_rc(
-            parsed_sampling_rules_config.name,
-            ParsedSamplingRules::default(), // default is empty rules
-        );
-
-        // Set env value if it was parsed from environment
-        if let Some(rules) = parsed_sampling_rules_config.value {
-            sampling_rules_item.set_value_source(rules.value, rules.origin);
-        }
-
         let cisu = ConfigItemSourceUpdater { sources };
+        let sampling_rules_item = cisu.update_parsed(ConfigItemWithOverride::new_rc(
+            SupportedConfigurations::DD_TRACE_SAMPLING_RULES,
+            ParsedSamplingRules::default(), // default is empty rules
+        ));
         let otel_sdk_disabled =
             cisu.update_parse_custom::<OtelBooleanFlag, _>(default.otel_sdk_disabled);
 
@@ -1569,10 +1689,11 @@ impl Config {
             otel_resource_attributes: cisu
                 .update_parse_custom::<OtelResourceAttributes, _>(default.otel_resource_attributes),
             otel_metrics_exporter: cisu.update_string(default.otel_metrics_exporter, Cow::Owned),
-            otel_metrics_temporality_preference: cisu.update_string(
-                default.otel_metrics_temporality_preference,
-                parse_temporality,
-            ),
+            otel_metrics_temporality_preference: cisu
+                .update_parsed_with_transform::<TemporalityPreference, _>(
+                    default.otel_metrics_temporality_preference,
+                    Some,
+                ),
             agent_host: cisu.update_string(default.agent_host, Cow::Owned),
             trace_agent_port: cisu.update_parsed(default.trace_agent_port),
             trace_agent_url: cisu.update_non_empty_string(default.trace_agent_url, Cow::Owned),
@@ -1593,9 +1714,9 @@ impl Config {
 
             // Use the initialized ConfigItem
             trace_sampling_rules: sampling_rules_item,
-            trace_sample_rate: cisu.update_parsed_with_transform::<f64, _>(
+            trace_sample_rate: cisu.update_parsed_with_transform::<TraceSampleRate, _>(
                 default.trace_sample_rate,
-                validate_trace_sample_rate,
+                Some,
             ),
             trace_rate_limit: cisu.update_parsed(default.trace_rate_limit),
 
@@ -1640,27 +1761,17 @@ impl Config {
             ),
             trace_propagation_behavior_extract: cisu
                 .update_parsed(default.trace_propagation_behavior_extract),
-            // OTEL_PROPAGATORS is an alias/fallback for DD_TRACE_PROPAGATION_STYLE. An empty
+            // OTEL_PROPAGATORS is an alias/fallback for DD_TRACE_PROPAGATION_STYLE. A blank
             // value on either key is treated as unset (consistent with the OTEL_SERVICE_NAME
-            // fallback). A value that parses to no recognized styles (e.g. only unsupported
-            // OpenTelemetry propagators like "jaeger") also falls back to the default rather
-            // than silently disabling propagation.
-            trace_propagation_style: {
-                let default_style = default.trace_propagation_style.value().clone();
-                cisu.update_non_empty_string_with_fallback(
+            // fallback). A value without any supported style (e.g. only unsupported
+            // OpenTelemetry propagators like "jaeger") fails to parse, so a lower-precedence
+            // source or the default is used rather than silently disabling propagation.
+            trace_propagation_style: cisu
+                .update_parsed_non_blank_with_fallback::<PropagationStyles, _>(
                     default.trace_propagation_style,
                     SupportedConfigurations::OTEL_PROPAGATORS,
-                    move |styles| match TracePropagationStyle::from_tags(Some(match DdTags::parse(
-                        &styles,
-                    ) {
-                        Ok(tags) => tags,
-                        Err(e) => match e {},
-                    })) {
-                        Some(styles) if styles.is_empty() => default_style,
-                        other => other,
-                    },
-                )
-            },
+                    Some,
+                ),
             trace_propagation_style_extract: cisu.update_parsed_with_transform::<DdTags, _>(
                 default.trace_propagation_style_extract,
                 |tags| TracePropagationStyle::from_tags(Some(tags)),
@@ -1696,10 +1807,9 @@ impl Config {
             otlp_metrics_endpoint: cisu.update_string(default.otlp_metrics_endpoint, Cow::Owned),
             otlp_endpoint: cisu.update_string(default.otlp_endpoint, Cow::Owned),
             otlp_headers: cisu.update_string(default.otlp_headers, Cow::Owned),
-            otlp_metrics_protocol: cisu
-                .update_string(default.otlp_metrics_protocol, OtlpProtocol::parse_optional),
+            otlp_metrics_protocol: cisu.update_otlp_protocol(default.otlp_metrics_protocol),
             otlp_metrics_headers: cisu.update_string(default.otlp_metrics_headers, Cow::Owned),
-            otlp_protocol: cisu.update_string(default.otlp_protocol, OtlpProtocol::parse_optional),
+            otlp_protocol: cisu.update_otlp_protocol(default.otlp_protocol),
             otlp_metrics_timeout: cisu.update_parsed(default.otlp_metrics_timeout),
             otlp_timeout: cisu.update_parsed(default.otlp_timeout),
             metric_export_interval: cisu.update_parsed(default.metric_export_interval),
@@ -1708,8 +1818,7 @@ impl Config {
             otel_logs_exporter: cisu.update_string(default.otel_logs_exporter, Cow::Owned),
             otlp_logs_endpoint: cisu.update_string(default.otlp_logs_endpoint, Cow::Owned),
             otlp_logs_headers: cisu.update_string(default.otlp_logs_headers, Cow::Owned),
-            otlp_logs_protocol: cisu
-                .update_string(default.otlp_logs_protocol, OtlpProtocol::parse_optional),
+            otlp_logs_protocol: cisu.update_otlp_protocol(default.otlp_logs_protocol),
             otlp_logs_timeout: cisu.update_parsed(default.otlp_logs_timeout),
             otel_traces_exporter: cisu.update_string(default.otel_traces_exporter, Cow::Owned),
             otlp_traces_endpoint: cisu.update_string(default.otlp_traces_endpoint, Cow::Owned),
@@ -3027,11 +3136,13 @@ impl ConfigBuilder {
 
     /// Set OpenTelemetry resource attributes as a list of `(key, value)` pairs.
     ///
-    /// The attributes are merged on top of `OTEL_RESOURCE_ATTRIBUTES`: on a duplicate key the
-    /// value set here wins and the position from the environment is kept, new keys are
-    /// appended. A malformed `OTEL_RESOURCE_ATTRIBUTES` value is discarded as a whole, so only
-    /// the attributes set here apply. Calling this again replaces the attributes of the
-    /// previous call, not the ones from the environment.
+    /// The attributes are merged on top of the `OTEL_RESOURCE_ATTRIBUTES` value in use, from the
+    /// environment or a stable configuration file: on a duplicate key the value set here wins and
+    /// the position of the existing attribute is kept, new keys are appended. A malformed
+    /// `OTEL_RESOURCE_ATTRIBUTES` value is discarded as a whole, so the value of a lower-precedence
+    /// source is used, or only the attributes set here if there is none. Calling this again
+    /// replaces the attributes of the previous call, not the ones from the environment or the
+    /// stable configuration files.
     ///
     /// **Default**: `(none)`
     ///
@@ -3040,8 +3151,8 @@ impl ConfigBuilder {
         let mut merged = self
             .config
             .otel_resource_attributes
-            .env_value
-            .clone()
+            .value_from_sources()
+            .cloned()
             .unwrap_or_default();
         for (key, value) in attributes {
             if merged.iter().any(|(k, _)| *k == key) {
@@ -3813,7 +3924,9 @@ mod tests {
     use super::*;
     use crate::core::configuration::query_string_obfuscation::DEFAULT_QUERY_STRING_PATTERN;
     use crate::core::configuration::sources::{CompositeSource, ConfigSourceOrigin, HashMapSource};
+    use crate::core::configuration::stable_config::StableConfigSource;
     use crate::propagation::config::{get_extractors, get_injectors};
+    use libdd_library_config::{LibraryConfig, LibraryConfigSource};
 
     #[test]
     fn test_trace_startup_logs() {
@@ -3966,15 +4079,15 @@ mod tests {
                 "{value:?}"
             );
         }
-        // Unset keeps the Delta default; invalid values yield `None`, which the
-        // metrics reader also maps to Delta.
+        // Unset keeps the Delta default, and so does an invalid value: it fails to parse, so a
+        // lower-precedence source or the default is used.
         assert_eq!(
             Config::builder()
                 .build()
                 .otel_metrics_temporality_preference(),
             Some(Temporality::Delta)
         );
-        assert_eq!(temporality_from_env("invalid"), None);
+        assert_eq!(temporality_from_env("invalid"), Some(Temporality::Delta));
     }
 
     #[test]
@@ -5556,6 +5669,314 @@ mod tests {
         assert!(!config.logs_otel_enabled());
     }
 
+    /// The default sources, with the given stable configurations and environment
+    fn stable_config_sources(
+        local: &[(&str, &str)],
+        env: &[(&str, &str)],
+        fleet: &[(&str, &str)],
+    ) -> CompositeSource {
+        let library_configs = |configs: &[(&str, &str)], source| {
+            configs
+                .iter()
+                .map(move |(name, value)| LibraryConfig {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                    source,
+                    config_id: (source == LibraryConfigSource::FleetStableConfig)
+                        .then(|| "fleet-id".to_owned()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (local, fleet) = StableConfigSource::from_configs(
+            library_configs(local, LibraryConfigSource::LocalStableConfig)
+                .into_iter()
+                .chain(library_configs(
+                    fleet,
+                    LibraryConfigSource::FleetStableConfig,
+                ))
+                .collect(),
+        );
+        CompositeSource::with_stable_config(
+            local,
+            HashMapSource::from_iter(env.iter().copied(), ConfigSourceOrigin::EnvVar),
+            fleet,
+        )
+    }
+
+    #[test]
+    fn test_stable_config_values() {
+        let sources = stable_config_sources(
+            &[("DD_VERSION", "local"), ("DD_SERVICE", "local-service")],
+            &[("DD_ENV", "env"), ("DD_VERSION", "env")],
+            &[("DD_ENV", "fleet")],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(config.env(), Some("fleet"));
+        assert_eq!(config.version(), Some("env"));
+        assert_eq!(&*config.service(), "local-service");
+
+        // Code wins over the fleet stable configuration
+        let mut builder = Config::builder_with_sources(&sources);
+        builder.set_env("code".to_owned());
+        assert_eq!(builder.build().env(), Some("code"));
+    }
+
+    #[test]
+    fn test_stable_config_invalid_propagation_style_falls_back() {
+        // A fleet value without any supported style, on either key, doesn't hide the environment
+        // styles
+        for fleet in [
+            ("DD_TRACE_PROPAGATION_STYLE", "invalid"),
+            ("OTEL_PROPAGATORS", "jaeger"),
+            ("DD_TRACE_PROPAGATION_STYLE", " "),
+        ] {
+            let sources =
+                stable_config_sources(&[], &[("DD_TRACE_PROPAGATION_STYLE", "b3")], &[fleet]);
+            let config = Config::builder_with_sources(&sources).build();
+            assert_eq!(
+                config.trace_propagation_style(),
+                Some([TracePropagationStyle::B3SingleHeader].as_slice()),
+                "fleet {fleet:?}"
+            );
+            assert_eq!(
+                config.trace_propagation_style.source(),
+                ConfigSourceOrigin::EnvVar
+            );
+        }
+    }
+
+    #[test]
+    fn test_stable_config_invalid_otlp_values_fall_back() {
+        // A blank or invalid fleet protocol or temporality doesn't hide the environment value
+        let keys = [
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+        ];
+        for fleet_value in ["invalid", "", "  "] {
+            let env: Vec<_> = keys
+                .iter()
+                .map(|key| (*key, "http/protobuf"))
+                .chain([(
+                    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                    "cumulative",
+                )])
+                .collect();
+            let fleet: Vec<_> = keys
+                .iter()
+                .map(|key| (*key, fleet_value))
+                .chain([(
+                    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                    "invalid",
+                )])
+                .collect();
+            let sources = stable_config_sources(&[], &env, &fleet);
+            let config = Config::builder_with_sources(&sources).build();
+            for (protocol, source) in [
+                (config.otlp_protocol(), config.otlp_protocol.source()),
+                (
+                    config.otlp_metrics_protocol(),
+                    config.otlp_metrics_protocol.source(),
+                ),
+                (
+                    config.otlp_logs_protocol(),
+                    config.otlp_logs_protocol.source(),
+                ),
+            ] {
+                assert_eq!(
+                    (protocol, source),
+                    (Some(OtlpProtocol::HttpProtobuf), ConfigSourceOrigin::EnvVar),
+                    "fleet value {fleet_value:?}"
+                );
+            }
+            assert_eq!(
+                config.otel_metrics_temporality_preference(),
+                Some(opentelemetry_sdk::metrics::Temporality::Cumulative)
+            );
+            assert_eq!(
+                config.otel_metrics_temporality_preference.source(),
+                ConfigSourceOrigin::EnvVar
+            );
+        }
+    }
+
+    #[test]
+    fn test_stable_config_unusable_values_fall_back() {
+        // An empty or out-of-range fleet value doesn't hide the environment value
+        let sources = stable_config_sources(
+            &[],
+            &[
+                ("DD_TRACE_AGENT_URL", "http://env-agent:8126"),
+                ("DD_TRACE_SAMPLE_RATE", "0.5"),
+            ],
+            &[("DD_TRACE_AGENT_URL", ""), ("DD_TRACE_SAMPLE_RATE", "2.0")],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.trace_agent_url(), "http://env-agent:8126");
+        assert_eq!(config.trace_agent_url.source(), ConfigSourceOrigin::EnvVar);
+        assert_eq!(config.trace_sample_rate(), Some(0.5));
+        assert_eq!(
+            config.trace_sample_rate.source(),
+            ConfigSourceOrigin::EnvVar
+        );
+    }
+
+    #[test]
+    fn test_stable_config_otel_fallback() {
+        // The DD key only wins over the OTEL key within one source: an env OTEL key wins over a
+        // local stable configuration DD key
+        let sources = stable_config_sources(
+            &[
+                ("DD_SERVICE", "local-service"),
+                ("DD_TRACE_PROPAGATION_STYLE", "datadog"),
+            ],
+            &[
+                ("OTEL_SERVICE_NAME", "otel-service"),
+                ("OTEL_PROPAGATORS", "b3"),
+            ],
+            &[],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.service(), "otel-service");
+        assert_eq!(config.service.source(), ConfigSourceOrigin::EnvVar);
+        assert_eq!(
+            config.trace_propagation_style(),
+            Some([TracePropagationStyle::B3SingleHeader].as_slice())
+        );
+
+        // Within one source, the DD key wins
+        let sources = stable_config_sources(
+            &[],
+            &[],
+            &[
+                ("DD_SERVICE", "fleet-service"),
+                ("OTEL_SERVICE_NAME", "otel-service"),
+            ],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(&*config.service(), "fleet-service");
+        assert_eq!(
+            config.service.source(),
+            ConfigSourceOrigin::FleetStableConfig
+        );
+    }
+
+    #[test]
+    fn test_stable_config_telemetry() {
+        let sources = stable_config_sources(
+            &[("DD_VERSION", "local"), ("DD_ENV", "local")],
+            &[("DD_ENV", "env")],
+            &[("DD_ENV", "fleet")],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        assert_eq!(config.env(), Some("fleet"));
+        // Every source that sets a value is reported, not only the one in use
+        let reported = |configurations: Vec<Configuration>| {
+            configurations
+                .into_iter()
+                .map(|c| (c.value, c.origin, c.config_id, c.seq_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reported(config.env.get_all_configurations()),
+            [
+                (None, ConfigurationOrigin::Default, None, Some(1)),
+                (
+                    Some("local".to_owned()),
+                    ConfigurationOrigin::LocalStableConfig,
+                    None,
+                    Some(3)
+                ),
+                (
+                    Some("env".to_owned()),
+                    ConfigurationOrigin::EnvVar,
+                    None,
+                    Some(4)
+                ),
+                (
+                    Some("fleet".to_owned()),
+                    ConfigurationOrigin::FleetStableConfig,
+                    Some("fleet-id".to_owned()),
+                    Some(5)
+                ),
+            ]
+        );
+        assert_eq!(
+            reported(config.version.get_all_configurations()),
+            [
+                (None, ConfigurationOrigin::Default, None, Some(1)),
+                (
+                    Some("local".to_owned()),
+                    ConfigurationOrigin::LocalStableConfig,
+                    None,
+                    Some(3)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_stable_config_sampling_rules_telemetry() {
+        let sources = stable_config_sources(
+            &[],
+            &[],
+            &[("DD_TRACE_SAMPLING_RULES", r#"[{"sample_rate":0.5}]"#)],
+        );
+        let config = Config::builder_with_sources(&sources).build();
+        let fleet = config
+            .trace_sampling_rules
+            .get_all_configurations()
+            .into_iter()
+            .find(|c| c.origin == ConfigurationOrigin::FleetStableConfig)
+            .unwrap();
+        assert_eq!(fleet.config_id.as_deref(), Some("fleet-id"));
+    }
+
+    #[test]
+    fn test_stable_config_otel_sdk_disabled_telemetry() {
+        let sources = stable_config_sources(&[], &[], &[("OTEL_SDK_DISABLED", "true")]);
+        let config = Config::builder_with_sources(&sources).build();
+        assert!(!config.enabled());
+        let fleet = config
+            .enabled
+            .get_all_configurations()
+            .into_iter()
+            .find(|c| c.origin == ConfigurationOrigin::FleetStableConfig)
+            .unwrap();
+        assert_eq!(fleet.config_id.as_deref(), Some("fleet-id"));
+    }
+
+    #[test]
+    fn test_config_item_precedence() {
+        let mut item = ConfigItem::new(SupportedConfigurations::DD_ENV, None::<String>);
+        let mut expected = vec![(None, ConfigurationOrigin::Default)];
+        for (origin, telemetry_origin) in [
+            (
+                ConfigSourceOrigin::LocalStableConfig,
+                ConfigurationOrigin::LocalStableConfig,
+            ),
+            (ConfigSourceOrigin::EnvVar, ConfigurationOrigin::EnvVar),
+            (
+                ConfigSourceOrigin::FleetStableConfig,
+                ConfigurationOrigin::FleetStableConfig,
+            ),
+            (ConfigSourceOrigin::Code, ConfigurationOrigin::Code),
+        ] {
+            let value = format!("{origin:?}");
+            item.set_value_source(Some(value.clone()), origin);
+            // Each origin wins over the previous ones
+            assert_eq!(item.value().as_deref(), Some(value.as_str()));
+            assert_eq!(item.source(), origin);
+            expected.push((Some(value), telemetry_origin));
+            let reported: Vec<_> = item
+                .get_all_configurations()
+                .into_iter()
+                .map(|c| (c.value, c.origin))
+                .collect();
+            assert_eq!(reported, expected, "by increasing seq_id");
+        }
+    }
+
     #[test]
     fn test_set_tracing_enabled_from_remote() {
         let mut sources = CompositeSource::new();
@@ -6252,12 +6673,11 @@ mod tests {
     }
 
     #[test]
-    fn test_dd_style_in_lower_priority_source_beats_otel_propagators_in_higher() {
-        // DD_TRACE_PROPAGATION_STYLE present in ANY source beats OTEL_PROPAGATORS: the fallback
-        // helper checks the primary key across all sources before consulting the fallback. Here
+    fn test_otel_propagators_in_higher_priority_source_beats_dd_style_in_lower() {
+        // DD_TRACE_PROPAGATION_STYLE only beats OTEL_PROPAGATORS within one source: here
         // OTEL_PROPAGATORS sits in the higher-precedence (first-added) source and DD style in the
-        // lower-precedence (second-added) source, yet DD style still wins. This tests the
-        // cross-source behavior that the fallback helper uses.
+        // lower-precedence (second-added) source, so OTEL_PROPAGATORS wins, as in the other
+        // tracers.
         let mut sources = CompositeSource::new();
         sources.add_source(HashMapSource::from_iter(
             [("OTEL_PROPAGATORS", "b3")],
@@ -6270,7 +6690,7 @@ mod tests {
         let config = Config::builder_with_sources(&sources).build();
         assert_eq!(
             config.trace_propagation_style(),
-            Some(vec![TracePropagationStyle::Datadog]).as_deref()
+            Some(vec![TracePropagationStyle::B3SingleHeader]).as_deref()
         );
     }
 
