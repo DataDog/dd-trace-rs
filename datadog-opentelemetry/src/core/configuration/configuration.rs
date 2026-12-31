@@ -5165,7 +5165,8 @@ mod tests {
 
     #[test]
     fn test_dd_agent_url_default() {
-        let config = Config::builder().build();
+        let sources = CompositeSource::new();
+        let config = Config::builder_with_sources(&sources).build();
 
         assert_eq!(&*config.trace_agent_url(), "http://localhost:8126");
     }
